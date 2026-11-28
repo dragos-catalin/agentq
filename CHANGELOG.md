@@ -126,7 +126,7 @@ idleSec,queueDepth}],"unavailable":[{ws,why}]}`), on stdout and nothing else - t
   a batch, which is exactly what makes a subset safe. Repos are packed greedily in index order against their
   compact per-repo sizes, so the report reads `batch 1/2: 37 repo(s), 8786484 bytes` then
   `batch 2/2: 2 repo(s), 281140 bytes`, and `pushed 39 repo(s) in 2 batches`. New suite
-  `tests/test-agentq-trackers.ps1` (18 checks): a 6-repo fixture under a 1024-byte ceiling makes SIX requests,
+    `tests/test-agentq-trackers.ps1` (61 checks): a 6-repo fixture under a 1024-byte ceiling makes SIX requests,
   a 512-byte ceiling is refused with exit 2, and the mutation that defeats the fast path (`if ($true)`) gives one
   request and no batch report. The second batch's timestamp re-renders as `2026-01-02T00:00:00Z` because
   `ConvertFrom-Json` yields a `[datetime]`: the wrapper is not byte-identical to the sender's envelope, so the
