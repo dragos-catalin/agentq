@@ -155,15 +155,17 @@ workspace is **linked**, never **merged** (one owner per fact).
 ### The pushing side — `agentq trackers push`
 
 ```text
-agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>]
+agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>] [-BatchBytes <n>]
 ```
 
 The mirror is useless with nothing to mirror it, so `push` is the one tracker
 verb that is not a pass-through to `tools/track.mjs`: it needs a machine key and
 an HTTP POST, and the Node tool stays strictly offline (it is also the reason
 the module, not the tool, owns this verb). It reimplements nothing of the store
-— it sends the file the `trackers` verb reads, byte for byte, so a client can
-never be looking at a different index from the one the terminal prints.
+— it sends the file the `trackers` verb reads, byte for byte whenever the body
+fits in one request (the batch and `-Repo` bullets below name the only two cases
+that re-serialise), so a client can never be looking at a different index from
+the one the terminal prints.
 
 - **Where.** `<hub>/trackers/ingest`, hub defaulting to `https://ai.codai.ro/v1`
   → `POST /v1/trackers/ingest`. The codai side of this contract (auth scope,
@@ -175,11 +177,29 @@ never be looking at a different index from the one the terminal prints.
   `-DryRun` name the _file_, never the value, and the test suite asserts the
   bearer header rather than echoing it.
 - **What.** The index is sent **verbatim** (a leading BOM is stripped, since
-  `ConvertFrom-Json` would not otherwise parse it); `-Repo <name>` is the only
-  narrowing, and it re-serialises just the kept repos. Verbatim is deliberate:
+  `ConvertFrom-Json` would not otherwise parse it); `-Repo <name>` narrows it and
+  re-serialises just the kept repos, and a split batch re-serialises the same way
+  — those two are the only re-serialising cases. Verbatim is deliberate:
   the body has to survive the gateway's own validation and redaction, and
   re-serialising the whole index would silently change a field schema that the
   ingest route validates.
+- **How much per request.** `-BatchBytes <n>` (default 9,000,000) caps one POST.
+  An index under the cap goes out exactly as before — one request, the file's own
+  bytes, the same success line. Over it, the index is split into several requests
+  that each carry the envelope plus a subset of `repos`, packed greedily in index
+  order with a per-repo margin; every extra repo beyond the first adds a
+  per-batch line and the success line reports `in N batches`. A split body is
+  re-serialised (compact) rather than byte-verbatim, the same trade `-Repo`
+  already makes, and the route's `ingestBody` validation plus redaction still run
+  on it — a live 4-batch push of the full index on 2026-11-28 exited 0. The one
+  measured difference is a timestamp: the parsed index holds `generatedAt` as a
+  `[datetime]`, so the re-serialised form drops the `.000`
+  (`…T00:00:00.000Z` → `…T00:00:00Z`). Same instant, the route parses it with
+  `new Date`, and the suite therefore asserts the instant rather than the string.
+  Batching
+  is safe because ingest is an **upsert** per `(owner, repo)` and never deletes a
+  row the body omits: the union of the batches is the index, so a partial push
+  cannot wipe the rest of the mirror.
 - **`-DryRun`** prints the URL, the repo count, the byte size and which key file
   it would use, and makes no request at all — a test proves that by pointing it
   at an unreachable port and asserting exit 0.
@@ -188,13 +208,17 @@ never be looking at a different index from the one the terminal prints.
   the hub refused it (non-2xx). `4` is distinct from `3` on purpose: a refusal is
   a contract problem to fix, an unreachable hub is a network to retry.
 
-**Size is the standing risk.** The gateway caps a body at 12 MB and the live
-index measured 10,761,304 bytes across 39 repos on 2026-11-28 — about 11 % of
-headroom, and a fleet that keeps growing will cross it. `-Repo` is the escape
-hatch (one repo measured 2,179,416 bytes, well inside), and a repo failing with
-`413` is the signal to push per repo rather than to raise the cap. The hub's own
-`ingestBody` caps 500 repos × 200 trackers, so the two limits are not the same
-number and neither is derived from the other.
+**Size, and why the cap is not the risk any more.** The gateway caps a body at
+12 MB (`apps/gateway/src/server.ts`, `MAX_BODY_BYTES`, applied to every `/v1/*`
+route). The live index measured 10,761,304 bytes pretty-printed / 9,067,560
+compact across 39 repos on 2026-11-28 — a few repos of headroom, with no error
+until the day it silently stops mirroring. Raising the cap was rejected: it is
+the cap for anonymous chat too. Instead the uploader splits, which removes the
+ceiling without touching prod, and `-BatchBytes` is the knob. A single repo
+cannot be split, so a repo larger than the ceiling still goes out alone and a
+`413` remains possible in principle — `-Repo` is then the manual escape hatch.
+The hub's own `ingestBody` caps 500 repos × 200 trackers, so the two limits are
+not the same number and neither is derived from the other.
 
 ## The resume protocol — the part that fixes "Continue"
 

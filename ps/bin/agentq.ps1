@@ -3094,7 +3094,7 @@ $script:AqHelp = [ordered]@{
   # implementation of the tracking store (the module resolves it as <root>\tools\track.mjs and never
   # reimplements a query), so `agentq trackers` prints the same bytes and returns the same exit code as
   # `node tools/track.mjs status`. Arguments arrive after `--`, the only channel this parser leaves alone.
-  'trackers' = @{ g = 'Tracking'; u = 'trackers [push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>]] [-- --json]'; d = 'tracker index: repo/item counts and drift (tools/track.mjs status); push uploads it to the Codwen hub'; e = 'agentq trackers -- --json  |  agentq trackers push -DryRun' }
+  'trackers' = @{ g = 'Tracking'; u = 'trackers [push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>] [-BatchBytes <n>]] [-- --json]'; d = 'tracker index: repo/item counts and drift (tools/track.mjs status); push uploads it to the Codwen hub, split under the gateway body cap'; e = 'agentq trackers -- --json  |  agentq trackers push -DryRun' }
   'plan' = @{ g = 'Tracking'; u = 'plan -- set|show [--session <id>] [--goal s] [--json]'; d = 'the per-session plan record: goal, done means, next step, roster, jobs, todos'; e = 'agentq plan -- show --session $env:AGENTQ_SESSION' }
   'task' = @{ g = 'Tracking'; u = 'task -- add|claim|next|block|done|show|list [flags]'; d = 'a claimable task; claim is atomic across agents, next skips open dependencies'; e = 'agentq task -- list --json' }
   'help' = @{ g = 'Help'; u = 'help [<verb>]'; d = 'this index, or one verb''s usage and an example'; e = 'agentq help land' }

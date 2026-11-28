@@ -111,15 +111,68 @@ function Get-AgentqPushKey {
 }
 
 function Write-AgentqPushUsage {
-    [Console]::Error.WriteLine('agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>]')
+    [Console]::Error.WriteLine('agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>] [-BatchBytes <n>]')
     [Console]::Error.WriteLine('  POSTs the local tracker index to <url>/trackers/ingest with the machine key.')
-    [Console]::Error.WriteLine('  -Hub      gateway base URL (default https://ai.codai.ro/v1)')
-    [Console]::Error.WriteLine('  -KeyFile  DPAPI-hex key file (default ~/.codai/copilot.key); CODAI_HUB_KEY overrides')
-    [Console]::Error.WriteLine('  -DryRun   print what would be sent, make no request')
-    [Console]::Error.WriteLine('  -Repo     push only these repositories (repeatable); default: every repo in the index')
+    [Console]::Error.WriteLine('  -Hub        gateway base URL (default https://ai.codai.ro/v1)')
+    [Console]::Error.WriteLine('  -KeyFile    DPAPI-hex key file (default ~/.codai/copilot.key); CODAI_HUB_KEY overrides')
+    [Console]::Error.WriteLine('  -DryRun     print what would be sent, make no request')
+    [Console]::Error.WriteLine('  -Repo       push only these repositories (repeatable); default: every repo in the index')
+    [Console]::Error.WriteLine('  -BatchBytes  bytes ceiling per POST (default 9000000); a larger index goes out in batches,')
+    [Console]::Error.WriteLine('               and the hub upserts one row per repo, so the batches together ARE the index.')
 }
 
-# `agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>]`
+# Wraps a subset of repos in the index's own envelope (every top-level key except `repos` is copied), so
+# a batch is accepted exactly like a full ingest and the hub stores the same version and instant.
+# NOT byte-identical to the unsplit body, and it must not claim to be: an unsplit push sends the file's
+# own bytes, while a batch re-serialises the PARSED index - ConvertFrom-Json turns an ISO timestamp into
+# [datetime], and ConvertTo-Json re-renders it in an equivalent form that drops the `.000`
+# ('...T00:00:00.000Z' -> '...T00:00:00Z'). Same instant (the gateway's parseDate does `new Date(raw)`),
+# different bytes; the suite compares the instant, which is the guarantee that matters.
+function New-AgentqPushBatch {
+    param(
+        [Parameter(Mandatory = $true)]$Index,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Repos
+    )
+    $payload = $Index.PSObject.Copy()
+    $payload.repos = @($Repos)
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Depth 100 -Compress))
+    [pscustomobject]@{ Bytes = $bytes; RepoCount = @($Repos).Count }
+}
+
+# Splits the index into POST-sized batches. Measured per-repo sizes plus a fixed margin for the
+# separators and the envelope, so the plan matches the bytes actually sent; a single repo larger than
+# the ceiling still goes out alone (a repo cannot be split) and the hub's own 413 names the limit.
+function Split-AgentqPushBatches {
+    param(
+        [Parameter(Mandatory = $true)]$Index,
+        [Parameter(Mandatory = $true)][byte[]]$Body,
+        [int]$BatchBytes = 9000000
+    )
+    $repos = @($Index.repos)
+    if ($Body.Length -le $BatchBytes -or $repos.Count -le 1) {
+        return @([pscustomobject]@{ Bytes = $Body; RepoCount = $repos.Count })
+    }
+    $sizes = New-Object 'int[]' $repos.Count
+    for ($i = 0; $i -lt $repos.Count; $i++) {
+        $sizes[$i] = [Text.Encoding]::UTF8.GetByteCount((@($repos[$i]) | ConvertTo-Json -Depth 100 -Compress))
+    }
+    $out = New-Object System.Collections.ArrayList
+    $start = 0
+    $acc = 0
+    for ($i = 0; $i -lt $repos.Count; $i++) {
+        $add = $sizes[$i] + 4096   # this repo's comma plus the envelope's fixed keys
+        if ($i -gt $start -and ($acc + $add) -gt $BatchBytes) {
+            $null = $out.Add((New-AgentqPushBatch -Index $Index -Repos @($repos[$start..($i - 1)])))
+            $start = $i
+            $acc = 0
+        }
+        $acc += $add
+    }
+    $null = $out.Add((New-AgentqPushBatch -Index $Index -Repos @($repos[$start..($repos.Count - 1)])))
+    return $out.ToArray()
+}
+
+# `agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>] [-BatchBytes <n>]`
 #   POST <Hub>/trackers/ingest with the local index (the file the `trackers` verb reads), authorised by
 #   the machine key. The body IS the index, so the hub stores exactly what a local reader sees; a
 #   `-Repo` filter re-serialises only when the caller asks for a subset.
@@ -132,19 +185,32 @@ function Invoke-AgentqTrackersPush {
     $KeyFile = Join-Path $HOME '.codai/copilot.key'
     $dryRun = $false
     $include = @()
+    # The gateway caps every /v1/* body at 12 MB (MAX_BODY_BYTES, apps/gateway/src/server.ts) and the
+    # index grows with each repository added, so the default leaves 3 MB of headroom - see the split
+    # helper: past it the push continues in batches rather than failing.
+    $BatchBytes = 9000000
     # @($null) is an empty array in PowerShell, but be explicit: an empty argument list must reach the
     # "no flags" path, never the unknown-argument branch with a phantom '' flag.
     $args0 = @()
     if ($Arguments) { $args0 = @($Arguments) }
     for ($i = 0; $i -lt $args0.Count; $i++) {
         $flag = "$($args0[$i])".ToLowerInvariant()
-        if ($flag -in '-hub', '-keyfile', '-repo') {
+        if ($flag -in '-hub', '-keyfile', '-repo', '-batchbytes') {
             if (($i + 1) -ge $args0.Count) { Write-AgentqPushUsage; $script:AgentqTrackExit = 2; return }
             $i++
             switch ($flag) {
                 '-hub' { $Hub = "$($args0[$i])" }
                 '-keyfile' { $KeyFile = "$($args0[$i])" }
                 '-repo' { $include += "$($args0[$i])" }
+                '-batchbytes' {
+                    $n = 0
+                    if (-not [int]::TryParse("$($args0[$i])", [ref]$n) -or $n -lt 1024) {
+                        [Console]::Error.WriteLine("agentq trackers push: -BatchBytes needs a byte count of at least 1024")
+                        $script:AgentqTrackExit = 2
+                        return
+                    }
+                    $BatchBytes = $n
+                }
             }
         } elseif ($flag -eq '-dryrun') {
             $dryRun = $true
@@ -199,9 +265,13 @@ function Invoke-AgentqTrackersPush {
     }
     $repoCount = @($index.repos).Count
     $url = ($Hub.TrimEnd('/')) + '/trackers/ingest'
+    $batches = @(Split-AgentqPushBatches -Index $index -Body $body -BatchBytes $BatchBytes)
 
     if ($dryRun) {
         Write-Output ("DRYRUN would POST {0} ({1} repo(s), {2} bytes) using the key from '{3}'" -f $url, $repoCount, $body.Length, $KeyFile)
+        if ($batches.Count -gt 1) {
+            Write-Output ("DRYRUN that is {0} batches of at most {1} bytes (-BatchBytes {2})" -f $batches.Count, $BatchBytes, $BatchBytes)
+        }
         $script:AgentqTrackExit = 0
         return
     }
@@ -213,24 +283,37 @@ function Invoke-AgentqTrackersPush {
         return
     }
 
-    try {
-        $resp = Invoke-RestMethod -Method Post -Uri $url -Headers @{ Authorization = "Bearer $key" } `
-            -ContentType 'application/json' -Body $body -TimeoutSec 180 -ErrorAction Stop
-        Write-Output ("ok: pushed {0} repo(s) to {1}" -f $repoCount, $url)
-        $script:AgentqTrackExit = 0
-    } catch {
-        $status = 0
-        try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = 0 }
-        $msg = "$($_.Exception.Message)"
-        if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $msg = "$($_.ErrorDetails.Message)" }
-        if ($status -gt 0) {
-            [Console]::Error.WriteLine("agentq trackers push: hub refused ($status): $msg")
-            $script:AgentqTrackExit = 4
-        } else {
-            [Console]::Error.WriteLine("agentq trackers push: could not reach $url : $msg")
-            $script:AgentqTrackExit = 3
+    $sent = 0
+    for ($b = 0; $b -lt $batches.Count; $b++) {
+        $batch = $batches[$b]
+        try {
+            $resp = Invoke-RestMethod -Method Post -Uri $url -Headers @{ Authorization = "Bearer $key" } `
+                -ContentType 'application/json' -Body $batch.Bytes -TimeoutSec 180 -ErrorAction Stop
+        } catch {
+            $status = 0
+            try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = 0 }
+            $msg = "$($_.Exception.Message)"
+            if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $msg = "$($_.ErrorDetails.Message)" }
+            # Name the batch: with a split push, which chunk the hub refused IS the diagnosis (a single
+            # repo over the ceiling versus the transport dying mid-way).
+            $where = if ($batches.Count -gt 1) { " (batch $($b + 1)/$($batches.Count))" } else { '' }
+            if ($status -gt 0) {
+                [Console]::Error.WriteLine("agentq trackers push: hub refused ($status)$($where): $msg")
+                $script:AgentqTrackExit = 4
+            } else {
+                [Console]::Error.WriteLine("agentq trackers push: could not reach $url$where : $msg")
+                $script:AgentqTrackExit = 3
+            }
+            return
+        }
+        $sent += $batch.RepoCount
+        if ($batches.Count -gt 1) {
+            Write-Output ("ok: batch {0}/{1}: {2} repo(s), {3} bytes" -f ($b + 1), $batches.Count, $batch.RepoCount, $batch.Bytes.Length)
         }
     }
+    $inBatches = if ($batches.Count -gt 1) { " in $($batches.Count) batches" } else { '' }
+    Write-Output ("ok: pushed {0} repo(s){1} to {2}" -f $sent, $inBatches, $url)
+    $script:AgentqTrackExit = 0
 }
 
 # `agentq trackers [-- <args>]` - the tracker index: repo/item counts and the drift total. Maps to the
@@ -292,11 +375,11 @@ function Invoke-AgentqTrackerVerb {
 # `$_` is the switch's value (the lower-cased verb); `$Rest` is everything the caller put after `--`,
 # which is the only channel agentq.ps1's argument parser leaves untouched. Usage therefore is:
 #   agentq trackers -- --json
-#   agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>]   (no `--`; handled here)
+#   agentq trackers push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>] [-BatchBytes <n>]   (no `--`)
 #   agentq plan -- show --session <id> [--json]
 #   agentq task -- list [--json]
 # and the matching one-line help entry for $AqHelp:
-#   'trackers' = @{ g = 'Tracking'; u = 'trackers [push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>]] [-- --json]'; d = 'tracker index: repo/item counts and drift (tools/track.mjs status); push uploads it to the Codwen hub'; e = 'agentq trackers -- --json  |  agentq trackers push -DryRun' }
+#   'trackers' = @{ g = 'Tracking'; u = 'trackers [push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>] [-BatchBytes <n>]] [-- --json]'; d = 'tracker index: repo/item counts and drift (tools/track.mjs status); push uploads it to the Codwen hub, split under the gateway body cap'; e = 'agentq trackers -- --json  |  agentq trackers push -DryRun' }
 #   'plan'     = @{ g = 'Tracking'; u = 'plan -- set|show --session <id> [--goal s] [--json]'; d = 'the per-session plan record (goal/doneMeans/next/roster/jobs/todos)'; e = 'agentq plan -- show --session $env:AGENTQ_SESSION' }
 #   'task'     = @{ g = 'Tracking'; u = 'task -- add|claim|next|block|done|show|list [flags]'; d = 'a claimable task; claim is atomic across agents, next skips open dependencies'; e = 'agentq task -- list --json' }
 # ---------------------------------------------------------------------------------------------------

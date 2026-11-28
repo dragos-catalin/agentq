@@ -151,8 +151,10 @@ exit $script:AgentqTrackExit
     # mock): it records the request line, headers and body the module actually sent, then answers with
     # the status the test asks for. Both the happy path and a refusal are therefore exercised end to end
     # and the assertions are about the WIRE, not about a function having been called.
+    # MaxRequests > 1 answers several requests on one listener, which is what a batched push needs: the
+    # record then holds every request, and the header assertions still see the FIRST one at offset 0.
     function Start-FakeHub {
-        param([int]$Status, [string]$Reason, [string]$RespBody)
+        param([int]$Status, [string]$Reason, [string]$RespBody, [int]$MaxRequests = 1)
         $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
         $listener.Start()
         $script:HubPort = ([Net.IPEndPoint]$listener.LocalEndpoint).Port
@@ -160,8 +162,16 @@ exit $script:AgentqTrackExit
         $rs = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace(); $rs.Open()
         $ps = [Management.Automation.PowerShell]::Create(); $ps.Runspace = $rs
         $null = $ps.AddScript({
-            param($listener, $status, $reason, $body, $recFile)
-            $client = $listener.AcceptTcpClient()
+            param($listener, $status, $reason, $body, $recFile, $maxReq)
+            $all = [Text.StringBuilder]::new()
+            for ($k = 0; $k -lt $maxReq; $k++) {
+            # A request that never arrives must FAIL the test, not hang the suite: a bare
+            # AcceptTcpClient() waits forever (measured 2026-11-28 - a ceiling below the module's own
+            # 1024 floor made push exit 2 with zero requests, and the run sat in this accept forever).
+            # The deadline makes a miscounted expectation a red case instead of a silent wedge.
+            $pending = $listener.AcceptTcpClientAsync()
+            try { if (-not $pending.Wait(20000)) { break } } catch { break }
+            $client = $pending.Result
             try {
                 $stream = $client.GetStream()
                 # One byte at a time is plenty for a request head and keeps the framing unambiguous.
@@ -188,13 +198,17 @@ exit $script:AgentqTrackExit
                     $n = $stream.Read($buf, 0, [Math]::Min($buf.Length, $left)); if ($n -le 0) { break }
                     $bytes.Write($buf, 0, $n); $left -= $n
                 }
-                [IO.File]::WriteAllText($recFile, ($htext + "`n---BODY---`n" + [Text.Encoding]::UTF8.GetString($bytes.ToArray())))
+                if ($k -gt 0) { $null = $all.Append("`n===REQ $k===`n") }
+                $null = $all.Append($htext + "`n---BODY---`n" + [Text.Encoding]::UTF8.GetString($bytes.ToArray()))
+                [IO.File]::WriteAllText($recFile, $all.ToString())
                 $rb = [Text.Encoding]::UTF8.GetBytes($body)
                 $respHead = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status $reason`r`nContent-Type: application/json`r`nContent-Length: $($rb.Length)`r`nConnection: close`r`n`r`n")
                 $stream.Write($respHead, 0, $respHead.Length); $stream.Write($rb, 0, $rb.Length); $stream.Flush()
-            } finally { $client.Close(); $listener.Stop() }
+            } finally { $client.Close() }
+            }
+            $listener.Stop()
         })
-        foreach ($a in @($listener, $Status, $Reason, $RespBody, $script:HubRec)) { $null = $ps.AddArgument($a) }
+        foreach ($a in @($listener, $Status, $Reason, $RespBody, $script:HubRec, $MaxRequests)) { $null = $ps.AddArgument($a) }
         $script:HubPS = $ps; $script:HubRS = $rs; $script:HubHandle = $ps.BeginInvoke()
     }
     function Stop-FakeHub {
@@ -207,6 +221,20 @@ exit $script:AgentqTrackExit
         $script:HubPS = $null; $script:HubRS = $null; $script:HubHandle = $null
     }
     function HubBody([string]$rec) { (($rec -split '---BODY---')[-1]) }
+    # Every request body a multi-request hub recorded, in order (a single-request record yields one).
+    function HubBodies([string]$rec) {
+        if (-not $rec) { return @() }
+        $parts = $rec -split '---BODY---'
+        if ($parts.Count -le 1) { return @() }
+        $out = @()
+        for ($i = 1; $i -lt $parts.Count; $i++) {
+            $b = $parts[$i]
+            $cut = $b.IndexOf("`n===REQ ")
+            if ($cut -ge 0) { $b = $b.Substring(0, $cut) }
+            $out += $b.Trim()
+        }
+        return $out
+    }
 
     # The module reports on [Console]::Error, which writes to the PROCESS stderr handle and therefore
     # bypasses an in-process `2>&1` entirely. A child pwsh makes it a native child, whose stderr IS
@@ -337,6 +365,98 @@ exit $script:AgentqTrackExit
     Check '16b another bare word is still refused, so the allowance is scoped to push' ($d2.Code -eq 2 -and $d2.Text -match "unknown argument 'bubble'") "exit=$($d2.Code) $($d2.Text)"
     $d3 = DispatcherRun @('trackers', '--', 'push', '-DryRun', '-KeyFile', $keyFile)
     Check '16c the `-- push` spelling keeps working' ($d3.Code -eq 0 -and $d3.Text -match 'DRYRUN') "exit=$($d3.Code) $($d3.Text)"
+
+    # A ceiling the module cannot honour is a usage error, not a silent split into one-repo requests:
+    # the floor is what keeps `-BatchBytes 900` (measured: exit 2, zero requests) from ever reaching the
+    # wire, and it is validated before the index is even read.
+    Start-FakeHub -Status 200 -Reason 'OK' -RespBody '{"count":1}' -MaxRequests 1
+    $floorHub = "http://127.0.0.1:$($script:HubPort)/v1"
+    $mf = ModuleRun 'trackers' @('push', '-BatchBytes', '12', '-Hub', $floorHub, '-KeyFile', $keyFile)
+    Stop-FakeHub
+    $frec = if (Test-Path -LiteralPath $script:HubRec) { [IO.File]::ReadAllText($script:HubRec) } else { '' }
+    # The message itself is NOT assertable through ModuleRun: the module writes it on [Console]::Error,
+    # which bypasses an in-process 2>&1, so Text is empty by design and asserting on it was my bug. The
+    # usage line is checked against the source instead - a refusal nobody can discover is the real defect.
+    Check '16d a ceiling below the floor exits 2 and sends nothing' ($mf.Code -eq 2 -and @(HubBodies $frec).Count -eq 0) "exit=$($mf.Code) requests=$(@(HubBodies $frec).Count)"
+    Check '16e the usage line documents -BatchBytes' ($src -match '\[-BatchBytes <n>\]') 'the usage line does not name the flag'
+
+    # ---- 17/18. a push past the ceiling goes out in batches, and the batching is load-bearing ---------
+    # The gateway caps every /v1/* body at 12 MB (MAX_BODY_BYTES, apps/gateway/src/server.ts) and the
+    # index grows with each repository added, so a push must not depend on ONE request fitting. The
+    # route upserts a row per repo (unique owner+repo), so the union of the batches IS the index: 6 repos
+    # under a 1024-byte ceiling must arrive as 6 requests whose bodies together name every repo, with the
+    # envelope (version/generatedAt) preserved on each one.
+    $batchHome = Join-Path $tmp 'batchhome'
+    New-Item -ItemType Directory -Force (Join-Path $batchHome 'trackers') | Out-Null
+    # The fixture must be LARGER than the ceiling or the split never runs: the module short-circuits when
+    # the whole body already fits (`$Body.Length -le $BatchBytes`, where that Body is the index file's own
+    # bytes), so an empty 6-repo index under a 1 KB ceiling is ONE request by design - measured, not
+    # assumed (requests=1). Ten items per repo is the shape a growing fleet reaches anyway.
+    $bitems = @(1..10 | ForEach-Object { [ordered]@{ id = "K$_"; status = 'open'; title = 'a tracker item with a plausible title' } })
+    $brepos = @()
+    for ($i = 1; $i -le 6; $i++) { $brepos += [ordered]@{ repo = "repo$i"; root = "X:\repo$i"; trackers = @([ordered]@{ name = 'plan'; items = $bitems }); drift = @() } }
+    $bidxPath = Join-Path $batchHome 'trackers\index.json'
+    WriteText $bidxPath ([ordered]@{ version = 7; generatedAt = '2026-01-02T00:00:00.000Z'; repos = $brepos } | ConvertTo-Json -Depth 10)
+    $env:AGENTQ_HOME = $batchHome
+    Check '17pre the fixture index is larger than the ceiling it is pushed under' ((Get-Item -LiteralPath $bidxPath).Length -gt 1024) ('bytes=' + (Get-Item -LiteralPath $bidxPath).Length)
+    Start-FakeHub -Status 200 -Reason 'OK' -RespBody '{"count":1}' -MaxRequests 6
+    $bhub = "http://127.0.0.1:$($script:HubPort)/v1"
+    $m = ModuleRun 'trackers' @('push', '-BatchBytes', '1024', '-Hub', $bhub, '-KeyFile', $keyFile)
+    Stop-FakeHub
+    $brec = if (Test-Path -LiteralPath $script:HubRec) { [IO.File]::ReadAllText($script:HubRec) } else { '' }
+    $bodies = @(HubBodies $brec)
+    Check '17 a 6-repo index under a 1024-byte ceiling is sent as 6 requests' ($bodies.Count -eq 6) "requests=$($bodies.Count) exit=$($m.Code) "
+    # The envelope is compared by INSTANT, never as a string: a batch re-serialises the parsed index, and
+    # ConvertFrom-Json turns an ISO timestamp into [datetime], so ConvertTo-Json re-renders it in an
+    # equivalent form that drops the `.000` ('2026-01-02T00:00:00.000Z' -> '2026-01-02T00:00:00Z').
+    # Measured, not assumed - comparing the literal string made this case red while the module was right.
+    # Both forms parse to the same instant (the gateway's parseDate does `new Date(raw)`), so the check
+    # is on the value; a batch that LOST the timestamp still fails, which is what the case is for.
+    $wantAt = [datetime]::Parse('2026-01-02T00:00:00.000Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+    $seen = @(); $envelopeOk = $true
+    foreach ($b in $bodies) {
+        try { $o = $b | ConvertFrom-Json } catch { $envelopeOk = $false; continue }
+        if (@($o.repos).Count -ne 1) { $envelopeOk = $false }
+        if ($o.version -ne 7) { $envelopeOk = $false }
+        $got = if ($o.generatedAt -is [datetime]) { $o.generatedAt } elseif ($o.generatedAt) { [datetime]::Parse("$($o.generatedAt)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
+        if ($null -eq $got -or $got.ToUniversalTime() -ne $wantAt.ToUniversalTime()) { $envelopeOk = $false }
+        $seen += "$(@($o.repos)[0].repo)"
+    }
+    Check '17a every batch carries the envelope (version + timestamp instant) and exactly one repo' $envelopeOk "bodies=$($bodies.Count)"
+    Check '17b the batches together name all 6 repos, so the split drops nothing' (@($seen | Sort-Object -Unique).Count -eq 6) ($seen -join ',')
+    Check '17c the run reports the split and the total' ($m.Code -eq 0 -and $m.Text -match 'in 6 batches' -and $m.Text -match 'ok: pushed 6 repo\(s\)') $m.Text
+    # The un-split path must stay ONE request with the original one-line report.
+    Start-FakeHub -Status 200 -Reason 'OK' -RespBody '{"count":1}' -MaxRequests 1
+    $bhub2 = "http://127.0.0.1:$($script:HubPort)/v1"
+    $m = ModuleRun 'trackers' @('push', '-Hub', $bhub2, '-KeyFile', $keyFile)
+    Stop-FakeHub
+    $brec = if (Test-Path -LiteralPath $script:HubRec) { [IO.File]::ReadAllText($script:HubRec) } else { '' }
+    Check '17d an index under the ceiling is still ONE request with the unchanged success line' ((@(HubBodies $brec).Count -eq 1) -and ($m.Text -match 'ok: pushed 6 repo\(s\) to') -and ($m.Text -notmatch 'batch')) $m.Text
+
+    # ---- 18. MUTATION CONTROL 4: the split is what 17 measures ----------------------------------------
+    # A copy whose split helper always returns one batch must send ONE request and never claim batches,
+    # so 17's request count and 17c's "in N batches" cannot be passing for an unrelated reason.
+    $needleB = 'if ($Body.Length -le $BatchBytes -or $repos.Count -le 1) {'
+    $mutB = Join-Path $tmp 'mut-batch.ps1'
+    Check '18 the mutation target line exists in the module' ($src.Contains($needleB)) 'needle not found'
+    WriteText $mutB ($src.Replace($needleB, 'if ($true) {'))
+    $childB = Join-Path $tmp 'child-batch.ps1'
+    WriteText $childB (@'
+param([string]$Mod,[string]$Root,[string]$Hub,[string]$Key)
+. $Mod
+$script:AgentqTrackModuleRoot = $Root   # the copy lives in %TEMP%; point the resolver at the real ps\bin
+Invoke-AgentqTrackers -Arguments @('push','-BatchBytes','1024','-Hub',$Hub,'-KeyFile',$Key)
+exit $script:AgentqTrackExit
+'@)
+    Start-FakeHub -Status 200 -Reason 'OK' -RespBody '{"count":1}' -MaxRequests 1
+    $bhub3 = "http://127.0.0.1:$($script:HubPort)/v1"
+    $ErrorActionPreference = 'Continue'
+    $mo = @(& $hostExe -NoProfile -File $childB -Mod $mutB -Root $binDir -Hub $bhub3 -Key $keyFile 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $mutBExit = $LASTEXITCODE
+    Stop-FakeHub
+    $mrec = if (Test-Path -LiteralPath $script:HubRec) { [IO.File]::ReadAllText($script:HubRec) } else { '' }
+    Check '18a with the split disabled it is ONE request and the batch report is gone (17 is load-bearing)' ($mutBExit -eq 0 -and @(HubBodies $mrec).Count -eq 1 -and $mo -notmatch 'in \d+ batches') "exit=$mutBExit requests=$(@(HubBodies $mrec).Count) $mo"
+    $env:AGENTQ_HOME = $savedHome
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

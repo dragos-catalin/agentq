@@ -182,7 +182,8 @@
       "slo second red",
       "hook reachability",
       "perf",
-      "tracker lint"
+      "tracker lint",
+      "trackers"
     ]
   },
   "sharedCloneMode": "warn",
