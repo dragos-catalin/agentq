@@ -124,6 +124,12 @@ $map = [ordered]@{
   'hooks\resident\hookc4.c' = 'hooks\resident\hookc4.c'
   'hooks\resident\build-client.ps1' = 'hooks\resident\build-client.ps1'
   'hooks\resident\verify-resident.ps1' = 'hooks\resident\verify-resident.ps1'
+  # 2026-11-28: verify-resident.ps1 starts this file as its silent peer (case 5, the only fixture that can
+  # prove the CLIENT's own budget). It was in the checkout but NOT in this map, so an installed copy ran
+  # that case with no peer, took the no-server fallback at ~1449 ms and reported `deadline=False` - while
+  # the same revision passed from a source directory. An acceptance check that only passes in the folder
+  # the author ran it from is worse than none. Guarded by test-install.ps1 check 0b.
+  'hooks\resident\dummy-silent.ps1' = 'hooks\resident\dummy-silent.ps1'
   'hooks\resident\README.md' = 'hooks\resident\README.md'
   'tests\test-lease-chat.ps1' = 'bin\test-lease-chat.ps1'; 'tests\test-land-pregate.ps1' = 'bin\test-land-pregate.ps1'; 'tests\test-land-wait.ps1' = 'bin\test-land-wait.ps1'; 'tests\test-land-pregate-stale-ref.ps1' = 'bin\test-land-pregate-stale-ref.ps1'
   # 2026-11-23: land-autoreap (a wedged holder whose gate is green) + land-requeue (put the ticket back at
