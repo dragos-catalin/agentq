@@ -6,7 +6,9 @@
 # Checks, all static except the -RepoSuites ones (a `pwsh` spawn of run-all, no suite is executed):
 #   1  every file a suite references (Join-Path $PSScriptRoot/$stage/$bin/$hooks/$root) is a map key
 #   2  every key in the map exists in THIS checkout (a fresh clone otherwise throws in install.ps1)
-#   3  every mapped tests/ file is tracked by git (an untracked one breaks CI even though it works here)
+#   3  every map key is TRACKED by git. An untracked one passes the land gate (its pool checkout carries
+#      the caller's untracked files) and then throws in every clean checkout: 2026-11-28 main shipped a
+#      `bin\wip-snapshot.ps1` map entry with the file untracked and `install` exited 1 on both halves.
 #   4  gateSuites.<repo> names real suites, is non-empty, contains `status readonly` (owner, 2026-11-22)
 #      and every suite it names is fully installed - a gate you cannot install is a gate that cannot run
 #   5  landGate.<repo> exists and drives that persisted list (-RepoSuites), never a repeated literal list
@@ -120,14 +122,22 @@ Check 'the install map and the suite table are both parseable' ($suiteBlock.Leng
 $refCount = @(Get-SuiteRefs $suiteBlock).Count
 Check 'the suite references are readable (not an empty match)' ($refCount -ge 60) "extracted $refCount Join-Path references"
 
+# Every map key must be TRACKED, not merely present - and the old version indexed ONLY `ps/tests`, so the
+# `bin\` half of the same defect was invisible (measured: a clean checkout of main reported just
+# `tests\test-wip-snapshot.ps1` untracked while `bin\wip-snapshot.ps1` was the file install.ps1 throws on).
 function Get-TrackedSet([string]$RepoRoot) {
   $s = @{}
-  # git answers repo-relative (`ps/tests/x.ps1`); the map keys are ps-relative (`tests\x.ps1`).
-  foreach ($l in @(& git -C $RepoRoot ls-files -- ps/tests 2>$null)) {
+  # git answers repo-relative (`ps/bin/x.ps1`); the map keys are ps-relative (`bin\x.ps1`).
+  foreach ($l in @(& git -C $RepoRoot ls-files -- ps 2>$null)) {
     $n = "$l" -replace '/', '\'
-    if ($n -match '(?i)^ps\\tests\\(.+)$') { $s["tests\$($Matches[1])".ToLowerInvariant()] = $true }
+    if ($n -match '(?i)^ps\\(.+)$') { $s["$($Matches[1])".ToLowerInvariant()] = $true }
   }
   $s
+}
+# Pure, so a mutation proves it fires without a git repo: the keys a clean checkout would not have.
+function Get-UntrackedKeys([string[]]$MapKeys, $Tracked, [string[]]$Except = @()) {
+  $ex = @{}; foreach ($e in $Except) { $ex["$e".ToLowerInvariant()] = $true }
+  @($MapKeys | Where-Object { -not $Tracked.ContainsKey("$_".ToLowerInvariant()) -and -not $ex["$_".ToLowerInvariant()] })
 }
 
 # An exception is not a hole: it is PRINTED on every run, and the guard says when it went stale.
@@ -169,13 +179,11 @@ $absentBare = @($absent | Where-Object { -not $trackExcept.ContainsKey($_) })
 Check 'every map key exists in this checkout (or is an excepted in-flight file)' ($absentBare.Count -eq 0) "missing files: $($absentBare -join ', ')"
 foreach ($a in $absentExcepted) { Note "EXCEPTED (absent in a clean checkout): $a - $($trackExcept[$a])" }
 
-# --- 3: every mapped tests/ file is tracked (what CI checks out) ----------------------------------
+# --- 3: every map key is tracked (what CI and a pool gate checkout actually hold) ------------------
 $tracked = Get-TrackedSet $repoRoot
-$untracked = @($mapKeys | Where-Object { "$_".ToLowerInvariant().StartsWith('tests\') -and -not $tracked.ContainsKey("$_".ToLowerInvariant()) })
-$untrackedExcepted = @($untracked | Where-Object { $trackExcept.ContainsKey($_) })
-$untrackedBare = @($untracked | Where-Object { -not $trackExcept.ContainsKey($_) })
-Check 'every mapped tests/ file is tracked by git (or excepted, and printed)' ($untrackedBare.Count -eq 0) "untracked and not excepted: $($untrackedBare -join ', ')"
-foreach ($u in $untrackedExcepted) { Note "EXCEPTED (tracking breaks CI): $u - $($trackExcept[$u])" }
+$untracked = @(Get-UntrackedKeys $mapKeys $tracked @($trackExcept.Keys))
+Check 'every map key is tracked by git (or excepted, and printed)' ($untracked.Count -eq 0) "untracked and not excepted: $($untracked -join ', ')"
+foreach ($u in @($untracked | Where-Object { $trackExcept.ContainsKey($_) })) { Note "EXCEPTED (untracked: it would break every clean checkout): $u - $($trackExcept[$u])" }
 foreach ($e in $trackExcept.Keys) {
   if ($tracked.ContainsKey($e.ToLowerInvariant())) { Note "the exception for $e is now STALE (the file is tracked) - drop it from the guard" }
   elseif ($mapKeys -notcontains $e) { Note "the exception for $e is STALE (no such map key) - drop it from the guard" }
@@ -301,6 +309,15 @@ try {
   [IO.File]::WriteAllText($mutCfg2, '{ "taskSlotsPerRepo": 10 }', [Text.UTF8Encoding]::new($false))
   $r3 = Invoke-RunAllList $mutCfg2 $runAll
   Check 'a config without gateSuites.<repo> is refused (exit 2), never a silent full run' ($r3.Code -eq 2 -and @($r3.Out | Where-Object { $_ -match 'gateSuites' }).Count -gt 0) "exit=$($r3.Code) out=$($r3.Out -join ' | ')"
+
+  # MUTATION 3: an untracked map key must be DETECTED (check 3 is not vacuous). Pure: the tracked set is
+  # copied and one key dropped, which is exactly the state a checkout that never committed that file is
+  # in - and the state main was in on 2026-11-28 with bin\wip-snapshot.ps1.
+  $dropped = @($mapKeys | Where-Object { "$_" -match '\\' })[0]
+  $mutTracked = @{}; foreach ($k in $mapKeys) { $mutTracked["$k".ToLowerInvariant()] = $true }
+  $mutTracked.Remove("$dropped".ToLowerInvariant())
+  $mutUn = @(Get-UntrackedKeys $mapKeys $mutTracked)
+  Check 'MUTATION an untracked map key is detected' ($mutUn.Count -eq 1 -and $mutUn[0] -eq $dropped) "dropped=$dropped got=$($mutUn -join ', ')"
 
   # MUTATION 9: a fake suite whose tool is not in the map must be DETECTED (check 1 is not vacuous).
   $tmpPs = Join-Path $tmp 'ps'
