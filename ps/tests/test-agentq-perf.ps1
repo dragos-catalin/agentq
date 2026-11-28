@@ -186,6 +186,18 @@ try {
   # (the journal only says `done` for exit 0); the outcome column lives in the recorder's `perf` event.
   Check 'the run still wrote its own terminal journal events' (@(Journal-Events $aqHome | Where-Object { "$($_.event)" -in 'done', 'fail' }).Count -ge 1)
 
+  # ---- 2b. the off switch: AGENTQ_NO_PERF=1 records nothing ----------------------------------------
+  # Documented in the module header and the switch the A/B overhead measurement depends on, so an off
+  # switch that did not switch anything off would quietly poison every before/after number anyone took
+  # with it. The store is asserted against the ONE line check 2 produced, not against zero - a zero here
+  # could equally mean the store broke, which is a different defect with a different fix.
+  $env:AGENTQ_NO_PERF = '1'
+  Run-Aq $Aq @('run', '-Resource', $resource, '-Lane', 'quick', '-Purpose', 'perf suite off switch', '-MinFreeGB', '0', '--', 'pwsh', '-NoProfile', '-Command', 'exit 0')
+  Check 'the run still ran with recording off (exit 0)' ($script:LastExit -eq 0) "got $($script:LastExit)"
+  Check 'AGENTQ_NO_PERF=1 records nothing (check 2 line is still the only one)' (@(Perf-Lines $aqHome).Count -eq 1) "got $(@(Perf-Lines $aqHome).Count) line(s)"
+  Check 'AGENTQ_NO_PERF=1 journals no perf event' (@(Journal-Events $aqHome | Where-Object { "$($_.event)" -eq 'perf' }).Count -eq 1) "got $(@(Journal-Events $aqHome | Where-Object { "$($_.event)" -eq 'perf' }).Count)"
+  Remove-Item Env:\AGENTQ_NO_PERF -ErrorAction SilentlyContinue
+
   # ---- 3. the baseline: a read creates none, -RefreshBaseline is the ONLY writer -------------------
   $baseline = Join-Path $aqHome 'perf\baseline.json'
   Run-Aq $Aq @('perf', '-Json')
