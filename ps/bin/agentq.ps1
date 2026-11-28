@@ -37,7 +37,7 @@ COMMANDS (all accept -Repo <path>; default = current dir's repo. -ExpectRepo <pa
   agentq run     -Resource build -Purpose "why" -- <command...>   queue, hold, run, release
                   -Resource may be a short kind (build|install|deploy:<target>|commit) —
                   expanded to <kind>:<repo>; build also takes build:machine (cap 2) and
-                  waits for >= -MinFreeGB RAM (default 6).
+                  waits for >= -MinFreeGB RAM (config key minFreeGB, else 12).
   agentq commit  -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]
                   under commit:<repo>: add+commit ONLY those paths, trailers
                   Agent-Session / Agent-Purpose, then fetch+merge+push with retry.
@@ -152,7 +152,8 @@ $Repo = $null; $ExpectRepo = $null; $State = $null; $Reason = $null; $Id = $null
 # $script: - the script scope IS the top scope, so a $script: reset after the parse loop would wipe it
 # (the 2026-11-22 class that silently dropped -Lane/-Priority/-Capacity).
 $PickSession = $null
-$Capacity = 1; $TimeoutMin = 60; $StaleMin = 10; $Last = 30; $Hours = 12; $MinFreeGB = 6
+$Capacity = 1; $TimeoutMin = 60; $StaleMin = 10; $Last = 30; $Hours = 12; $MinFreeGB = 12
+$MinFreeGBGiven = $false
 $All = $false; $NoPush = $false; $NoWait = $false; $Json = $false; $CapacityGiven = $false
 $StaleOnly = $false; $IdleHours = [double]0; $Reclaim = $false; $Track = $false
 # timings: a flag this dispatcher does not type itself is forwarded verbatim to agentq-timings.ps1, so a
@@ -268,7 +269,7 @@ while ($i -lt $argv.Count) {
     'last' { $Last = [int](& $next) }
     'limit' { $Last = [int](& $next) }
     'hours' { $Hours = [double](& $next) }
-    'minfreegb' { $MinFreeGB = [double](& $next) }
+    'minfreegb' { $MinFreeGB = [double](& $next); $MinFreeGBGiven = $true }
     'all' { $All = $true }
     'nopush' { $NoPush = $true }
     'nowait' { $NoWait = $true }
@@ -413,6 +414,12 @@ while ($i -lt $argv.Count) {
   }
   $i++
 }
+# The queue memory floor is a CONFIG floor, not a private literal (ADR 0014 D3). The declared floor is
+# 12 GB and the other floor in bin\agentq-config.json (minFreeCommitGB) already says 12, while this one
+# was a bare `$MinFreeGB = 6` no key could reach: adding a `minFreeGB` key to the config changed nothing
+# (verified 2026-11-28), so `agentq doctor`'s machine-memory row printed two floors for one concept.
+# Order, as docs/agent-contract.md 3 declares it: the -MinFreeGB flag, then the key, then the default.
+if (-not $MinFreeGBGiven) { $MinFreeGB = Get-MinFreeGB }
 # TASK 3: reject a comma-joined value on a parameter that holds ONE value.
 # `pwsh -NoProfile -File agentq.ps1 -Repo a,b` does NOT build an array: PowerShell's `-File` binder hands the
 # whole `a,b` token to the parameter as ONE string, so the verb quietly looks up a repo literally named
@@ -1434,6 +1441,14 @@ function Get-LandFreezeMaxMin {
   if ($c.ContainsKey('landFreezeMaxMin') -and $null -ne $c['landFreezeMaxMin']) { return [double]$c['landFreezeMaxMin'] }
   30.0
 }
+# 2026-11-28 (ADR 0014 D3): the queue memory floor reads the config key, the same shape as
+# Get-LandFreezeMaxMin. A floor that exists only as a code literal cannot be tuned by the config that
+# claims to own it, and `agentq doctor` had to print it as a second number for one concept.
+function Get-MinFreeGB {
+  $c = Get-Config
+  if ($c.ContainsKey('minFreeGB') -and $null -ne $c['minFreeGB']) { return [double]$c['minFreeGB'] }
+  12.0
+}
 function Test-MarkExpired($m) {
   if (-not $m -or "$($m.resource)" -notmatch '^land:') { return $false }
   $max = Get-LandFreezeMaxMin
@@ -1604,8 +1619,8 @@ function Wait-Turn($ticket, [int]$timeoutMin, [scriptblock]$extraGate, [object[]
 
 # ---- one machine-memory authority (D3, ADR 0014) -------------------------------------------------
 # "How much memory must be free before work starts" was answered in three places with three numbers:
-#   * the queue gate     -MinFreeGB, default 6, handed to Test-FreeRam;
-#   * the burst gate     -MinFreeGB * 2 = 12, an inline x2 that named no config key;
+#   * the queue gate     -MinFreeGB, config key minFreeGB (12), handed to Test-FreeRam;
+#   * the burst gate     -MinFreeGB * 2 = 24, an inline x2 that named no config key;
 #   * the adaptive cap   machineCapAdaptive.minFreeRamGB / minFreeCommitGB = 24 / 24.
 # Get-MachineMemory is the ONE place that reads them, next to the live numbers, so they can be shown
 # side by side (`agentq doctor` row `machine-memory`) and `unified` says whether they still agree.
@@ -3016,7 +3031,7 @@ if (-not $script:ReadOnly -and $Verb.ToLowerInvariant() -notin 'since', 'help', 
 # parsing both from this file). `agentq help` is the index an agent reads in one step; `agentq help
 # <verb>` is the usage. This is why `run` is the only verb an agent needs to remember.
 $script:AqHelp = [ordered]@{
-  'run' = @{ g = 'Queue & run'; u = 'run -Resource <build|install|commit|deploy:<target>|slot:<repo>:<slot>|any name> -Purpose "why" [-- <cmd>] [-Lane interactive|quick|gate|heavy|batch] [-Priority -50..50] [-MinFreeGB 6] [-TimeoutMin n] [-Where local|cloud|auto] [-Ws <ws>] [-NoWait]'; d = 'queue for a resource, hold it, run the command, release; a cloud run also leaves runs/<jobid>.log and one row in the repo run journal (docs/RUNS.md or RUNS.md), idempotent by job id'; e = 'agentq run -Resource build -Purpose "typecheck" -- pnpm typecheck' }
+  'run' = @{ g = 'Queue & run'; u = 'run -Resource <build|install|commit|deploy:<target>|slot:<repo>:<slot>|any name> -Purpose "why" [-- <cmd>] [-Lane interactive|quick|gate|heavy|batch] [-Priority -50..50] [-MinFreeGB 12] [-TimeoutMin n] [-Where local|cloud|auto] [-Ws <ws>] [-NoWait]'; d = 'queue for a resource, hold it, run the command, release; a cloud run also leaves runs/<jobid>.log and one row in the repo run journal (docs/RUNS.md or RUNS.md), idempotent by job id'; e = 'agentq run -Resource build -Purpose "typecheck" -- pnpm typecheck' }
   'acquire' = @{ g = 'Queue & run'; u = 'acquire -Resource R [-Purpose p] [-Capacity n] [-NoWait]'; d = 'low-level: take one ticket and print its id (scripting; `run` does this for you)' }
   'release' = @{ g = 'Queue & run'; u = 'release -Resource R -Id <ticket> [-Reason "..."]'; d = 'low-level: give back a ticket taken with `acquire`' }
   'status' = @{ g = 'Queue & run'; u = 'status [<repo>] [-All] [-Json]'; d = 'who holds what, waiters, stale, marks, leases, releases, load'; e = 'agentq status --json | ConvertFrom-Json' }
