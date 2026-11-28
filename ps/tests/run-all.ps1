@@ -30,6 +30,13 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'bin'; $hooks = Join-Path $root 'hooks'
 # test-agentq.ps1 resolves agentq.ps1 next to itself: run it from a temp copy beside bin/.
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('aq-runall-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+# The tracker-lint suite lives at the REPOSITORY root (tools\), not under ps\: vitest runs it from there,
+# while this runner - which also runs INSTALLED, where the suite sits in bin\ beside agentq.ps1 - needs
+# whichever copy exists. Resolved into a variable BEFORE the table on purpose: the table's own guard
+# (test-install-wiring.ps1) extracts a map-key requirement from every `Join-Path <var> '<file>'` in it, and
+# a bare `node '<path>'` is not a file the install map has to carry under ps\.
+$trackerLint = Join-Path $PSScriptRoot 'tracker-lint.test.mjs'
+if (-not (Test-Path -LiteralPath $trackerLint)) { $trackerLint = Join-Path (Split-Path -Parent $root) 'tools\tracker-lint.test.mjs' }
 $suites = [ordered]@{
   'agentq v1'      = @('-File', (Join-Path $stage 'test-agentq.ps1'))
   'agentq v3'      = @('-File', (Join-Path $stage 'test-agentq-v3.ps1'))
@@ -71,6 +78,11 @@ $suites = [ordered]@{
     # red. It was runnable by hand and by NOTHING else. Registered here and in install.ps1 in the same
     # slice; 'install wiring' pins the two together.
     'autosync wip snapshot' = @('-File', (Join-Path $PSScriptRoot 'test-autosync-wip-snapshot.ps1'))
+  # 2026-11-28: the snapshotter's own suite, brought into the repo with its tool. It carries three
+  # regression cases for the defects a stale copy of this suite shipped (a `function Git` shadowing `git`
+  # so `& git` recurses; `(@(Git ...).Out)[0]` returning a [System.Char]; `git status --porcelain`
+  # collapsing a new directory to `?? docs/`), each PROVEN by mutation so a green run cannot be vacuous.
+  'wip snapshot'   = @('-File', (Join-Path $PSScriptRoot 'test-wip-snapshot.ps1'), '-Snapshotter', (Join-Path $bin 'wip-snapshot.ps1'))
   'guard shared'   = @('-File', (Join-Path $PSScriptRoot 'test-guard-shared.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   'shared commit'  = @('-File', (Join-Path $PSScriptRoot 'test-agentq-shared-commit.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'guard cloud'    = @('-File', (Join-Path $PSScriptRoot 'test-guard-cloud.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
@@ -140,6 +152,15 @@ $suites = [ordered]@{
   # is a red nothing enforces. Paired with install.ps1 map entries in this same slice - 'install wiring'
   # pins the two lists, so a suite the installed gate cannot run is impossible.
   'slo second red' = @('-Command', "node '$(Join-Path $PSScriptRoot 'slo-second-red.test.mjs')'; if (`$LASTEXITCODE) { exit `$LASTEXITCODE } else { 'PASS slo second red selftest' }")
+  # 2026-11-28 (per-run lane timing): the perf module records every lane run and answers `agentq perf`.
+  # The suite drives a REAL `agentq run` against an isolated AGENTQ_HOME, so it needs the LIVE agentq.ps1 -
+  # the same shape as 'agentq v2' / 'land changelog'. Paired with the install.ps1 map entries in this same
+  # slice: 'install wiring' pins the two lists, so a suite the installed gate cannot run is impossible.
+  'perf'           = @('-File', (Join-Path $PSScriptRoot 'test-agentq-perf.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-11-28: the tracker-registry linter had a node:test suite that ONLY vitest ran, so a regression in
+  # the door every landing goes through was invisible to the agentq gate. Registered here and in
+  # install.ps1's $outMap in this same slice - the path variable is resolved above the table.
+  'tracker lint'   = @('-Command', "node '$trackerLint'; if (`$LASTEXITCODE) { exit `$LASTEXITCODE } else { 'PASS tracker lint selftest' }")
   # 2026-11-28: the resident acceptance check must never measure a live copy that is not this checkout's
   # copy - that is how a fixed verifier "passed" against the old one. The suite drives it with
   # -CheckSource only, so it spawns and kills no host and is safe on any machine.

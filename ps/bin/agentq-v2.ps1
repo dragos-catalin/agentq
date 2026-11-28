@@ -3669,6 +3669,11 @@ function Invoke-Land {
       Write-Journal @{ event = 'land-merge-exit'; resource = $res; branch = $Onto; ticket = $t.id; repo = $repo.Name }
       $mergeLock = $null
     }
+    # perf (agentq-perf.ps1): land:<repo> ends here. $script:LandExit is pre-initialised to $null in
+    # agentq.ps1, so this read is StrictMode-safe even when the land threw before reaching its own
+    # result - and $null means "no exit code", which `[int]$null` would have reported as 0 (a success).
+    $pfExit = if ($null -ne $script:LandExit) { [int]$script:LandExit } else { $script:PerfNoExit }
+    Complete-TicketRun $t $(if ($pfExit -eq 0) { 'done' } elseif ($pfExit -eq $script:PerfNoExit) { 'ended' } else { 'fail' }) $pfExit
     Remove-Item -LiteralPath $t.file, "$($t.file).hb" -Force -ErrorAction SilentlyContinue
   }
 }

@@ -69,6 +69,10 @@ $map = [ordered]@{
   # devcloud F2: cloud placement client + its tests
   # shared-clone fast-forward + park (scheduled task git-autosync)
   'bin\git-autosync.ps1' = 'bin\git-autosync.ps1'; 'tests\test-git-autosync.ps1' = 'bin\test-git-autosync.ps1'; 'tests\test-guard-shared.ps1' = 'hooks\test-guard-shared.ps1'; 'tests\test-autosync-wip-snapshot.ps1' = 'bin\test-autosync-wip-snapshot.ps1'
+  # 2026-11-28: the snapshotter itself had a repo copy that the install never deployed (only the
+  # git-wip-snapshot wrapper travelled), and its suite ran nowhere. Paired with the run-all.ps1 entry -
+  # 'install wiring' pins the two, and the suite is handed <bin>\wip-snapshot.ps1 at run time.
+  'bin\wip-snapshot.ps1' = 'bin\wip-snapshot.ps1'; 'tests\test-wip-snapshot.ps1' = 'bin\test-wip-snapshot.ps1'
   'bin\agentq-cloud.ps1' = 'bin\agentq-cloud.ps1'; 'tests\test-agentq-cloud.ps1' = 'bin\test-agentq-cloud.ps1'; 'tests\test-guard-cloud.ps1' = 'hooks\test-guard-cloud.ps1'
   # Bounded prewarm of a suspended workspace before an agent needs it (see prewarm-cloud.ps1).
   'bin\prewarm-cloud.ps1' = 'bin\prewarm-cloud.ps1'; 'tests\test-prewarm-cloud.ps1' = 'bin\test-prewarm-cloud.ps1'
@@ -213,6 +217,12 @@ $map = [ordered]@{
   # hook suites that sit there, so a suite parked in bin\ leaves the hook counted as untested.
   'tests\test-user-prompt-resume.ps1' = 'hooks\test-user-prompt-resume.ps1'
   'tests\test-agentq-approve.ps1' = 'bin\test-agentq-approve.ps1'
+  # 2026-11-28 (per-run lane timing): the perf module records EVERY lane run and answers `agentq perf`.
+  # agentq.ps1 dot-sources it unconditionally, so an installed agentq without it would fail at the first
+  # ticket removal - and its own suite drives a REAL `agentq run`, so it needs the installed copy. Paired
+  # with the run-all.ps1 entries in this same slice; 'install wiring' pins the two lists together.
+  'bin\agentq-perf.ps1' = 'bin\agentq-perf.ps1'
+  'tests\test-agentq-perf.ps1' = 'bin\test-agentq-perf.ps1'
   # 2026-11-21: `agentq run` runs its child at the resolved repo root when the caller is OUTSIDE the
   # repo, and keeps the caller's nested directory when INSIDE (commit 37fdf67, "a brand-new slot
   # starts hollow").
@@ -397,7 +407,11 @@ foreach ($k in $map.Keys) {
 # get this explicit arm, kept out of $map (the manifest count is pinned to that map) and out of $drift
 # (whose ordering step indexes $map). A source that is absent is SKIPPED in silence - the suite's
 # snapshot legitimately lacks the repository root, and a warning there would read as a defect.
-$outMap = [ordered]@{ '..\tools\track.mjs' = 'bin\track.mjs'; '..\tools\tracker-lint.mjs' = 'bin\tracker-lint.mjs' }
+# 2026-11-28: + the tracker-lint SUITE. `pnpm test` = vitest at the repository root runs it from tools\,
+# but the agentq gate list (`agentq-config.json` -> gateSuites.agentq) runs the installed tree, where the
+# suite must sit beside bin\agentq.ps1. Installing it is what lets the gate own the same coverage the
+# vitest config does; without this line the gate entry would look for a file nobody shipped.
+$outMap = [ordered]@{ '..\tools\track.mjs' = 'bin\track.mjs'; '..\tools\tracker-lint.mjs' = 'bin\tracker-lint.mjs'; '..\tools\tracker-lint.test.mjs' = 'bin\tracker-lint.test.mjs' }
 $outDrift = @()
 foreach ($k in $outMap.Keys) {
   $a = Join-Path $src $k
