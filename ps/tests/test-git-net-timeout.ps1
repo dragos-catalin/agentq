@@ -119,6 +119,78 @@ if ($fns.Count -eq 2) {
   Check 'autosync control: a healthy fetch is not killed' ($LASTEXITCODE -eq 0) "exit=$LASTEXITCODE"
 }
 
+# ---- 4. the enumeration: no network git verb is awaited unbounded ---------------------------------
+# 2026-11-28: the wedge above existed in nine files across bin/ and hooks/. Sections 1-3 prove the
+# wrappers bound; this one keeps the class CLOSED, because a new raw `git fetch` in any of these files
+# is the same bug with a new address (it once held `land:<repo>` for 55 minutes). A network verb is
+# allowed when the line goes through a wrapper (Invoke-GitNet / Invoke-GitBounded / autosync G) or
+# carries the inline belt-and-braces (-c http.lowSpeedTime=), which abandons a transfer stalled below
+# 1 KB/s for 30 s and keeps the caller's own `$LASTEXITCODE` semantics.
+# $Allowed may only SHRINK. Its single entry is deploy-clean.ps1: the fix is written but installing a
+# hooks file needs an owner ticket for the trust surface, so the line is pinned here instead of left
+# ungated. Delete the entry in the same change that installs the fix.
+# Walk past `git`'s global options (and past a bare `G`) to the SUBCOMMAND, so `git stash push` is not
+# mistaken for a network push and `git -c k=v fetch` is still seen as one.
+function Get-NetGitSubcommand([string]$t) {
+  $t = $t.Trim()
+  if ($t.StartsWith('&')) { $t = $t.Substring(1).Trim() }
+  $toks = @($t -split '\s+')
+  if ($toks.Count -eq 0) { return '' }
+  if ($toks[0] -eq 'G') { $i = 1 } elseif ($toks[0] -match '^git(\.exe)?$') { $i = 1 } else { return '' }
+  if ($i -eq 0) { return '' }
+  while ($i -lt $toks.Count) {
+    $tk = $toks[$i].Trim('"', "'")
+    if ($tk -in @('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '-P')) { $i += 2; continue }
+    if ($tk -like '--*=*' -or $tk.StartsWith('-')) { $i++; continue }
+    break
+  }
+  if ($i -ge $toks.Count) { return '' }
+  "$($toks[$i].Trim('"', "'"))"
+}
+$Allowed = @('hooks/deploy-clean.ps1')   # paths below are relative to ps/
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$scan = @()
+foreach ($dir in 'bin', 'hooks') {
+  $scan += @(Get-ChildItem -Path (Join-Path $root $dir) -Filter '*.ps1' -File -ErrorAction SilentlyContinue)
+}
+Check 'the enumeration sees the real tree' ($scan.Count -ge 10) "found only $($scan.Count) *.ps1 under bin/ + hooks/ - wrong root?"
+$raw = @(); $callersG = @(); $definersG = @()
+foreach ($f in $scan) {
+  $rel = ($f.FullName.Substring($root.Length + 1) -replace '\\', '/')
+  $text = [IO.File]::ReadAllLines($f.FullName)
+  $definesG = @($text | Where-Object { $_ -match '^\s*function\s+G\b' }).Count -gt 0
+  if ($definesG) { $definersG += $rel }
+  if ($Allowed -contains $rel) { continue }
+  $n = 0
+  foreach ($line in $text) {
+    $n++
+    $t = $line.Trim()
+    # comments and prose ("git-autosync - keep a shared clone's branch...") are not invocations
+    if (-not $t -or $t.StartsWith('#')) { continue }
+    if ($t -match '^&?\s*G\s') { $callersG += "$rel`:$n" }
+    $sub = Get-NetGitSubcommand $t
+    if ($sub -notin @('fetch', 'push', 'ls-remote', 'pull', 'clone')) { continue }
+    # a call through a wrapper is bounded by the wrapper (asserted in 4b and in section 3)
+    if ($t -match '^\s*(&\s*)?(Invoke-GitNet|Invoke-GitBounded)\b') { continue }
+    if ($t -match '^\s*(&\s*)?G\s' -and $definesG) { continue }
+    if ($t -match 'http\.lowSpeedTime=') { continue }
+    $raw += "$rel`:$n ($sub)"
+  }
+}
+Check 'every network git verb in ps/bin + ps/hooks is bounded' ($raw.Count -eq 0) ("unbounded: " + ($raw -join ', '))
+# The bare-`G` exemption above is only sound while every caller lives in a file that DEFINES G (whose
+# definition is asserted bounded below). A caller in another file would be trusted for nothing.
+$orphanG = @($callersG | Where-Object { $rel = ($_ -split ':')[0]; $definersG -notcontains $rel })
+Check 'every file that calls the bare G wrapper defines it' ($orphanG.Count -eq 0) ("callers without a definition: " + ($orphanG -join ', '))
+
+# 4b. git-publish.ps1's own G wrapper bounds the network verbs it is handed (it is a separate script
+# and cannot see agentq-v2's Invoke-GitNet), so the enumeration above may trust a `G push` line.
+$pubPath = Join-Path $root 'bin\git-publish.ps1'
+$pubAst = [System.Management.Automation.Language.Parser]::ParseFile($pubPath, [ref]$null, [ref]$null)
+$pubG = @($pubAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'G' }, $true))
+Check 'git-publish G is extractable by AST' ($pubG.Count -eq 1) "found $($pubG.Count)"
+Check 'git-publish G bounds the network verbs it runs' ($pubG.Count -eq 1 -and $pubG[0].Extent.Text -match 'http\.lowSpeedTime=') 'G would push/fetch without any transfer bound'
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Write-Host "fail=$fail"
 exit ([int]($fail -gt 0))

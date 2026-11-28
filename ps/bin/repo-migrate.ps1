@@ -30,7 +30,9 @@ New-Item -ItemType Directory -Force $bundles | Out-Null
 
 function Push-Ref([string]$r, [string]$sha, [string]$ref) {
   & git -C $r update-ref $ref $sha
-  & git -C $r push -q --no-verify origin "${sha}:$ref" 2>$null
+  # 2026-11-28: bound the network verb - the push is verified right below, so a stalled transfer must
+  # abandon and fail the verification instead of holding the migration forever.
+  & git -C $r -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 push -q --no-verify origin "${sha}:$ref" 2>$null
   $remote = "$((& git -C $r ls-remote origin $ref 2>$null) | Select-Object -First 1)" -split '\s+' | Select-Object -First 1
   if ($remote -ne $sha) { throw "push $ref not verified on origin" }
 }

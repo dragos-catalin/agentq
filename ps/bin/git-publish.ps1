@@ -39,6 +39,9 @@ function G {
   $a = @($args)
   # backup refs never run the repo's pre-push gates (brivio verify took minutes per WIP ref)
   if ($a[0] -eq 'push') { $a = @('push', '--no-verify') + $a[1..($a.Count - 1)] }
+  # 2026-11-28: a NETWORK verb can wedge on its own pipes (git has no wall-clock timeout). Make the
+  # child itself abandon a stalled transfer so a snapshot can never hold the machine-wide queue.
+  if ($a[0] -in 'fetch', 'push', 'ls-remote', 'pull', 'clone') { $a = @('-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=30') + $a }
   & git -C $Path @a; if ($LASTEXITCODE -ne 0) { throw "git $a failed ($LASTEXITCODE)" }
 }
 function Get-AgeRecipient {
@@ -150,15 +153,16 @@ if (-not $hasHead) {
       foreach ($b in $big) { git -C $Path rm -q --cached -- $b | Out-Null }
       if ($big) { Act "snapshot dropped $($big.Count) files > $MaxMB MB" }
       $tree = (git -C $Path write-tree).Trim()
-      $prev = ((git -C $Path ls-remote origin "refs/heads/$Branch" 2>$null) -split '\s' | Select-Object -First 1)
-      if ($prev) { git -C $Path fetch -q origin "refs/heads/${Branch}" 2>$null }
+      # 2026-11-28: bound every network verb here too (best-effort lines keep their exit-code semantics).
+      $prev = ((git -C $Path -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 ls-remote origin "refs/heads/$Branch" 2>$null) -split '\s' | Select-Object -First 1)
+      if ($prev) { git -C $Path -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q origin "refs/heads/${Branch}" 2>$null }
       if (-not $prev) { $prev = git -C $Path rev-parse --verify --quiet "refs/heads/$Branch" 2>$null }
       $base = 'HEAD'
       # filtered remote (git-push-filtered rewrote history): parent the snapshot on the remote branch tip
-      $rcur = ((git -C $Path ls-remote origin "refs/heads/$cur" 2>$null) -split '\s' | Select-Object -First 1)
+      $rcur = ((git -C $Path -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 ls-remote origin "refs/heads/$cur" 2>$null) -split '\s' | Select-Object -First 1)
       $lcur = (git -C $Path rev-parse HEAD).Trim()
       if ($rcur -and $rcur -ne $lcur) {
-        git -C $Path fetch -q origin "refs/heads/$cur" 2>$null
+        git -C $Path -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q origin "refs/heads/$cur" 2>$null
         git -C $Path merge-base --is-ancestor $rcur $lcur 2>$null
         if ($LASTEXITCODE -ne 0) { $base = $rcur; Act "snapshot parented on remote $cur (filtered history)" }
       }
