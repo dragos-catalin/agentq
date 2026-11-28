@@ -579,7 +579,9 @@ function Test-DoctorMachineMemory {
   # The free-RAM/commit floors are a property of the MACHINE, not of the fixture state, so a suite that
   # asserts exact warning counts must be able to switch the check off (same idea as AGENTQ_DOCTOR_NO_TASKS).
   if ($env:AGENTQ_DOCTOR_NO_MEMORY -eq '1') { Add-DoctorSummary 'machine-memory' 'skipped (AGENTQ_DOCTOR_NO_MEMORY=1)'; return }
-  $mm = Get-MachineMemory ([double]$MinFreeGB)
+  # Get-MinFreeGB, not the raw $MinFreeGB: the row must print the floor the queue gate actually uses
+  # (config key -> flag), otherwise it reports the code default and 3 GB config would still print 12.
+  $mm = Get-MachineMemory (Get-MinFreeGB)
   $nums = ($mm.floors -join ' / ')
   $detail = "ram $($mm.ramGB) GB, commit $($mm.commitGB) GB free; floors: queue $($mm.queueFloorGB) GB, burst $($mm.burstFloorGB) GB, commit guard $($mm.commitGuardGB) GB, adaptive ram $($mm.ramFloorGB) GB / commit $($mm.commitFloorGB) GB"
   if ($mm.unified) { Add-DoctorRow 'machine-memory' 'pass' '' "$detail (one number everywhere)" }

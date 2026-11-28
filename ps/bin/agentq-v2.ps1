@@ -1954,11 +1954,16 @@ function Invoke-Who {
   $jsonRows = @()
   foreach ($l in $rows) {
     $purp = "$(P $l 'purpose' '')"; if ($purp.Length -gt 46) { $purp = $purp.Substring(0, 46) }
+    # D8 (owner 2026-11-28): the CHAT the lease belongs to AND that chat's age, so a single window's many
+    # leases (all under one `term-<pid>` session) can be told apart - the session id alone implied one holder.
+    # chatId = the FIRST chat binding ('' when the lease has none); chatAgeMin = how long that chat has run.
+    $ci = Get-LeaseChatInfo $l
+    $chatId = $(if ($ci.key -eq 'chat') { $ci.id } else { '' })
     # why the next sweep takes it or not (idea 4): held | recent work | chat grace | stale.
-    $row = [ordered]@{ repo = $l.repo; slot = $l.slot; role = (P $l 'role' ''); session = (P $l 'session' ''); idleMin = $l.idleMin; chatIdleMin = (P $l 'chatIdleMin' $null); alive = [bool]$l.alive; stale = [bool]$l.stale; why = "$(P $l 'why' '')"; purpose = "$(P $l 'purpose' '')"; path = (P $l 'path' '') }
+    $row = [ordered]@{ repo = $l.repo; slot = $l.slot; role = (P $l 'role' ''); session = (P $l 'session' ''); idleMin = $l.idleMin; chatIdleMin = (P $l 'chatIdleMin' $null); chatId = $chatId; chatAgeMin = $ci.ageMin; alive = [bool]$l.alive; stale = [bool]$l.stale; why = "$(P $l 'why' '')"; purpose = (P $l 'purpose' ''); path = (P $l 'path' '') }
     if ($Json) { $jsonRows += $row; continue }
-    Write-Output ("{0,-10} {1,-10} {2,-8} {3,-13} idle {4,7}m  chat {5,7}  alive {6,-5} {7,-5} why={8,-12} {9}" -f `
-        $l.repo, $l.slot, (P $l 'role' ''), (P $l 'session' ''), $l.idleMin, $(if ($null -ne (P $l 'chatIdleMin' $null)) { (P $l 'chatIdleMin') } else { '-' }), [bool]$l.alive, $(if ($l.stale) { 'STALE' } else { '' }), "$(P $l 'why' '')", $purp)
+    Write-Output ("{0,-10} {1,-10} {2,-8} {3,-13} idle {4,7}m  chat {5,-40} alive {6,-5} {7,-5} why={8,-12} {9}" -f `
+      $l.repo, $l.slot, (P $l 'role' ''), (P $l 'session' ''), $l.idleMin, (Format-LeaseChatCell $l), [bool]$l.alive, $(if ($l.stale) { 'STALE' } else { '' }), "$(P $l 'why' '')", $purp)
   }
   if ($Json) { @{ leases = $jsonRows } | ConvertTo-Json -Depth 4 }
   else {

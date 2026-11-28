@@ -271,11 +271,21 @@ try {
   Check 'C4 the SLOT SHARE line prints my held vs my share ALWAYS (not only while competing)' ($src -match 'SLOT SHARE \{0\}/\{1\} held by \{2\}')
   Check 'C4 the SLOT SHARE line prints the number that compete' ($src -match '\$\(\$sh\.sessions\) \$unitTxt compete')
   Check 'C4 the SLOT SHARE held list uses the chat tag (id + age per lease)' ($src -match '\$\(Format-LeaseChatTag \$_\)')
-  # C5: the `who` wiring lives in the PATCH (agentq-v2.ps1 is ACTIVE-OWNER -> patch, not edit here)
-  $patchFile = 'E:\gh\.scratch\slot-share-clarity.patch'
-  $pt = if (Test-Path -LiteralPath $patchFile) { Get-Content -LiteralPath $patchFile -Raw } else { '' }
-  Check 'C5 the who patch adds a chat column and chatId/chatAgeMin to the row' `
-    ($pt -match 'Format-LeaseChatCell' -and $pt -match 'chatId = \$chatId' -and $pt -match 'chatAgeMin = \$ci\.ageMin') "patch=$patchFile present=$([bool]$pt)"
+  # C5 (2026-11-28, LAND-BLOCKER FIX): judge the LIVE source, never a machine-local artifact. The old form
+  # read a patch under E:\gh\.scratch, so the suite PASSED on the machine that authored it and FAILED
+  # everywhere else (`present=False`) - the cloud land gate has no E:\gh\.scratch, so 1 of 53 suites was
+  # red for EVERY agentq land, for every agent. The wiring it guarded is now in the tree, so assert the
+  # tree: hermetic, and stronger (a patch text can match while the file it patches loses the row).
+  $v2Path = Join-Path (Split-Path $Aq) 'agentq-v2.ps1'
+  $srcV2 = if (Test-Path -LiteralPath $v2Path) { Get-Content -LiteralPath $v2Path -Raw } else { '' }
+  Check 'C5 agentq-v2.ps1 sits next to agentq.ps1 (the who wiring is in the tree)' ($srcV2.Length -gt 0) "path=$v2Path"
+  Check 'C5 the who row computes the chat id and carries chatId/chatAgeMin in the row' `
+    ($srcV2 -match 'chatId = \$chatId' -and $srcV2 -match 'chatAgeMin = \$ci\.ageMin') "path=$v2Path"
+  Check 'C5 the who row renders its chat cell through Format-LeaseChatCell' ($srcV2 -match 'Format-LeaseChatCell \$l') "path=$v2Path"
+  # non-vacuity: the predicate above must FAIL on the wiring removed (a real check, not a tautology)
+  $v2Mut = $srcV2 -replace 'chatAgeMin = \$ci\.ageMin', 'chatAgeMin = 0'
+  Check 'C5 the C5 predicate is not vacuous (removing the wiring fails it)' `
+    (-not ($v2Mut -match 'chatId = \$chatId' -and $v2Mut -match 'chatAgeMin = \$ci\.ageMin')) 'fixture-mutation'
 } catch { Check 'A the helpers run' $false "$_" }
 
 # ---------------------------------------------------------------- part B: end to end on the real lease path
