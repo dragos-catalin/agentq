@@ -117,6 +117,23 @@ idleSec,queueDepth}],"unavailable":[{ws,why}]}`), on stdout and nothing else - t
   sleeps, so it needs no network): the kill happens at the bound, is journaled with the verb it killed, the caller
   carries on, and a healthy fetch is neither killed nor journaled.
 
+- `agentq trackers push` uploads the merged tracker INDEX to the Codwen hub and now **splits the request under
+  the gateway body cap** instead of failing as one oversized POST. Measured on today's index: 10,761,304 bytes
+  against the gateway's `MAX_BODY_BYTES` of 12,582,912 - 1,821,608 bytes of headroom, so ONE more tracked repo
+  would have turned the push into a 413 `payload_too_large` and every repo after it worse. `-BatchBytes <n>`
+  (default 9,000,000, floor 1024) caps each POST; the envelope is copied and its `repos` narrowed to the batch,
+  so each batch is a complete, idempotent upsert per `(owner, repo)` - the ingest never deletes a row absent from
+  a batch, which is exactly what makes a subset safe. Repos are packed greedily in index order against their
+  compact per-repo sizes, so the report reads `batch 1/2: 37 repo(s), 8786484 bytes` then
+  `batch 2/2: 2 repo(s), 281140 bytes`, and `pushed 39 repo(s) in 2 batches`. New suite
+  `tests/test-agentq-trackers.ps1` (18 checks): a 6-repo fixture under a 1024-byte ceiling makes SIX requests,
+  a 512-byte ceiling is refused with exit 2, and the mutation that defeats the fast path (`if ($true)`) gives one
+  request and no batch report. The second batch's timestamp re-renders as `2026-01-02T00:00:00Z` because
+  `ConvertFrom-Json` yields a `[datetime]`: the wrapper is not byte-identical to the sender's envelope, so the
+  assertion that compared the literal string was wrong, not the module (the doc comment said byte-parity and was
+  corrected with it). The verb is a registered gate (`gateSuites.agentq`, with an input-map entry so it is skipped
+  when its own inputs are untouched).
+
 ### Fixed
 
 - **The install gate could be held for hours by a wedge, silently.** `ps/install.ps1` took
