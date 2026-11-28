@@ -39,6 +39,9 @@ const EXPECTED = [
     "agentq_lesson",
     "agentq_lessons",
     "agentq_lease",
+    "agentq_msg_inbox",
+    "agentq_msg_send",
+    "agentq_msg_watch",
     "agentq_note",
     "agentq_propose",
     "agentq_publish",
@@ -93,6 +96,44 @@ describe("argument vectors", () => {
     it("filters lessons by repo and caps with -Limit", () => {
         expect(mcpArgv.lessons({})).toEqual(["lessons"]);
         expect(mcpArgv.lessons({ repo: "codai", limit: 10 })).toEqual(["lessons", "-Repo", "codai", "-Limit", "10"]);
+    });
+
+    it("builds a directed message send with the addressee as ONE element", () => {
+        expect(mcpArgv.msgSend({ to: "repo:vitals", message: "are you editing the runner?" })).toEqual([
+            "ask",
+            "-To",
+            "repo:vitals",
+            "-Message",
+            "are you editing the runner?",
+        ]);
+        expect(mcpArgv.msgSend({ to: "session:abc", message: "hello there", resource: "build:vitals" })).toEqual([
+            "ask",
+            "-To",
+            "session:abc",
+            "-Message",
+            "hello there",
+            "-Resource",
+            "build:vitals",
+        ]);
+    });
+
+    it("reads the inbox by id, with -All and -Json", () => {
+        expect(mcpArgv.msgInbox({})).toEqual(["inbox"]);
+        expect(mcpArgv.msgInbox({ id: "a1b2c3d4" })).toEqual(["inbox", "-Id", "a1b2c3d4"]);
+        expect(mcpArgv.msgInbox({ all: true, json: true })).toEqual(["inbox", "-All", "-Json"]);
+    });
+
+    it("sends the watch flags on the '--' channel the parser leaves alone", () => {
+        expect(mcpArgv.msgWatch({})).toEqual(["inbox", "--", "--watch"]);
+        expect(mcpArgv.msgWatch({ timeoutSec: 25, purpose: "build:vitals" })).toEqual([
+            "inbox",
+            "--",
+            "--watch",
+            "--timeout",
+            "25",
+            "--purpose",
+            "build:vitals",
+        ]);
     });
 
     it("builds `agentq run` with the command after --", () => {

@@ -148,3 +148,105 @@ describe("cli against a real daemon", () => {
         expect(refused.stderr).toContain("frozen");
     });
 });
+
+/**
+ * The directed agent-to-agent channel: `msg.send` makes a message exist and wakes every long-poller,
+ * `msg.subscribe` is that long-poll. Files stay the source of truth; the daemon is only a wake-up.
+ */
+describe("daemon agent-to-agent messaging (msg.*)", () => {
+    interface SubResult {
+        messages: Array<{ id: string }>;
+        timeout: boolean;
+        waitedMs: number;
+    }
+    const fresh = (): string => mkdtempSync(join(tmpdir(), "agentq-msgs-"));
+    const record = (id: string, to: string, message: string): Record<string, unknown> => ({
+        v: 1,
+        id,
+        to,
+        message,
+        state: "open",
+        from: { session: "alice" },
+    });
+
+    it("msg.subscribe wakes the instant a matching message is sent", async () => {
+        const msgsDir = fresh();
+        const started = Date.now();
+        const waiting = call<SubResult>(ep, "msg.subscribe", {
+            msgsDir,
+            addresses: ["session:bob"],
+            excludeSession: "bob",
+            timeoutMs: 10_000,
+        });
+        setTimeout(() => {
+            void call(ep, "msg.send", { msgsDir, id: "aaaa1111", record: record("aaaa1111", "session:bob", "ping") });
+        }, 200);
+        const got = await waiting;
+        expect(got.timeout).toBe(false);
+        expect(got.messages.map((m) => m.id)).toEqual(["aaaa1111"]);
+        expect(Date.now() - started).toBeLessThan(5_000);
+    });
+
+    it("returns empty on timeout: known ids and other targets do not wake the subscriber", async () => {
+        const msgsDir = fresh();
+        await call(ep, "msg.send", { msgsDir, id: "aaaa1111", record: record("aaaa1111", "session:bob", "old") });
+        await call(ep, "msg.send", {
+            msgsDir,
+            id: "bbbb2222",
+            record: record("bbbb2222", "session:carol", "elsewhere"),
+        });
+        const got = await call<SubResult>(ep, "msg.subscribe", {
+            msgsDir,
+            addresses: ["session:bob"],
+            excludeSession: "bob",
+            known: ["aaaa1111"],
+            timeoutMs: 300,
+        });
+        expect(got.timeout).toBe(true);
+        expect(got.messages).toEqual([]);
+    });
+
+    it("treats `any` as addressed but never a message from myself", async () => {
+        const msgsDir = fresh();
+        await call(ep, "msg.send", { msgsDir, id: "dddd4444", record: record("dddd4444", "any", "broadcast") });
+        // The sender (alice) subscribing with its own session excluded filters its own broadcast out.
+        const mine = await call<SubResult>(ep, "msg.subscribe", {
+            msgsDir,
+            addresses: ["session:alice"],
+            excludeSession: "alice",
+            timeoutMs: 300,
+        });
+        expect(mine.timeout).toBe(true);
+        const other = await call<SubResult>(ep, "msg.subscribe", {
+            msgsDir,
+            addresses: ["session:bob"],
+            excludeSession: "bob",
+            timeoutMs: 1_000,
+        });
+        expect(other.messages.map((m) => m.id)).toEqual(["dddd4444"]);
+    });
+
+    it("writes the file once and never overwrites an existing message", async () => {
+        const msgsDir = fresh();
+        const first = await call<{ written: boolean }>(ep, "msg.send", {
+            msgsDir,
+            id: "cccc3333",
+            record: record("cccc3333", "any", "first"),
+        });
+        expect(first.written).toBe(true);
+        const second = await call<{ written: boolean }>(ep, "msg.send", {
+            msgsDir,
+            id: "cccc3333",
+            record: record("cccc3333", "any", "second"),
+        });
+        expect(second.written).toBe(false);
+        const raw = JSON.parse(readFileSync(join(msgsDir, "cccc3333.json"), "utf8")) as { message: string };
+        expect(raw.message).toBe("first");
+    });
+
+    it("rejects an id that would escape the msgs dir", async () => {
+        await expect(call(ep, "msg.send", { msgsDir: fresh(), id: "../evil", record: {} })).rejects.toMatchObject({
+            code: -32602,
+        });
+    });
+});

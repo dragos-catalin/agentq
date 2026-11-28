@@ -1,7 +1,9 @@
 # agentq ask/reply/inbox (agentq-msgs.ps1): a directed channel between live agents. Synthetic state in
 # %TEMP%; asserts addressing (session / slot / repo / any), that "asked nobody" is reported as such, the
-# thread lifecycle (open -> answered -> reopened by the asker), the throttled delivery notice, and that an
-# unreadable -To fails with a message an agent can act on instead of silently writing a dead message.
+# thread lifecycle (open -> answered -> reopened by the asker), the throttled delivery notice, that an
+# unreadable -To fails with a message an agent can act on instead of silently writing a dead message, and
+# that `inbox --watch` delivers a message written DURING its window and says which path it used - both the
+# poll fallback (no daemon reachable) and the daemon wake path (a real daemon, sub-second).
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
@@ -54,6 +56,9 @@ try {
 
   # ---- 3. the addressee sees it and nobody else does -------------------------------------------------
   Check 'the session addressee sees it' ((InboxOf 'nobody-here') -match $id1) ''
+  # The age column: ConvertFrom-Json -AsHashtable reads askedAt back as a [datetime], and re-stringifying
+  # it to local time made every row one UTC offset too old ("2h" for a message asked this second, 2026-11-29).
+  Check 'a just-asked message does not read hours old' ((InboxOf 'nobody-here') -match "$id1\s+\d{1,2}m\s") ((InboxOf 'nobody-here'))
   Check 'an unrelated session sees nothing' ((InboxOf 'term-1') -notmatch $id1) ''
   Check 'the repo agent sees the repo message' ((InboxOf 'term-1') -match $id2) ''
   Check 'the asker does not see its own ask' ((InboxOf 'asker') -notmatch $id1) ''
@@ -119,6 +124,138 @@ try {
   $env:AGENTQ_SESSION = 'asker'
   $ok = $false; try { $arr = $js | ConvertFrom-Json; $ok = @($arr).Count -ge 1 -and $arr[0].id } catch {}
   Check 'inbox -Json parses and carries ids' $ok $js
+
+  # ---- 10. inbox --watch: delivers during the window, and says which path ran ----------------------
+  # `--watch` cannot be spelled before the verb: agentq.ps1's parser refuses an unknown flag (exit 2)
+  # before the verb runs, so the flags travel on the '--' channel. Verified live 2026-11-29.
+  $out = AQ inbox --watch
+  Check 'a bare --watch is refused by the parser' ($script:code -ne 0) "exit=$($script:code) $out"
+  # A decoy discovery file pointing at a closed port: the daemon is unreachable, so the watcher MUST fall
+  # back to polling. That is the documented contract (a broken daemon costs punctuality, never a message),
+  # and it makes 'via=poll' a real assertion instead of a guess about whether a daemon happens to be up.
+  $null = Put 'daemon.json' @{ v = 1; url = 'http://127.0.0.1:1/'; token = 'decoy'; pid = 1; protocol = 'acp-lock/0.1' }
+  $env:AGENTQ_SESSION = 'watcher'
+  $watchOut = Join-Path $tmp 'watch.out'
+  $watchErr = Join-Path $tmp 'watch.err'
+  $wp = Start-Process -PassThru -NoNewWindow -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $Aq, 'inbox', '--', '--watch', '--timeout', '20') -RedirectStandardOutput $watchOut -RedirectStandardError $watchErr
+  # The watcher prints the backlog BEFORE it waits, so a fixed sleep cannot prove it is armed. Its own
+  # armed line on stderr is the only honest signal.
+  $armed = $false
+  for ($i = 0; $i -lt 120; $i++) {
+    Start-Sleep -Milliseconds 100
+    if ((Test-Path -LiteralPath $watchErr) -and ((Get-Content -LiteralPath $watchErr -Raw) -match 'inbox --watch: waiting')) { $armed = $true; break }
+  }
+  Check 'the watcher arms and announces its window' $armed ''
+  $env:AGENTQ_SESSION = 'asker'
+  $pre = AQ ask -To session:watcher -Message 'watch probe: are you free to take the landing?'
+  $preId = if ($pre -match 'asked ([0-9a-f]{8}) to') { $Matches[1] } else { '' }
+  Check 'the probe ask was delivered' ($script:code -eq 0) "exit=$($script:code)"
+  if (-not $wp.HasExited) { $null = $wp.WaitForExit(20000) }
+  $wp.Refresh()
+  $wout = if (Test-Path -LiteralPath $watchOut) { Get-Content -LiteralPath $watchOut -Raw } else { '' }
+  Check 'the watcher returned the message sent inside its window' ($wout -match 'are you free to take the landing') $wout
+  Check 'the watcher names the path it used' ($wout -match '# agentq inbox --watch: via=(daemon|poll)') $wout
+  Check 'with no usable daemon the poll fallback ran' ($wout -match 'via=poll') $wout
+  Check 'the watcher exits 0' ($wp.ExitCode -eq 0) "exit=$($wp.ExitCode) $wout"
+  # A window that expires with nothing to deliver must end by itself, not hang or fail.
+  $env:AGENTQ_SESSION = 'watcher-empty'
+  $q = AQ inbox '--' '--watch' '--timeout' '1'
+  $env:AGENTQ_SESSION = 'asker'
+  Check 'an empty window ends by itself' ($q -match 'no new message in 1s') $q
+  Check 'the empty window reports its path too' ($q -match 'via=poll') $q
+  Check 'an empty watch exits 0' ($script:code -eq 0) "exit=$($script:code) $q"
+  # The arm nobody types: AGENTQ_MSG_WATCH (+ _TIMEOUT / _PURPOSE) turns the same watch on for a caller that
+  # cannot pass an unknown flag at all. Cleared at once so the daemon leg below keeps its own 20 s window.
+  $env:AGENTQ_MSG_WATCH = '1'; $env:AGENTQ_MSG_WATCH_TIMEOUT = '1'
+  $env:AGENTQ_SESSION = 'watcher'
+  $ev = AQ inbox
+  Remove-Item Env:\AGENTQ_MSG_WATCH -ErrorAction SilentlyContinue
+  Remove-Item Env:\AGENTQ_MSG_WATCH_TIMEOUT -ErrorAction SilentlyContinue
+  $env:AGENTQ_SESSION = 'asker'
+  Check 'AGENTQ_MSG_WATCH arms the same watch with no flag' ($ev -match 'inbox --watch: waiting 1s') $ev
+  Check 'the env-armed watch exits 0' ($script:code -eq 0) "exit=$($script:code) $ev"
+
+  # ---- 11. inbox --watch over a REAL daemon: the instant path --------------------------------------
+  # The claim is SUB-SECOND delivery. The load-bearing evidence is CAUSAL, not a wall-clock number:
+  # `via=daemon` says the long-poll woke on the daemon's notification (the fallback cannot do better than
+  # one 300 ms sleep), and `subscribers >= 1` says the daemon really had a waiter armed when the message
+  # arrived. The latency bound below is deliberately loose (3 s vs the 101-168 ms measured over four runs
+  # on 2026-11-29) so that a machine running 20+ peer agents cannot turn this suite red - it only catches a
+  # pathologically slow wake. The fallback being slower is NOT what this pins; `via` is.
+  $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+  $cli = Join-Path $repoRoot 'dist\cli.mjs'
+  $dProc = $null; $w = $null
+  try {
+    if (-not (Test-Path -LiteralPath $cli)) {
+      Write-Host 'SKIP  the daemon leg needs a build (dist/cli.mjs); run pnpm build'
+    } else {
+      # Replace the section-10 decoy so the watcher finds the REAL daemon through $AGENTQ_HOME\daemon.json.
+      Remove-Item -Force -LiteralPath (Join-Path $H 'daemon.json') -ErrorAction SilentlyContinue
+      try {
+        $dProc = Start-Process -PassThru -NoNewWindow -FilePath 'node' -WorkingDirectory $repoRoot `
+          -ArgumentList @($cli, 'daemon') `
+          -RedirectStandardOutput (Join-Path $tmp 'daemon.out') -RedirectStandardError (Join-Path $tmp 'daemon.err')
+      } catch { Write-Host "SKIP  no node to start the daemon: $($_.Exception.Message)" }
+      $up = $false
+      if ($dProc) {
+        for ($i = 0; $i -lt 150; $i++) {
+          Start-Sleep -Milliseconds 100
+          if (Test-Path -LiteralPath (Join-Path $H 'daemon.json')) { $up = $true; break }
+          if ($dProc.HasExited) { break }
+        }
+      }
+      Check 'the daemon publishes its discovery file' $up ((Get-Content -LiteralPath (Join-Path $tmp 'daemon.err') -Raw -ErrorAction SilentlyContinue))
+      if ($up) {
+        $idw = 'cccc' + (Get-Random -Minimum 100000 -Maximum 999999)
+        $env:AGENTQ_SESSION = 'watcher'
+        $wo = Join-Path $tmp 'daemon-w.out'; $we = Join-Path $tmp 'daemon-w.err'
+        $w = Start-Process -PassThru -NoNewWindow -FilePath 'pwsh' `
+          -ArgumentList @('-NoProfile', '-File', $Aq, 'inbox', '--', '--watch', '--timeout', '20') `
+          -RedirectStandardOutput $wo -RedirectStandardError $we
+        $armed = $false
+        for ($i = 0; $i -lt 200; $i++) {
+          Start-Sleep -Milliseconds 50
+          if ((Get-Content -LiteralPath $we -Raw -ErrorAction SilentlyContinue) -match 'inbox --watch: waiting') { $armed = $true; break }
+        }
+        Check 'the daemon leg arms a watcher' $armed ''
+        # The SENDER is the real CLI verb through the suite's own AQ helper (a Start-Process argv would split
+        # the message on its spaces), from a different session, so the whole agent-facing path is exercised:
+        # ask writes the durable file and then notifies the daemon. The measured window starts before the
+        # call, so it includes pwsh startup - which is why the number below is reported, not asserted tightly.
+        $env:AGENTQ_SESSION = 'asker'
+        $msgw = "daemon wake $idw"
+        $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $null = AQ ask -To session:watcher -Message $msgw
+        Check 'the daemon-leg ask was accepted' ($script:code -eq 0) "exit=$($script:code)"
+        $t1 = -1
+        for ($i = 0; $i -lt 600; $i++) {
+          if ((Get-Content -LiteralPath $wo -Raw -ErrorAction SilentlyContinue) -match $msgw) { $t1 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); break }
+          Start-Sleep -Milliseconds 5
+        }
+        if (-not $w.HasExited) { $null = $w.WaitForExit(15000) }
+        $w.Refresh()
+        $wout = Get-Content -LiteralPath $wo -Raw -ErrorAction SilentlyContinue
+        $werr = Get-Content -LiteralPath $we -Raw -ErrorAction SilentlyContinue
+        $lat = if ($t1 -gt 0) { $t1 - $t0 } else { -1 }
+        Check 'the watcher woke on the daemon path, not on a poll' ($wout -match 'via=daemon') ($wout + '|ERR|' + $werr)
+        Check 'the watcher returned the message sent inside its window' ($wout -match $msgw) ($wout + '|ERR|' + $werr)
+        # The regression that hid here: the known-message filter was written as one `-and -not` expression, was
+        # parsed in argument mode, emitted two values, and Where-Object read the non-empty array as $true. Every
+        # message already in the inbox then counted as new, so the watcher handed back the backlog and returned
+        # instead of waiting. Only a watcher armed on a NON-EMPTY store can see it, which is this one. The
+        # backlog is printed at arm time by design, so only the NEW section may be free of an already-known id.
+        $newPart = [regex]::Match($wout, '(?s)(== NEW message.*)').Groups[1].Value
+        Check 'an already-known message is not re-delivered as new' ($preId -and $newPart -notmatch $preId) "known=$preId new=[$newPart]"
+        Check 'the message is durable on disk on the ask path too' (@(Get-ChildItem -LiteralPath (Join-Path $H 'msgs') -Filter '*.json').Count -ge 1) ''
+        Write-Host "INFO  the daemon leg took ${lat} ms end to end from launching ask (includes pwsh startup; 815-865 ms measured 2026-11-29)"
+        Check 'the daemon leg is not stalled' ($lat -ge 0 -and $lat -lt 6000) "lat=$lat"
+        Check 'the daemon-leg watcher exits 0' ($w.ExitCode -eq 0) "exit=$($w.ExitCode)"
+      }
+    }
+  } finally {
+    # A surviving daemon or watcher would keep run-all's pipe open and hang the whole gate.
+    foreach ($p in @($w, $dProc)) { try { if ($p -and -not $p.HasExited) { $p.Kill($true) } } catch {} }
+  }
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

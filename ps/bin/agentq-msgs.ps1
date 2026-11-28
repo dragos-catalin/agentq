@@ -17,6 +17,12 @@
       to once per noticeMsgMin minutes, so nobody has to poll the journal.
 
   Read: `agentq help ask`. Acting verbs: ask, reply, inbox. State: $Root/msgs, $Root/agents (read-only here).
+
+  Watch (2026-11-29): `inbox --watch [--timeout <s>] [--purpose <x>]` waits for the NEXT message for me and
+  prints it the instant it arrives. The flags travel on the '--' channel (`agentq inbox -- --watch ...`),
+  because agentq.ps1's parser refuses an unknown flag (--watch) before the verb runs; `-Wait` is accepted
+  as a shorthand, and AGENTQ_MSG_WATCH / _TIMEOUT / _PURPOSE let the MCP tool arm it too. With a daemon up
+  it is sub-second (the daemon is a wake-up only); with no daemon it polls. The durable files never change.
 #>
 
 # Per-process memo for the two identity helpers below. They are asked per MESSAGE (Test-MsgMine), and the
@@ -33,6 +39,40 @@ function Get-MsgDir {
 }
 function Read-MsgJson([string]$f) {
   try { return (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json -AsHashtable) } catch { return $null }
+}
+
+# --- the wake-up channel (daemon) -------------------------------------------------------------------
+# A message is durable in its file FIRST; the daemon only lets an `inbox --watch` hear about it at once
+# instead of on the next poll. Everything here is best-effort: any failure returns $null and the caller
+# polls instead, so a missing or broken daemon costs punctuality, never a message.
+function Get-MsgDaemon {
+  # The store's own discovery file first (a daemon started with AGENTQ_HOME = this store), then the TS
+  # default (~/.agentq), so a daemon a client (MCP) started is still reachable from here.
+  $cands = @((Join-Path $Root 'daemon.json'))
+  if ($env:USERPROFILE) { $cands += (Join-Path $env:USERPROFILE '.agentq\daemon.json') }
+  foreach ($f in $cands) {
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    $j = Read-MsgJson $f
+    if ($j -and $j['url'] -and $j['token']) { return @{ url = "$($j['url'])"; token = "$($j['token'])" } }
+  }
+  $null
+}
+function Invoke-MsgDaemonRpc([string]$Method, [hashtable]$RpcParams, [int]$TimeoutSec = 30) {
+  $d = Get-MsgDaemon
+  if (-not $d) { return $null }
+  try {
+    $body = @{ jsonrpc = '2.0'; id = 1; method = $Method; params = $RpcParams } | ConvertTo-Json -Depth 10 -Compress
+    $r = Invoke-RestMethod -Uri $d['url'] -Method Post -ContentType 'application/json' -Headers @{ Authorization = "Bearer $($d['token'])" } -Body $body -TimeoutSec $TimeoutSec -ErrorAction Stop
+    if (-not $r) { return $null }
+    if ($r.PSObject.Properties['error'] -and $r.error) { return $null }
+    if ($r.PSObject.Properties['result']) { return $r.result }
+  } catch {}
+  $null
+}
+# Wake every watcher the moment the file is on disk (the file, not this call, is the delivery). Returns
+# $true when the daemon acknowledged, so a caller can tell the fast path from the poll fallback.
+function Send-MsgNotify([string]$MsgId, $Rec) {
+  try { return [bool](Invoke-MsgDaemonRpc 'msg.send' @{ msgsDir = (Get-MsgDir); id = $MsgId; record = $Rec } 5) } catch { $false }
 }
 function Get-MyRepoName {
   try { $r = Get-RepoInfo $Repo; if ($r) { "$($r.Name)" } else { $null } } catch { $null }
@@ -139,7 +179,11 @@ function Resolve-MsgId([string]$id) {
   if ($c.Count -eq 1) { return $c[0].FullName }
   $null
 }
-function Format-MsgAge([string]$ts) {
+# Deliberately untyped: ConvertFrom-Json -AsHashtable hands `askedAt` over as a [datetime], and a [string]
+# parameter would re-stringify it in LOCAL time, after which ParseUtc read it as local - every row showed
+# an age exactly one UTC offset too old ("2h" for a message written this second, on a UTC+2 machine).
+# Left as-is, ParseUtc's own [datetime] branch handles both shapes correctly.
+function Format-MsgAge($ts) {
   try {
     $min = [int]((Now) - (ParseUtc $ts)).TotalMinutes
     if ($min -lt 60) { return "${min}m" }
@@ -174,6 +218,9 @@ function Invoke-Ask {
     answers = @()
   }
   Write-MsgFile $f $rec
+  # Best-effort wake-up AFTER the file is on disk: a watcher that hears it then re-reads the store and finds
+  # this message. A daemon that is absent or unreachable just means the watcher polls instead.
+  $null = Send-MsgNotify $id $rec
   Write-Journal @{ event = 'ask'; resource = "msg:$id"; to = $to; repo = $(if ($rep) { $rep } else { '' }); about = $(if ($Resource) { "$Resource" } else { '' }); message = $Message }
   $reach = Get-MsgReachable $to
   Write-Output "asked $id to $to (reachable: $reach live agent$(if ($reach -ne 1) { 's' }))"
@@ -201,7 +248,110 @@ function Invoke-Reply {
   Write-Journal @{ event = 'reply'; resource = "msg:$($m['id'])"; to = "$($m['to'])"; repo = $(if ($rep) { $rep } else { '' }); state = "$($m['state'])"; message = $Message }
   Write-Output "replied to $($m['id']) (now $($m['state']) for $($m['to']))"
 }
+function Write-MsgRow($m) {
+  $fs = if ($m['from']) { "$($m['from']['session'])" } else { '?' }
+  $fr = if ($m['from'] -and $m['from']['repo']) { " ($($m['from']['repo']))" } else { '' }
+  Write-Output "$($m['id'])  $(Format-MsgAge $m['askedAt'])  $fs$fr$(if ($m['resource']) { "  about $($m['resource'])" })"
+  Write-Output "  $([string]$m['message'] -replace "`r?`n", ' ' | ForEach-Object { if ($_.Length -gt 200) { $_.Substring(0, 200) + '...' } else { $_ } })"
+}
+function Write-MsgList($rows, [string]$label) {
+  if (-not $rows) { Write-Output "inbox: no $(if ($label -eq 'total') { '' } else { 'open ' })message(s) addressed to $Session$(if (Get-MyRepoName) { " / repo:$(Get-MyRepoName)" })"; return }
+  Write-Output "== INBOX for $Session$(if (Get-MyRepoName) { " / repo:$(Get-MyRepoName)" })  ($($rows.Count) $label)"
+  foreach ($m in $rows) { Write-MsgRow $m }
+  Write-Output ''
+  Write-Output '  agentq inbox -Id <id>                          the whole thread'
+  Write-Output '  agentq reply -Id <id> -Message "..."           answer it'
+}
+# The addresses that belong to ME as a message target: my session, every repo name I am reachable under,
+# and every slot I hold. The daemon matches a message's `to` against these strings (and the wildcard `any`).
+function Get-MyMsgAddresses {
+  $out = @("session:$Session")
+  foreach ($r in @(Get-MyRepoNames)) { if ($r) { $out += "repo:$r" } }
+  foreach ($s in @(Get-MySlotRefs)) { if ($s) { $out += "$s" } }
+  @($out | Select-Object -Unique)
+}
+# `inbox --watch` options. The flags travel on the '--' channel because agentq.ps1's parser refuses an
+# unknown flag (--watch) before the verb runs; the already-parsed -Wait / -Purpose / -Json are honoured
+# too, and the AGENTQ_MSG_WATCH* env vars let the MCP tool arm a watch without the '--' spelling.
+function Get-WatchOptions {
+  $on = $false; $secs = 25; $purp = ''; $js = [bool]$Json
+  for ($k = 0; $k -lt @($Rest).Count; $k++) {
+    $nm = "$($Rest[$k])".TrimStart('-').ToLowerInvariant()
+    if ($nm -eq 'watch') { $on = $true }
+    elseif ($nm -eq 'timeout') { if ($k + 1 -lt @($Rest).Count) { $k++; try { $secs = [int]"$($Rest[$k])" } catch {} } }
+    elseif ($nm -eq 'purpose') { if ($k + 1 -lt @($Rest).Count) { $k++; $purp = "$($Rest[$k])" } }
+    elseif ($nm -eq 'json') { $js = $true }
+  }
+  if ($Wait) { $on = $true }
+  if (-not $purp -and $Purpose) { $purp = "$Purpose" }
+  if ($env:AGENTQ_MSG_WATCH -and "$($env:AGENTQ_MSG_WATCH)" -ne '0') {
+    $on = $true
+    if ($env:AGENTQ_MSG_WATCH_TIMEOUT) { try { $secs = [int]$env:AGENTQ_MSG_WATCH_TIMEOUT } catch {} }
+    if ($env:AGENTQ_MSG_WATCH_PURPOSE) { $purp = "$env:AGENTQ_MSG_WATCH_PURPOSE" }
+  }
+  if ($secs -lt 1) { $secs = 1 }
+  @{ on = $on; secs = $secs; purpose = $purp; json = $js }
+}
+# `inbox --watch`: print the current inbox (same shape as `agentq inbox`), then wait up to <secs> for the
+# NEXT message for me and print it the instant it arrives. The daemon is only a wake-up; the durable files
+# are still re-read, which is also the poll fallback when no daemon answers.
+function Show-InboxWatch([hashtable]$W) {
+  $secs = [int]$W['secs']; $purpose = "$($W['purpose'])"; $js = [bool]$W['json']
+  $seen = @{}
+  foreach ($m in @(Get-AllMsgs | Where-Object { Test-MsgMine $_ })) { $seen["$($m['id'])"] = $true }
+  $rows = @(Get-AllMsgs | Where-Object { "$($_['state'])" -ne 'answered' } | Where-Object { Test-MsgMine $_ } |
+    Sort-Object -Property @{ Expression = { ParseUtc $_['askedAt'] } } -Descending)
+  if ($js) { ConvertTo-Json -InputObject @($rows) -Depth 6 } else { Write-MsgList $rows 'open' }
+  $addrs = @(Get-MyMsgAddresses)
+  [Console]::Error.WriteLine("# agentq inbox --watch: waiting ${secs}s for the next message ($($seen.Count) already in the inbox, agentq inbox shows them)")
+  $deadline = (Now).AddSeconds($secs); $via = 'poll'; $hit = @()
+  while (-not $hit -and (Now) -lt $deadline) {
+    $left = [int]([math]::Floor(($deadline - (Now)).TotalSeconds))
+    if ($left -lt 1) { break }
+    $arm = [int][math]::Min($left, 25)
+    $d = Invoke-MsgDaemonRpc 'msg.subscribe' @{
+      msgsDir = (Get-MsgDir); addresses = $addrs; excludeSession = "$Session"
+      purpose = $purpose; known = @($seen.Keys); timeoutMs = ($arm * 1000)
+    } ($arm + 6)
+    $daemonAnswered = [bool]$d
+    $timedOut = $false
+    if ($d) { try { $timedOut = [bool]$d['timeout'] } catch {} }
+    if (-not $daemonAnswered) { Start-Sleep -Milliseconds 300 }
+    # Always re-read the durable files: this catches a message written with no notification and it IS the
+    # poll fallback. The daemon only decides how quickly we get back here.
+    # ONE condition per stage, on purpose. Written as `Test-MsgMine $_ -and -not $seen.ContainsKey(...)` this
+    # parses in ARGUMENT mode: the command runs, `-and` then starts an expression, and the block emits TWO
+    # values. Where-Object reads a non-empty collection as $true, so the filter failed OPEN and every message
+    # already in the inbox counted as new - the watch handed back the backlog and returned instead of waiting.
+    # It hid until the suite armed a watcher with a non-empty store (2026-11-29). Keep the stages separate.
+    $hit = @(Get-AllMsgs |
+      Where-Object { Test-MsgMine $_ } |
+      Where-Object { -not $seen.ContainsKey("$($_['id'])") } |
+      Where-Object {
+        if (-not $purpose) { return $true }
+        "$($_['resource'])" -eq $purpose -or "$($_['purpose'])" -eq $purpose
+      })
+    if ($env:AGENTQ_MSGS_DEBUG) {
+      [Console]::Error.WriteLine("# agentq inbox --watch debug: known=[$((@($seen.Keys)) -join ',')] new=[$((@($hit | ForEach-Object { "$($_['id'])" })) -join ',')] daemonAnswered=$daemonAnswered timedOut=$timedOut")
+    }
+    if ($hit) { $via = if ($daemonAnswered -and -not $timedOut) { 'daemon' } else { 'poll' } }
+  }
+  if ($js) {
+    [Console]::Error.WriteLine("# agentq inbox --watch: via=$via")
+    if ($hit) { ConvertTo-Json -InputObject @($hit) -Depth 6 } else { Write-Output '[]' }
+    return
+  }
+  if ($hit) {
+    Write-Output "== NEW message(s) for $Session$(if (Get-MyRepoName) { " / repo:$(Get-MyRepoName)" })  ($($hit.Count))"
+    foreach ($m in @($hit | Sort-Object -Property @{ Expression = { ParseUtc $_['askedAt'] } })) { Write-MsgRow $m }
+    Write-Output "# agentq inbox --watch: via=$via"
+  } else {
+    Write-Output "# agentq inbox --watch: via=$via, no new message in ${secs}s"
+  }
+}
 function Show-Inbox {
+  $watch = Get-WatchOptions
+  if ($watch['on']) { Show-InboxWatch $watch; return }
   if ($Id) {
     $f = Resolve-MsgId $Id
     if (-not $f) { [Console]::Error.WriteLine("agentq inbox: no message '$Id'"); exit 2 }
@@ -222,18 +372,7 @@ function Show-Inbox {
   $rows = @(Get-AllMsgs | Where-Object { $All -or "$($_['state'])" -ne 'answered' } | Where-Object { Test-MsgMine $_ } |
     Sort-Object -Property @{ Expression = { ParseUtc $_['askedAt'] } } -Descending)
   if ($Json) { ConvertTo-Json -InputObject @($rows) -Depth 6; return }
-  if (-not $rows) { Write-Output "inbox: no $(if ($All) { '' }else { 'open ' })message(s) addressed to $Session$(if (Get-MyRepoName) { " / repo:$(Get-MyRepoName)" })"; return }
-  Write-Output "== INBOX for $Session$(if (Get-MyRepoName) { " / repo:$(Get-MyRepoName)" })  ($($rows.Count) $(if ($All) { 'total' } else { 'open' }))"
-  foreach ($m in $rows) {
-    $fs = if ($m['from']) { "$($m['from']['session'])" } else { '?' }
-    $fr = if ($m['from'] -and $m['from']['repo']) { " ($($m['from']['repo']))" } else { '' }
-    $line = "$($m['id'])  $(Format-MsgAge $m['askedAt'])  $fs$fr$(if ($m['resource']) { "  about $($m['resource'])" })"
-    Write-Output $line
-    Write-Output "  $([string]$m['message'] -replace "`r?`n", ' ' | ForEach-Object { if ($_.Length -gt 200) { $_.Substring(0, 200) + '...' } else { $_ } })"
-  }
-  Write-Output ''
-  Write-Output '  agentq inbox -Id <id>                          the whole thread'
-  Write-Output '  agentq reply -Id <id> -Message "..."           answer it'
+  Write-MsgList $rows $(if ($All) { 'total' } else { 'open' })
 }
 # Delivery without polling: any non-read-only agentq call prints the count of open messages addressed to
 # this session, at most once per noticeMsgMin minutes (the file remembers when it last showed them).

@@ -59,6 +59,35 @@ export const mcpArgv = {
         ...(a.repo ? ["-Repo", a.repo] : []),
         ...(a.limit ? ["-Limit", String(a.limit)] : []),
     ],
+    // The directed agent-to-agent channel (agentq-msgs.ps1). `send` is the one write verb; `inbox` reads;
+    // `watch` waits. The watch flags go through the parser's '--' channel, the only one that leaves an
+    // untyped flag alone (agentq.ps1 refuses an unknown flag such as --watch before the verb runs).
+    msgSend: (a: { to: string; message: string; resource?: string | undefined; repo?: string | undefined }): string[] => [
+        "ask",
+        "-To",
+        a.to,
+        "-Message",
+        a.message,
+        ...(a.resource ? ["-Resource", a.resource] : []),
+        ...(a.repo ? ["-Repo", a.repo] : []),
+    ],
+    msgInbox: (a: { id?: string | undefined; all?: boolean | undefined; json?: boolean | undefined }): string[] => [
+        "inbox",
+        ...(a.id ? ["-Id", a.id] : []),
+        ...(a.all ? ["-All"] : []),
+        ...(a.json ? ["-Json"] : []),
+    ],
+    msgWatch: (a: {
+        timeoutSec?: number | undefined;
+        purpose?: string | undefined;
+        json?: boolean | undefined;
+    }): string[] => {
+        const rest = ["--watch"];
+        if (a.timeoutSec !== undefined) rest.push("--timeout", String(a.timeoutSec));
+        if (a.purpose) rest.push("--purpose", a.purpose);
+        if (a.json) rest.push("--json");
+        return ["inbox", "--", ...rest];
+    },
     break: (a: { resource: string; reason: string; id?: string | undefined }): string[] => [
         "break",
         "-Resource",
@@ -505,6 +534,55 @@ export function buildMcpServer(ep: Endpoint, session: string): McpServer {
             annotations: { readOnlyHint: true },
         },
         (a) => scripted(AGENTQ_EXIT, () => runPwsh("agentq.ps1", mcpArgv.lessons(a), { timeoutMs: FAST_MS })),
+    );
+    server.registerTool(
+        "agentq_msg_send",
+        {
+            description:
+                "Send a directed message to another live agent and wake any agent watching its inbox the instant it arrives. The message is durable on disk, so it is delivered even when no watcher is running. A WRITE.",
+            inputSchema: {
+                to: z
+                    .string()
+                    .describe(
+                        "Address: repo:<name> | session:<term-id> | slot:<repo>:<slot> | any | owner (a bare word is read as a repo name)",
+                    ),
+                message: z.string().min(8).describe("What you need decided; one concrete message (min 8 chars)"),
+                resource: z.string().optional().describe("What it is about, e.g. a resource or a file"),
+                repo: z.string().optional().describe("Your repo, so the addressee can see where it came from"),
+            },
+        },
+        (a) => scripted(AGENTQ_EXIT, () => runPwsh("agentq.ps1", mcpArgv.msgSend(a), { timeoutMs: FAST_MS })),
+    );
+    server.registerTool(
+        "agentq_msg_inbox",
+        {
+            description:
+                "Read the messages addressed to you (your session, your repos and your slots): the list, or one whole thread by id. Read-only.",
+            inputSchema: {
+                id: z.string().optional().describe("One message id: print the whole thread"),
+                all: z.boolean().default(false).describe("Include threads already answered"),
+                json: z.boolean().default(false),
+            },
+            annotations: { readOnlyHint: true },
+        },
+        (a) => scripted(AGENTQ_EXIT, () => runPwsh("agentq.ps1", mcpArgv.msgInbox(a), { timeoutMs: FAST_MS })),
+    );
+    server.registerTool(
+        "agentq_msg_watch",
+        {
+            description:
+                "Wait (bounded) for the NEXT message addressed to someone you are and return it the instant it arrives - sub-second through the daemon, polling when the daemon is down. Use it instead of sleeping and re-reading. Read-only.",
+            inputSchema: {
+                timeoutSec: z.number().min(1).max(120).default(25).describe("How long to wait before returning empty"),
+                purpose: z.string().optional().describe("Only wake for messages about this resource/purpose"),
+                json: z.boolean().default(false),
+            },
+            annotations: { readOnlyHint: true },
+        },
+        (a) =>
+            scripted(AGENTQ_EXIT, () =>
+                runPwsh("agentq.ps1", mcpArgv.msgWatch(a), { timeoutMs: (a.timeoutSec + 15) * 1000 }),
+            ),
     );
     server.registerTool(
         "agentq_break",
