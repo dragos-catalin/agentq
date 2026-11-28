@@ -502,13 +502,19 @@ function Show-Perf {
     if ($top -gt 0 -and $rowsSorted.Count) {
       # -Slow switches the selection from "the N slowest" to "the N over 2x their lane's baseline p90",
       # which is the question an agent actually has when something felt wrong.
-      $cand = if ($Slow) {
+      # `@(if ...)`, NOT `if (...) { @(...) }`: a statement's output goes through the pipeline, so an empty
+      # branch arrives as NOTHING and the assignment makes `$cand` = $null - the `@()` written INSIDE the
+      # block is unrolled away, and `$null.Count` is a StrictMode error (found live 2026-11-28 by
+      # `perf -Slow` against a store whose every run was under 2x its lane reference; the suite had only
+      # ever fed it a store WITH a candidate, so its "prints without error" check passed on a path that
+      # threw). The `@()` has to wrap the statement, not sit inside it.
+      $cand = @(if ($Slow) {
         @($rowsSorted | Where-Object {
             $bl = if ($base -and $base.ContainsKey('lanes')) { $base.lanes["$($_.rc)|$($_.ln)"] } else { $null }
             $b = if ($bl) { [double]$bl.p90 } else { (Get-PerfStats $groups["$($_.rc)|$($_.ln)"]).h90 }
             $b -gt 0 -and [double]$_.h -gt 2 * $b
           } | Select-Object -First $top)
-      } else { @($rowsSorted | Select-Object -First $top) }
+      } else { @($rowsSorted | Select-Object -First $top) })
       if ($cand.Count) {
         Write-Output $(if ($Slow) { '== slow runs (hold > 2 x the lane baseline p90)' } else { "== slowest runs (top $($cand.Count) by hold)" })
         foreach ($r in $cand) {

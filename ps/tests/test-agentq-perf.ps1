@@ -198,6 +198,17 @@ try {
   Check 'AGENTQ_NO_PERF=1 journals no perf event' (@(Journal-Events $aqHome | Where-Object { "$($_.event)" -eq 'perf' }).Count -eq 1) "got $(@(Journal-Events $aqHome | Where-Object { "$($_.event)" -eq 'perf' }).Count)"
   Remove-Item Env:\AGENTQ_NO_PERF -ErrorAction SilentlyContinue
 
+  # ---- 2c. -Slow with NOTHING over its lane reference (the empty-candidate path) -------------------
+  # One record in the store, no baseline: its own h90 IS its hold, so `h > 2 x h` is false and the
+  # candidate list is EMPTY. That is the shape that threw at agentq-perf.ps1:512 - `$cand` came out
+  # $null (an `if` block's output is unrolled by the assignment, so an `@()` inside it is discarded)
+  # and `$null.Count` is a StrictMode error, on a path where the report itself was correct and the
+  # exit code was 1. The check below fails on the pre-fix code (mutation-proved) and is the reason the
+  # empty and non-empty halves of the selection are both covered.
+  Run-Aq $Aq @('perf', '-Slow', '-Top', '3')
+  Check '`perf -Slow` with no candidate over 2x prints without error' ($script:LastExit -eq 0) "got $($script:LastExit) out=$($script:LastOut.Substring(0, [math]::Min(200, $script:LastOut.Length)))"
+  Check 'and it prints no slow-runs section (there is nothing to list)' ($script:LastOut -notmatch '== slow runs')
+
   # ---- 3. the baseline: a read creates none, -RefreshBaseline is the ONLY writer -------------------
   $baseline = Join-Path $aqHome 'perf\baseline.json'
   Run-Aq $Aq @('perf', '-Json')
@@ -277,6 +288,10 @@ try {
   Check 'and it is the hold that moved' ($null -ne $rp -and [double](@($rp.stats | Where-Object { $_.lane -eq $laneKey })[0].h90) -ge 100)
   Run-Aq $Aq @('perf', '-Slow', '-Top', '3')
   Check '`perf -Slow -Top 3` prints without error' ($script:LastExit -eq 0) "got $($script:LastExit)"
+  # The candidate list is non-empty here (a 100s hold against a frozen baseline of 10), so this is the
+  # POSITIVE half; the empty half is covered by 2c, and both are needed: the two halves take different
+  # lines through the selection and only the empty one fed `$null` into `.Count`.
+  Check 'a run over 2x its lane reference IS listed' ($script:LastOut -match '== slow runs')
   Run-Aq $Aq @('perf', '-Trend', '-Repo', (Split-Path -Leaf $repo))
   Check '`perf -Trend -Repo <name>` prints without error' ($script:LastExit -eq 0) "got $($script:LastExit)"
 } finally {
