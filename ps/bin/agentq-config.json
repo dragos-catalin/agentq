@@ -169,6 +169,7 @@
       "agentq slot share",
       "land pregate stale ref",
       "autosync wip snapshot",
+      "git net timeout",
       "gate input selection",
       "agentq timings",
       "agentq reclaim",
