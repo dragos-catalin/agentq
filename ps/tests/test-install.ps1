@@ -40,6 +40,31 @@ try {
   $missing = @($map.Keys | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Src $_)) })
   Check '0 every mapped source file exists in this checkout' ($missing.Count -eq 0) ($missing -join ', ')
 
+  # 0b. every .ps1 a RESIDENT member starts from $here must travel with it. The resident family is the one
+  # group installed FLAT into a single folder and started out of that folder by name, so a member whose
+  # fixture is missing from the map fails only where it matters - on an installed copy. That is exactly how
+  # verify-resident.ps1 lost case 5: it launches dummy-silent.ps1 as its silent peer, the fixture was in the
+  # checkout but not in the map, so the installed copy started a nonexistent -File, no peer bound the pipe,
+  # case 5 measured the "no server" fallback (~1449 ms, under the 1500 ms floor) and printed `deadline=False`
+  # while the same revision passed from a source directory (2026-11-28).
+  # Scoped deliberately, and same-directory only: a wider form over every mapped script also matched
+  # `Join-Path $PSScriptRoot 'fake-land.ps1'` (an env fixture in tests\) and a Copy-Item SOURCE in devcloud\,
+  # neither of which is a sibling the installed script starts. Only names present in the checkout are
+  # required: hookc.exe/hookc4.exe are build products and server.log is runtime output, so they are absent
+  # from both the map and the checkout. Mutation: drop the dummy-silent.ps1 row and this Check goes red.
+  $brother = [ordered]@{}
+  $brotherRx = 'Join-Path\s+\$(?:here|PSScriptRoot)\s+''([^''\\/]+\.ps1)'''
+  foreach ($k in @($map.Keys)) {
+    if ($k -notmatch '^hooks\\resident\\[^\\]+\.ps1$') { continue }
+    $kp = Join-Path $Src $k
+    if (-not (Test-Path -LiteralPath $kp)) { continue }
+    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($kp), $brotherRx)) {
+      $sib = 'hooks\resident\' + $m.Groups[1].Value
+      if ((Test-Path -LiteralPath (Join-Path $Src $sib)) -and -not $map.Contains($sib)) { $brother[$k + ' -> ' + $m.Groups[1].Value] = 1 }
+    }
+  }
+  Check '0b every sibling .ps1 a resident member starts from $here is mapped too' ($brother.Count -eq 0) ((@($brother.Keys)) -join ', ')
+
   # 1. fresh destination: everything lands, byte for byte
   $o = Install $Src @('-SkipTests')
   Check '1 install into an empty folder exits 0' ($code -eq 0) $o
