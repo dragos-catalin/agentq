@@ -89,7 +89,8 @@
   "holdDefaultMin": 180,
   "unleasedRemoveIdleHours": 168,
   "minFreeCommitGB": 12,
-  "_why_memoryFloorGB": "ADR 0014 D3, 2026-11-28: the conservative floor is 12 GB (commit headroom, not free RAM, is what produced 'memory allocation failed' - see Test-FreeRam). The CONFIG floors already agree at 12 (this key + machineCapAdaptive.minFreeRamGB/minFreeCommitGB). The machine-memory row still prints 6/12 because the QUEUE floor (-MinFreeGB) is a CODE default in agentq.ps1 with NO config reader (verified 2026-11-28: adding a minFreeGB key changed nothing); collapsing it is a code change, not a config one.",
+  "minFreeGB": 12,
+  "_why_memoryFloorGB": "ADR 0014 D3, 2026-11-28: the conservative floor is 12 GB (commit headroom, not free RAM, is what produced 'memory allocation failed' - see Test-FreeRam). Every floor now reads 12: minFreeGB (the QUEUE gate, read by Get-MinFreeGB since 2026-11-28 - it used to be a bare code literal `$MinFreeGB = 6` no key could reach, so `agentq doctor`'s machine-memory row printed 6/12 for one concept), minFreeCommitGB (commit guard) and machineCapAdaptive.minFreeRamGB/minFreeCommitGB (adaptive cap). The burst gate is that same queue number x2, deliberately, so it is 24 and is NOT a separate key. -MinFreeGB still wins for one invocation (docs/agent-contract.md 3).",
   "landBatch": {
     "codai": true,
     "brivio": true,
