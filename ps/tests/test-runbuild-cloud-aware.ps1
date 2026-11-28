@@ -24,7 +24,9 @@
 # agentq at `$env:USERPROFILE\.copilot\bin\agentq.ps1` (recording argv, running nothing), and the wedge
 # cases set RUN_BUILD_NO_AGENTQ=1 so the script goes straight to lock+run with a real child command.
 # Exit 1 on any failure.
-param([string]$RunBuild = (Join-Path $PSScriptRoot '..\hooks\run-build.ps1'))
+# -Only w|h runs one section only: the w cases take ~9 min (each polls a 40 s child), the h cases ~1 min,
+# so iterating on the hard-wedge half costs a minute instead of ten. Empty (default) = every section.
+param([string]$RunBuild = (Join-Path $PSScriptRoot '..\hooks\run-build.ps1'), [string]$Only = '')
 $ErrorActionPreference = 'Stop'
 $RunBuild = (Resolve-Path -LiteralPath $RunBuild).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('aqrb-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -71,6 +73,28 @@ Write-Output 'resumed'
 Start-Sleep -Seconds 25
 Write-Output 'resumed2'
 for ($i = 0; $i -lt 10; $i++) { Write-Output ('tick ' + $i); Start-Sleep -Milliseconds 500 }
+'@)
+
+# A child that BURNS CPU while silent: a slow build, not a wedge. It must never be marked and the hard
+# kill must never touch it. ~20 s, then exits 0 on its own.
+$burn = Join-Path $tmp 'burn.ps1'
+[IO.File]::WriteAllText($burn, @'
+$t = [DateTime]::UtcNow.AddSeconds(20)
+$x = 0.0
+while ([DateTime]::UtcNow -lt $t) { $x = [Math]::Sqrt($x + 1.0) }
+exit 0
+'@)
+
+# WEDGES, resumes, WEDGES again, resumes and finishes -- all inside ONE hard window, so it pins that the
+# hard clock is reset by the same resume that clears the marker. 8 s silent (marker at ~3 s), a line,
+# 5 s silent (marker again), a line, then ticks so the run can finish instead of wedging a third time.
+$resumeShort = Join-Path $tmp 'resumeshort.ps1'
+[IO.File]::WriteAllText($resumeShort, @'
+Start-Sleep -Seconds 8
+Write-Output 'r1'
+Start-Sleep -Seconds 5
+Write-Output 'r2'
+for ($i = 0; $i -lt 6; $i++) { Write-Output ('tick ' + $i); Start-Sleep -Milliseconds 400 }
 '@)
 
 # ---- -Plan (print and exit: no ticket, no lock, no build) ------------------------------------------
@@ -124,6 +148,9 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
   $lines += ('$env:AGENTQ_TICKET_FILES = ''' + $ticket + '''')
   if ($cfg.EnvPlacement) { $lines += ('$env:AGENTQ_PLACEMENT = ''' + $cfg.EnvPlacement + '''') } else { $lines += 'Remove-Item Env:AGENTQ_PLACEMENT -ErrorAction SilentlyContinue' }
   if ($cfg.EnvWhere) { $lines += ('$env:AGENTQ_WHERE = ''' + $cfg.EnvWhere + '''') } else { $lines += 'Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue' }
+  # Per-case env overrides (e.g. RUN_BUILD_HARD_WEDGE_MIN, so the kill can be pinned in seconds
+  # instead of the real-world 10 min). Written as plain assignments so the child sees them.
+  if ($cfg.ExtraEnv) { foreach ($k in @($cfg.ExtraEnv.Keys)) { $lines += ('$env:' + $k + ' = ''' + $cfg.ExtraEnv[$k] + '''') } }
   $par = "-Root '" + $repo + "' -Command '" + $command + "' -WedgeMin " + $cfg.WedgeMin + ' -TimeoutMin 1'
   if ($cfg.Where) { $par += (' -Where ' + $cfg.Where) }
   $lines += ('& pwsh -NoProfile -File ''' + $RunBuild + ''' ' + $par + ' *> ''' + $log + '''')
@@ -142,10 +169,18 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
     Start-Sleep -Milliseconds 150
     $p.Refresh()
   }
+  $timedOut = ((Get-Date) -ge $deadline) -and (-not $p.HasExited)
   if (-not $p.HasExited) {
     if (-not $p.WaitForExit([int]$cfg.WaitMs)) { & taskkill /PID $p.Id /T /F 2>&1 | Out-Null }
   }
   $raw = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' }
+  # TWO sinks, then, not one. run-build writes '=== exit N after Xs' to its BUILD LOG only (Add-Content
+  # $logPath, line 603) and never to the console, so a console capture alone has no exit line: measured
+  # 2026-11-29, h1 and h2 failed on an EMPTY ExitCode while the run itself was correct (WEDGED-HARD seen,
+  # pid killed). The console line 'build lock acquired  ->  <path>' NAMES that log, so read it back
+  # through the same name a human would use rather than guessing a path from a glob.
+  $buildLog = ([regex]::Match($raw, 'build lock acquired\s*->\s*(.+)')).Groups[1].Value.Trim()
+  if ($buildLog -and (Test-Path -LiteralPath $buildLog)) { $raw += "`n" + (Get-Content -LiteralPath $buildLog -Raw) }
   # "ran" = the wrapper reached the run section (acquired the lock), so a cloud "no WEDGED" is a real
   # suppression and not a run that exited 3 before starting.
   $locked = ($raw -match 'build lock acquired')
@@ -161,12 +196,20 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
     [pscustomobject]@{
       Seen = ($seen -or $wedgeLine)
       ClearedAfterSeen = ($clearedAfter -or ($wedgeLine -and $clearLine))
+      # WEDGED-HARD = run-build terminated its own child tree and finished 124. Read from the LOG, not
+      # from the marker: the marker is removed by the normal post-loop cleanup, so a poll cannot see it.
+      HardSeen = ($raw -match 'WEDGED-HARD')
+      ExitCode = ([regex]::Match($raw, '=== exit (\d+) after')).Groups[1].Value
+      TimedOut = $timedOut
       Locked = $locked; Tail = $tail
     }
 }
 
 try {
   # =============================== 1. -Plan shows the effective placement ==========================
+  # (Section gates. The inner lines are NOT re-indented on purpose: re-indenting 60 of them would bury
+  # the real change in whitespace.)
+  if (-not $Only -or $Only -eq 'all' -or $Only -eq 'w') {
   $o = Plan @('-Command', 'pnpm build')
   Check '1 Plan default: where=default and NOT cloud-bound' (($script:code -eq 0) -and ($o -match 'where=default(\s|$)') -and (-not ($o -match 'cloud-bound'))) $o
   $o = Plan @('-Command', 'pnpm build', '-Where', 'cloud')
@@ -232,6 +275,38 @@ try {
   # A cloud-bound run whose output resumes is equally irrelevant (never marked), so no clear needed.
   $r = Test-Wedge 'w7' ("pwsh -NoProfile -File $resume") @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 8000; EnvWhere = 'cloud' }
   Check '3 AGENTQ_WHERE=cloud + resume: ran, never WEDGED' ($r.Locked -and (-not $r.Seen)) $($r | Out-String)
+
+  }   # end -Only w (sections 1-3)
+  # =============================== 4. WEDGED-HARD: the marker alone is not a fix ====================
+  # On 2026-11-28 the WEDGED marker was written and the wrapper then held the cap-1 verify:agentq
+  # ticket for 86 minutes -- a marker nobody acts on releases nothing. The hard window is ABSOLUTE in
+  # the code (RUN_BUILD_HARD_WEDGE_MIN, default max(-WedgeMin, 10) min) so no caller can shorten the
+  # evidence window; the override pins the kill in ~9 s here instead of 10 min.
+  if (-not $Only -or $Only -eq 'all' -or $Only -eq 'h') {
+  $hard = @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 8000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
+
+  # h1: silent AND idle past the hard window -> the tree is killed and the run finishes 124, so the
+  # agentq ticket is released and the failure is visible instead of an invisible multi-hour block.
+  # The literal, not section 3's $cmd: with -Only h that variable is never assigned (and an unset
+  # variable under Set-StrictMode is a fatal read, not an empty string).
+  $r = Test-Wedge 'h1' ("pwsh -NoProfile -File $quiet") $hard
+  Check '4 hard wedge: silent+idle child is killed and the run exits 124' `
+    ($r.Locked -and $r.Seen -and $r.HardSeen -and (-not $r.TimedOut) -and ($r.ExitCode -eq '124')) $($r | Out-String)
+
+  # h2: a child that BURNS CPU while silent is a slow build, not a wedge: never marked, never killed,
+  # exits 0 on its own. This is the half that pins "idle", not merely "quiet", and it is what keeps the
+  # kill from firing on a legitimate long build.
+  $r = Test-Wedge 'h2' ("pwsh -NoProfile -File $burn") $hard
+  Check '4 hard wedge: a burning (silent but busy) child is never marked and never killed' `
+    ($r.Locked -and (-not $r.Seen) -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) $($r | Out-String)
+
+  # h3: the hard clock starts at the MARKER, so the same output that clears the marker resets it. Two
+  # silence phases of ~5 s inside a 9 s window: a correct wrapper never reaches the kill, while one that
+  # forgets to reset wedgedAt kills at ~12 s, before this child finishes (~16 s).
+  $r = Test-Wedge 'h3' ("pwsh -NoProfile -File $resumeShort") $hard
+  Check '4 hard wedge: a resume resets the hard clock (no kill, exit 0)' `
+    ($r.Locked -and $r.Seen -and $r.ClearedAfterSeen -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) $($r | Out-String)
+  }   # end -Only h (section 4)
 } finally {
   $env:USERPROFILE = $oldUp
   [Environment]::SetEnvironmentVariable('AGENTQ_HELD', $oldHeld)

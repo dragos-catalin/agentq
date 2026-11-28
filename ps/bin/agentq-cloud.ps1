@@ -120,6 +120,19 @@ $Session = foreach ($v in $env:AGENTQ_SESSION, $env:COPILOT_SESSION_ID, $env:COP
 if (-not $Session) { $Session = "term-$(try { (Get-Process -Id $PID).Parent.Id } catch { 0 })" }
 
 function Out-Line([string]$s) { [Console]::Out.WriteLine($s) }
+
+# The heartbeat line, kept pure so a test can pin its shape. It exists because a supervisor that judges
+# liveness by output+CPU (run-build.ps1's wedge watchdog) sees a wait for a remote job as a hang.
+function Get-CloudBeatLine([string]$JobId, [double]$WaitMin, [int]$QuietSec, [double]$PrintedKB, [datetime]$DeadlineUtc) {
+  # Format INVARIANT, deliberately: `-f` and `N1` follow the current culture, and on this ro-RO host
+  # 12.5 rendered as "12,5" (measured 2026-11-28: the suite caught it), so the same wait printed a
+  # different string per machine and no log reader could match it. The line is read by humans and
+  # asserted by the suite, so it must not depend on the host locale.
+  $ic = [System.Globalization.CultureInfo]::InvariantCulture
+  $wMin = $WaitMin.ToString('0.#', $ic)
+  $kb = $PrintedKB.ToString('0.0', $ic)
+  "[agentq-cloud] {0} still in flight (queued {1} min ago, remote log silent {2}s, {3} KB streamed, deadline {4:HH:mm:ss}Z)" -f $JobId, $wMin, $QuietSec, $kb, $DeadlineUtc
+}
 function Write-Journal([hashtable]$e) {
   $e.ts = [DateTime]::UtcNow.ToString('o'); $e.session = $Session
   $line = $e | ConvertTo-Json -Compress -Depth 6
@@ -619,6 +632,14 @@ try {
   $deadline = [DateTime]::UtcNow.AddMinutes($TimeoutMin + 15)
   $hardDeadline = $queuedAt.AddMinutes($TimeoutMin + 135)   # a ceiling on every deadline extension below
   $printed = 0; $claimedAt = $null; $runningAt = $null; $result = $null
+  # Liveness. A supervisor (run-build.ps1's wedge watchdog, a land, a CI step) judges "no output AND no
+  # child CPU" as wedged, and waiting for a remote job is exactly that shape: this process is alive and
+  # blocked on GCS polls while the runner on the VM prints nothing for tens of minutes. 2026-11-28: an
+  # 86-minute silent wait held the cap-1 verify:agentq resource and blocked every land behind it. Emit a
+  # heartbeat so the silence is never mistaken for a hang; 0 disables it (AGENTQ_CLOUD_BEAT_SEC).
+  $beatSec = if ($env:AGENTQ_CLOUD_BEAT_SEC) { [double]$env:AGENTQ_CLOUD_BEAT_SEC } else { 150 }
+  $lastBeat = [DateTime]::UtcNow
+  $lastLogAt = [DateTime]::UtcNow
   # Repeated, BOUNDED, backed-off heal. The old one-shot $healedAt guard meant a SECOND failure was never
   # healed and the run died at the deadline with "no result before deadline" (38 in the journal). Each
   # attempt is (a) taken only when the workspace is stale, idle AND no peer job is in flight, (b) counted,
@@ -683,12 +704,18 @@ try {
       if ($deadline -lt $want) { $deadline = $want }
     }
     $logTxt = Read-Gcs "$Bucket/jobs/$id/log"
-    if ($logTxt -and $logTxt.Length -gt $printed) { [Console]::Out.Write($logTxt.Substring($printed)); $printed = $logTxt.Length; if (-not $claimedAt) { $claimedAt = [DateTime]::UtcNow } }
+    if ($logTxt -and $logTxt.Length -gt $printed) { [Console]::Out.Write($logTxt.Substring($printed)); $printed = $logTxt.Length; $lastLogAt = [DateTime]::UtcNow; if (-not $claimedAt) { $claimedAt = [DateTime]::UtcNow } }
     $r = Read-Gcs "$Bucket/jobs/$id/result.json"
     if ($r) {
       $result = $r | ConvertFrom-Json
       $logTxt = Read-Gcs "$Bucket/jobs/$id/log"; if ($logTxt -and $logTxt.Length -gt $printed) { [Console]::Out.Write($logTxt.Substring($printed)) }
       break
+    }
+    if ($beatSec -gt 0 -and ([DateTime]::UtcNow - $lastBeat).TotalSeconds -ge $beatSec) {
+      $lastBeat = [DateTime]::UtcNow
+      $waitMin = [math]::Round(([DateTime]::UtcNow - $queuedAt).TotalMinutes, 1)
+      $quietSec = [int][math]::Round(([DateTime]::UtcNow - $lastLogAt).TotalSeconds)
+      Out-Line (Get-CloudBeatLine -JobId $id -WaitMin $waitMin -QuietSec $quietSec -PrintedKB ($printed / 1KB) -DeadlineUtc $deadline.ToUniversalTime())
     }
     Start-Sleep -Milliseconds 1500
   }

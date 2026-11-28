@@ -413,7 +413,7 @@ try {
   # `Get-Process` sweep is the expensive one (measured 218 ms idle, 5-12 s under load) and it used to
   # run inside the clock, so a fresh, silent child started the loop with a quiet age of 5-30 s and the
   # verdict fired on the first iteration. (Measured 2026-11-26 on the wedge fixture.)
-  $lastPos = 0L; $wedged = $false
+  $lastPos = 0L; $wedged = $false; $wedgedAt = [DateTime]::MinValue; $hardWedged = $false
   # CPU probe. Three measured traps (2026-11-26), each fatal if ignored:
   #  1. CIM is used NOWHERE. `Get-CimInstance Win32_Process ...KernelModeTime,UserModeTime` costs
   #     ~1190 ms AND returned FROZEN values for 3 consecutive probes while a child burned a core
@@ -441,6 +441,15 @@ try {
   # on a box other builds are starving; an idle child ~0). The 0.2 floor keeps a very short window
   # from flagging ordinary timer noise.
   $CpuActiveRatio = if ($env:RUN_BUILD_CPU_ACTIVE_SEC) { [double]$env:RUN_BUILD_CPU_ACTIVE_SEC } else { 0.25 }
+  # Minutes of silence AND tree-idle activity, counted from the WEDGED marker, after which the tree is
+  # terminated (WEDGED-HARD). Deliberately ABSOLUTE, not a multiple of -WedgeMin: a test that pins the
+  # kill must not be able to shorten the evidence window below a real-world value, and a caller that
+  # lowers -WedgeMin to catch a quick wedge must not thereby make a merely slow build killable.
+  # Default = max(WedgeMin, 10): with the default -WedgeMin 10 the kill needs 20 min of proof.
+  # The marker alone is advisory: measured 2026-11-28, a land pre-gate wrote its WEDGED verdict at
+  # 22:40:55 and was STILL alive at 23:50 with 0 CPU since 22:25 and the cloud VM idle, holding the
+  # cap-1 `verify:agentq` resource while every later land queued behind it. Nothing reaps a live pid.
+  $HardWedgeMin = if ($env:RUN_BUILD_HARD_WEDGE_MIN) { [double]$env:RUN_BUILD_HARD_WEDGE_MIN } else { [Math]::Max($WedgeMin, 10.0) }
   # A discovery that is merely slow is worth a line in the build log: it is the only step that can
   # hide output, and a verdict that later needs explaining must be explainable from the log alone.
   $DiscoveryNoteMs = 250
@@ -550,7 +559,7 @@ try {
     if ($outGrew -or $cpuGrew) {
       $lastGrowth = [DateTime]::UtcNow
       $blindMs = 0L
-      if ($wedged) { $wedged = $false; foreach ($tf in $ticketFiles) { Remove-Item -LiteralPath "$tf.wedged" -Force -ErrorAction SilentlyContinue }; Write-Host 'build output resumed (WEDGED cleared)' -ForegroundColor DarkGray }
+      if ($wedged) { $wedged = $false; $wedgedAt = [DateTime]::MinValue; foreach ($tf in $ticketFiles) { Remove-Item -LiteralPath "$tf.wedged" -Force -ErrorAction SilentlyContinue }; Write-Host 'build output resumed (WEDGED cleared)' -ForegroundColor DarkGray }
       elseif ($cpuGrew -and $WedgeMin -gt 0 -and ([DateTime]::UtcNow - $quietNotedAt).TotalMinutes -ge 2) {
         $quietNotedAt = [DateTime]::UtcNow
         # BOTH sinks, like the WEDGED line: the fixture and any log reader look at the FILE, a human
@@ -561,17 +570,31 @@ try {
       }
     } elseif (-not $cloudBound -and -not $wedged -and $WedgeMin -gt 0 -and $silentSec -ge ($WedgeMin * 60.0)) {
       $wedged = $true
+      $wedgedAt = [DateTime]::UtcNow
       $quiet = [math]::Round($silentSec / 60.0, 1)
       $w = @{ since = [DateTime]::UtcNow.ToString('o'); quietMin = $quiet; log = $logPath; pid = $proc.Id } | ConvertTo-Json -Compress
       foreach ($tf in $ticketFiles) { try { [IO.File]::WriteAllText("$tf.wedged", $w) } catch { } }
       "=== WEDGED: no output AND no child CPU for $quiet min (pid $($proc.Id)) $(Get-Date -Format o)" | Add-Content $logPath -Encoding UTF8
       Write-Host "WEDGED: build output silent AND the process tree idle for $quiet min (pid $($proc.Id)). Inspect: wait-job.ps1 -Log '$logPath' -Pid $($proc.Id)" -ForegroundColor Yellow
+    } elseif ($wedged -and -not $hardWedged -and $HardWedgeMin -gt 0 -and ([DateTime]::UtcNow - $wedgedAt).TotalMinutes -ge $HardWedgeMin) {
+      # WEDGED-HARD: $HardWedgeMin min of silence AND a tree that burned no CPU is not a slow
+      # build by any measure, and the marker alone never releases the agentq ticket (the holder pid
+      # stays alive and fresh, so no reaper touches it). Terminate the tree and finish 124 -- the
+      # timeout convention agentq and the gates already read -- so the resource is ALWAYS released
+      # and the failure is visible in the log instead of an invisible multi-hour queue block.
+      $hardWedged = $true
+      $heldMin = [math]::Round(([DateTime]::UtcNow - $wedgedAt).TotalMinutes, 1)
+      "=== WEDGED-HARD: silent AND idle $heldMin min after the WEDGED marker - terminating the process tree (pid $($proc.Id)) and exiting 124 so the agentq ticket is released" | Add-Content $logPath -Encoding UTF8
+      Write-Host "WEDGED-HARD: no output and no CPU for $heldMin min past the WEDGED marker - terminating pid $($proc.Id) (exit 124) to release the agentq ticket" -ForegroundColor Red
+      try { & taskkill.exe /T /F /PID $proc.Id *> $null } catch { }
+      if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
     }
   }
   Send-NewOutput $outFile $logPath $pos
   foreach ($tf in $ticketFiles) { Remove-Item -LiteralPath "$tf.wedged" -Force -ErrorAction SilentlyContinue }
   Remove-Item $outFile -ErrorAction SilentlyContinue
   $code = $proc.ExitCode
+  if ($hardWedged) { $code = 124 }
   $env:NODE_OPTIONS = $prevNodeOptions
   Pop-Location
 

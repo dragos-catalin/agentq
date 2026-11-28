@@ -187,6 +187,27 @@ $rc = Run $repo @('-Where', 'cloud') 'pnpm typecheck'
 Check 'an unregistered workspace is never picked' ("$((Calls) | Select-Object -Last 1)" -match '-Ws pair-a ') "$((Calls) | Select-Object -Last 1)"
 Remove-Item $cfg3 -ErrorAction SilentlyContinue
 
+# 7. The cloud heartbeat. Waiting for a remote job prints nothing for tens of minutes while the runner on
+# the VM works, and a supervisor that judges liveness by output+CPU reads that as a hang: on 2026-11-28 an
+# 86-minute silent wait held the cap-1 verify:agentq resource and blocked every land behind it. The line
+# format is pinned by evaluating the real function out of the file; the wiring is pinned by requiring the
+# knob, the gate and the call, so removing any of them fails here.
+$acPath = Join-Path (Split-Path $PSScriptRoot) 'bin\agentq-cloud.ps1'
+$acTxt = Get-Content -LiteralPath $acPath -Raw
+$fn = [regex]::Match($acTxt, '(?ms)^function Get-CloudBeatLine.*?\r?\n\}')
+Check 'cloud heartbeat function is defined' $fn.Success ''
+if ($fn.Success) {
+  . ([scriptblock]::Create($fn.Value))
+  # 3.26, not a midpoint: .NET formats a midpoint to even, so 3.25 renders "3.2" and asserting "3.3"
+  # would pin a rounding mode rather than the format. The decimals are also asserted with a DOT, which
+  # is the point: `-f`/N1 follow the host culture and a ro-RO host prints "12,5".
+  $beat = Get-CloudBeatLine -JobId 'job-1' -WaitMin 12.5 -QuietSec 173 -PrintedKB 3.26 -DeadlineUtc ([datetime]::Parse('2026-11-29T00:30:00Z').ToUniversalTime())
+  Check 'cloud heartbeat line names the job, the wait and the silence' `
+    (($beat -match 'job-1 still in flight') -and ($beat -match 'queued 12\.5 min ago') -and ($beat -match 'silent 173s') -and ($beat -match '3\.3 KB streamed') -and ($beat -match 'deadline \d\d:\d\d:\d\dZ')) $beat
+  Check 'cloud heartbeat is wired into the wait loop' `
+    (($acTxt -match 'AGENTQ_CLOUD_BEAT_SEC') -and ($acTxt -match '\$beatSec -gt 0 -and') -and ($acTxt -match 'Out-Line \(Get-CloudBeatLine -JobId')) ''
+}
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTQ_CONFIG, Env:AGENTQ_SESSION, Env:AGENTQ_CLOUD_TOOL -ErrorAction SilentlyContinue
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
