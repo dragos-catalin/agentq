@@ -3452,9 +3452,22 @@ function Invoke-Land {
             if ($bP -ne $oP) { continue }
             $rP = "$(& git -C $main rev-parse --verify -q "${preRef}:$p" 2>$null)".Trim()
             if ($rP -eq $oP) { continue }
-            if ($cleanTree) { $cP = "$(& git -C $main rev-parse --verify -q "${cleanTree}:$p" 2>$null)".Trim(); if ($cP -eq $rP) { continue } }
-            $rLines = @{}; foreach ($l in @(& git -C $main cat-file -p $rP 2>$null)) { $rLines["$_".Trim()] = $true }
-            $kept = $true; foreach ($l in @(& git -C $main cat-file -p $oP 2>$null)) { $t = "$l".Trim(); if ($t -and -not $rLines.ContainsKey($t)) { $kept = $false; break } }
+            # $cP must ALWAYS be defined: it is read below, and without this it would survive from the previous
+            # loop iteration whenever merge-tree produced no tree.
+            $cP = ''; if ($cleanTree) { $cP = "$(& git -C $main rev-parse --verify -q "${cleanTree}:$p" 2>$null)".Trim(); if ($cP -eq $rP) { continue } }
+            # Measured 2026-11-28/29: `& git cat-file -p <sha>` can come back as ONE multi-line string rather
+            # than an array of lines, so every set below must be built by join+split. With the raw form both
+            # sets held a single bogus key and the guard refused EVERY path that reached it - a pure
+            # false-positive generator, not the test this block describes.
+            $rLines = @{}; foreach ($l in ((& git -C $main cat-file -p $rP 2>$null) -join "`n" -split "`n")) { $t = "$l".Trim(); if ($t) { $rLines[$t] = $true } }
+            # ...and only the lines the CLEAN AUTO-MERGE kept OUTSIDE a conflict hunk count. Inside a
+            # `<<<<<<< ... >>>>>>>` block the merge decided NOTHING - a resolution must choose a side - so a line
+            # that appears there only as a conflict side or as a diff3 base line is NOT evidence that the
+            # resolution dropped origin's content. Without this, the ordinary "merge main into my topic"
+            # workflow (the topic replaces a line of a file that ALSO conflicted elsewhere) was refused with
+            # "drops content origin/main still has" - the 2026-11-28 false positive.
+            $cLines = @{}; if ($cP) { $inConf = $false; foreach ($l in ((& git -C $main cat-file -p $cP 2>$null) -join "`n" -split "`n")) { $t = "$l".Trim(); if ($t.StartsWith('<<<<<<<')) { $inConf = $true; continue }; if ($t.StartsWith('>>>>>>>')) { $inConf = $false; continue }; if ($inConf -or -not $t) { continue }; $cLines[$t] = $true } }
+            $kept = $true; foreach ($l in ((& git -C $main cat-file -p $oP 2>$null) -join "`n" -split "`n")) { $t = "$l".Trim(); if (-not $t) { continue }; if ($cLines.Count -and -not $cLines.ContainsKey($t)) { continue }; if (-not $rLines.ContainsKey($t)) { $kept = $false; break } }
             if ($kept) { continue }
             $offend += $p
           }
