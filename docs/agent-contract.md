@@ -121,6 +121,26 @@ bug?"; check the levels above yours before blaming the code.
   the ones it lists are not yours, they are another agent's uncommitted work and installing them would
   publish a half-finished snapshot machine-wide. Report the drift, do not clear it for them.
 
+## Where a repo's plan and tracker live (do not write a third parser)
+
+A repo declares how to read its OWN plan/tracker in a committed `.agentq/trackers.json` — one entry per
+native file, mapping its physical columns, id pattern and status vocabulary onto the one unified schema.
+The store behind it is `tools/track.mjs` (portable Node, no PowerShell, no dependency) and the verbs are:
+
+| command                                                   | what it answers                                                                                                         |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `agentq trackers`                                         | the merged cross-repo index: repo/item counts and drift                                                                 |
+| `agentq trackers scan`                                    | rebuild that index from `spec/machine-roots.json` (`--health` also lists repos whose registry is on `origin/main` only) |
+| `agentq plan` / `agentq task`                             | the per-session plan record and claimable units                                                                         |
+| `node <agentq>\tools\tracker-lint.mjs --root <repo>`      | lint ONE repo; **exit code = number of drift findings**                                                                 |
+| `node <agentq>\tools\validate-registry.mjs --root <repo>` | validate the registry against `spec/tracker.schema.json` (`--items` validates the rows)                                 |
+
+Two rules that keep it honest: a **status token with no mapping is a drift finding**, never silently
+accepted, and the **index is a rebuildable view, never a truth** — the per-repo file and its mapping are.
+The full recipe is `docs/tracker-registry.md`; `spec/machine-roots.json` names the directories whose
+children are the repos (a declared root that is absent is a finding, so a moved root cannot look like an
+empty fleet).
+
 ## Where the numbers live
 
 `~/.codai/coord/journal.jsonl` is the hash-chained record of every acquire, release, expiry, break, mark

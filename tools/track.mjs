@@ -1007,6 +1007,64 @@ function isScannableRoot(dir) {
 // NOT reimplement the scan: it enumerates the children of each parent and hands
 // them to tracker-lint's own `--scan`, so the file `agentq trackers` reads is the
 // file this writes.
+// Root health, in the scan's own words. tracker-lint already records, per repo, WHY a repo with no
+// local registry is still in the index (`rootIssue` = 'mapping-missing-at-root': the mapping is
+// committed on origin/main while the working tree has none). One card among 110 is not a worklist,
+// so the scan collects them and prints the single command that fixes each. Measured 2026-11-29: 71
+// of 110 indexed roots were in this state, which is invisible to anyone reading the index alone.
+// Which declared roots are STALE CLONES: a repo whose `.agentq/trackers.json` is committed on
+// origin/main while the working tree has none. The scan itself cannot answer this - a root with no
+// local registry is not adopted, so it never becomes a card (measured 2026-11-29: filtering on
+// "has a registry" removed all 71 such cards from the index). So the check is done here, against
+// git, and only when asked for (`--health`): it costs one `git cat-file` per candidate, and the
+// default scan stays fast for the callers that only want the index rebuilt.
+function staleClones(parents, repos, adopted) {
+    const candidates = new Set();
+    for (const p of [...parents, ...repos]) {
+        if (basename(p).startsWith(".")) continue;
+        candidates.add(resolve(p));
+        try {
+            for (const e of readdirSync(p, { withFileTypes: true })) {
+                if (e.isDirectory() && !e.name.startsWith(".")) candidates.add(resolve(join(p, e.name)));
+            }
+        } catch {
+            /* unreadable parent: not a finding */
+        }
+    }
+    const stale = [];
+    for (const dir of candidates) {
+        if (adopted.has(dir)) continue; // the scan adopted it, so it HAS a local registry
+        if (existsSync(join(dir, ".agentq", "trackers.json"))) continue; // local mapping: healthy
+        try {
+            statSync(join(dir, ".git")); // a repo at all? (a file = a linked worktree, which is a view)
+        } catch {
+            continue;
+        }
+        const r = spawnSync("git", ["-C", dir, "cat-file", "-e", "origin/main:.agentq/trackers.json"], { stdio: "ignore" });
+        if (r.status === 0) stale.push(dir);
+    }
+    return stale.sort();
+}
+
+function reportRootHealth() {
+    if (!existsSync(INDEX)) return;
+    let index;
+    try {
+        index = JSON.parse(readFileSync(INDEX, "utf8"));
+    } catch {
+        return;
+    }
+    const stale = (index.repos || []).filter((r) => r.rootIssue === "mapping-missing-at-root");
+    if (stale.length === 0) {
+        console.error("track scan: root health - clean (every indexed registry is in its working tree)");
+        return;
+    }
+    console.error(
+        `track scan: root health - ${stale.length} STALE CLONE(S): the registry is on origin/main but not in the working tree.`,
+    );
+    for (const r of stale) console.error(`  ${r.repo}  ->  git -C ${r.root} pull --ff-only`);
+}
+
 function cmdScan(flags) {
     const file = typeof flags.roots === "string" ? resolve(flags.roots) : DEFAULT_ROOTS;
     if (!existsSync(file)) {
@@ -1023,6 +1081,10 @@ function cmdScan(flags) {
     // A named root is taken as given - it is the caller saying "this repo, here" -
     // exactly as `--scan <dir>` takes a directory. A parent, by contrast, is
     // walked: only its scannable children are adopted.
+    // A DECLARED root that is not there is a finding, not a skip: a root that was renamed or moved
+    // used to read exactly like a fleet with nothing in it (that is the `--scan --all` failure).
+    const missing = [...parents, ...repos].filter((p) => !existsSync(p));
+    for (const p of missing) console.error(`track scan: DECLARED ROOT MISSING  ${p}`);
     const dirs = new Set(repos.filter(isScannableRoot));
     for (const parent of parents) {
         // A parent may BE a repo, or hold repos as children (E:\gh\frontiers).
@@ -1042,7 +1104,20 @@ function cmdScan(flags) {
     );
     const argv = ["--scan", ...dirs];
     if (flags.json) argv.push("--json");
-    return lintMain(argv);
+    const code = lintMain(argv);
+    if (!flags.json) reportRootHealth();
+    if (flags.health) {
+        const stale = staleClones(parents, repos, dirs);
+        console.error(
+            stale.length === 0
+                ? "track scan: stale clones - none (every repo in the declared roots carries its registry locally)"
+                : `track scan: stale clones - ${stale.length} repo(s) carry the registry on origin/main only:`,
+        );
+        for (const dir of stale) console.error(`  ${basename(dir)}  ->  git -C ${dir} pull --ff-only`);
+    }
+    // A missing declared root counts as a finding, so `track scan` cannot look clean while it
+    // silently indexed a subtree of the fleet.
+    return Math.min(code + missing.length, 255);
 }
 
 function usage() {
@@ -1064,6 +1139,7 @@ function usage() {
             `  track import [--in  <path>] [--json]`,
             `  track drift  [--repo <dir>] [--json]`,
             `  track scan   [--roots <file>] [--json]   (rebuild the index from spec/machine-roots.json)`,
+            `               [--health]                (also list repos whose registry is on origin/main only)`,
         ].join("\n"),
     );
 }

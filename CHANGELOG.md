@@ -6,6 +6,19 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- The registry tooling answers three questions it previously only implied. **`validate-registry.mjs --items`
+  validates the ROWS**: the schema's root `$ref` is `#/$defs/trackerItem`, so the document the schema
+  describes as a whole had no consumer either - items were only ever checked indirectly, through the
+  registry that declares how to read them. Measured on this machine: 14 834 items in 40 repos, all
+  conforming. **A declared root that is absent is now a finding** (`MISSING ROOT`, counted in the exit
+  code) instead of silence: a root that is renamed or moved used to read exactly like a fleet with nothing
+  in it, which is the `--scan --all` failure this whole slice exists to prevent. And **`track scan --health`
+  lists STALE CLONES** - repos whose `.agentq/trackers.json` is committed on `origin/main` while the working
+  tree has none - which the scan cannot report itself, because a root with no local registry is not adopted
+  and so never becomes a card. It costs one `git cat-file` per candidate (50 s for this fleet), which is why
+  it is opt-in. Measured today: **1** stale clone (`codai-mcp-src`); an earlier count of 71 came from
+  enumerating tooling aliases under `E:\gh` before the hidden-dir/worktree filter existed. `docs/agent-contract.md`
+  now carries the verb table, so an agent meets the registry before inventing a parser for the same file.
 - The tracker registry gained its **consumer and its walk**. `tools/validate-registry.mjs` validates
   every `.agentq/trackers.json` against `spec/tracker.schema.json`, which until now had no reader at
   all - a schema nobody validates against always "passes". Its first real run rejected **4 of 38**
@@ -159,7 +172,7 @@ idleSec,queueDepth}],"unavailable":[{ws,why}]}`), on stdout and nothing else - t
 
 - **A dead-owner lease carrying a CHAT BINDING was taken over by a different chat.** The 2026-11-29 inline
   dead-owner takeover reclaimed any lease whose owner pid looked gone whenever the slot "provably had no unsaved
-  work" - and `Test-SlotHasWork` reports *no work* for a directory it cannot read as a git repo, so a slot bound
+  work" - and `Test-SlotHasWork` reports _no work_ for a directory it cannot read as a git repo, so a slot bound
   to another chat was taken and reset in the very call that asked for a free slot. That breaks the D7 contract
   (a reloading chat gets its OWN slot back WITH its uncommitted tree) and left `lease chat` red on main, which
   made every land whose inputs touch `agentq-v2.ps1` fail its pre-gate. The takeover now skips a slot whose chat
