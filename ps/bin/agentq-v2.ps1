@@ -2447,6 +2447,10 @@ function Test-GreenBySession([string]$repoName, [string]$session) {
 # Config `landQuarantineHours` (default 6); AGENTQ_NO_LAND_QUARANTINE=1 turns it off (read side).
 function Get-LandQuarantineFile([string]$repoName) { Join-Path (Join-Path $Root 'land') ((Safe $repoName) + '.json') }
 function Get-LandQuarantineHours { $c = Get-Config; if ($c -and $c.ContainsKey('landQuarantineHours')) { [double]$c['landQuarantineHours'] } else { 6.0 } }
+# 2026-11-29: a land HOLDER looping a gate that FAILS is not a "long gate" and must be bounded. This is
+# the budget after which such a holder is broken by Invoke-LandWedgeReap. Default 25 min is ~2.5x the
+# measured p90 hold of land:codai (~10 min). Config `landFutileMin`.
+function Get-LandFutileMin { $c = Get-Config; if ($c -and $c.ContainsKey('landFutileMin')) { [double]$c['landFutileMin'] } else { 25.0 } }
 # Live map branch -> { at, tree, reason }, expired entries dropped (never returned; pruned on the next write).
 function Get-LandQuarantine([string]$repoName) {
   $out = @{}
@@ -3170,6 +3174,19 @@ function Invoke-LandSet([object[]]$set) {
         if ($script:LandAcc) { $script:LandAcc.gateRuns = [int]$script:LandAcc.gateRuns + 1; $script:LandAcc.gateSec = [int]$script:LandAcc.gateSec + [int]$script:GateSec }
         if ($gx) {
           Write-Journal @{ event = 'land-gate-failed'; resource = $res; exit = $gx; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $Gate; paths = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
+          # 2026-11-29: when the pick is a SINGLE topic it is the culprit by construction (the batch was
+          # already bisected down to it), so quarantine the branch. Without this a topic that fails the
+          # LAND gate kept being re-absorbed into the next batch and re-failing under the cap-1 mutex:
+          # measured today, one such loop held land:codai 165 min with 16 waiters, 3 land-gate-failed
+          # events and nothing landed. The batch picker skips a quarantined topic, so the rest of the
+          # queue proceeds; an explicit `agentq land -Branch <b>` still runs a fresh gate and clears it.
+          if (@($picked).Count -eq 1) {
+            $qTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
+            $qWhy = "$Gate failed$(if (@($script:GateFailedMembers).Count) { " in $(@($script:GateFailedMembers) -join ', ')" }); the topic is quarantined so a batch will not absorb it"
+            Set-LandQuarantine $repo.Name $picked[0].branch $qTree $qWhy
+            Write-Journal @{ event = 'land-gate-quarantined'; resource = $res; branch = $picked[0].branch; tree = $qTree; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $qWhy; repo = $repo.Name }
+            [Console]::Error.WriteLine("land: quarantined $($picked[0].branch) for $(Get-LandQuarantineHours) h - it failed the gate on its own; the rest of the queue will not be blocked by it (re-land explicitly to clear)")
+          }
           if ($script:GateFailedMembers.Count) { [Console]::Error.WriteLine("land: the gate failed ($gx) in: $($script:GateFailedMembers -join ', ') - log $(if ($script:GateLog) { $script:GateLog } else { '(not found)' })") }
           [Console]::Error.WriteLine("land: gate failed ($gx) for $names - '$Gate' exited non-zero; nothing pushed")
           $o.failExit = 6; return
@@ -3315,6 +3332,32 @@ function Invoke-LandWedgeReap($repo) {
     Remove-Ticket $h "land-autoreap: $reason" 'break'
     [Console]::Error.WriteLine("agentq: land-autoreap - broke wedged holder $($h.id) (session $sess, $($h.beatAgeMin) min stale, held $([math]::Round($heldSec / 60.0, 1)) min) on ${res} - its gate is green but nothing landed")
     $did = $true
+  }
+  # 2026-11-29: the STALE+green branch above never fires for a holder that is ALIVE, heartbeating, and
+  # looping a gate that FAILS - which is indistinguishable from "a long gate" by design, so it held the
+  # cap-1 lock indefinitely (measured today: 165 min, 16 waiters, 3 land-gate-failed events, nothing
+  # landed; released only by a manual kill). Bound it: past the futile budget, with >=2 failed gate runs
+  # under this ticket and no land event, the holder is provably not making progress.
+  if ($env:AGENTQ_NO_LAND_WEDGE_REAP -ne '1') {
+    $futileMin = Get-LandFutileMin
+    foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
+      if ($h.stale) { continue }                                  # the stale branch above owns that case
+      if (-not (Test-Alive $h)) { continue }
+      $sess2 = "$(P $h 'session' '')"; if (-not $sess2) { continue }
+      $since2 = ParseUtc $h.created
+      $heldMin = ((Now) - $since2).TotalMinutes
+      if ($heldMin -lt $futileMin) { continue }
+      $evs2 = @(Read-Journal 0 $since2 $repo.Name | Where-Object { "$(JProp $_ 'resource')" -eq $res })
+      $fails2 = @($evs2 | Where-Object { "$(JProp $_ 'event')" -eq 'land-gate-failed' }).Count
+      if ($fails2 -lt 2) { continue }                             # fewer failures may still be a long gate
+      if (@($evs2 | Where-Object { $e2 = "$(JProp $_ 'event')"; $e2 -eq 'land' -or $e2 -eq 'land-batch' }).Count) { continue }
+      $heldSec2 = [int][math]::Round(((Now) - $since2).TotalSeconds)
+      $reason2 = "held $([math]::Round($heldMin, 1)) min with $fails2 failed gate run(s) under this ticket and no land event - a futile loop, not a long gate"
+      Write-Journal @{ event = 'land-autoreap'; resource = $res; ticket = $h.id; holderSession = $sess2; heldSec = $heldSec2; staleMin = $h.beatAgeMin; reason = $reason2; repo = $repo.Name }
+      Remove-Ticket $h "land-autoreap: $reason2" 'break'
+      [Console]::Error.WriteLine("agentq: land-autoreap - broke FUTILE holder $($h.id) (session $sess2, $fails2 failed gate run(s) in $([math]::Round($heldMin, 1)) min, no land event) on ${res}")
+      $did = $true
+    }
   }
   $did
 }
