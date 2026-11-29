@@ -107,7 +107,13 @@ $mutations = @(
     @{ Name = 'new-chat cue requirement removed'; Do = { param($s) $s -replace "(?s)\`$script:NewChatCue = @\(.*?\n\)", "`$script:NewChatCue = @()" } }
     @{ Name = 'prompt-as-path not recognised'; Do = { param($s) $s -replace "(?m)^\`$script:PromptAsPath = '.*'", "`$script:PromptAsPath = '(?!)'" } }
     @{ Name = 'new-scope framing ignored (closure phrasing blocks)'; Do = { param($s) $s -replace "(?m)^\`$script:NewScopeFraming = '.*'", "`$script:NewScopeFraming = '(?!)'" } }
-    @{ Name = 'closure ignored in the handoff branch'; Do = { param($s) $s -replace '-not \$closure -and -not \$hasPrompt', '-not $hasPrompt' } }
+    # 2026-11-30: the earlier mutant here ("closure ignored in the handoff branch") became
+    # OBSOLETE -- closure was deliberately removed from the prompt path (a closure claim
+    # must not exempt an ending that sends the REMAINDER to another chat). An inapplicable
+    # -replace is a no-op, and a no-op mutant reports a false SURVIVED. This is the mutant
+    # that pins the new direction: re-introducing the closure exemption must go red on the
+    # real Vitals ending, which claims completion and still hands the rest to a new chat.
+    @{ Name = 'closure suppresses the new-chat rule (round-11 regression)'; Do = { param($s) $s -replace '-not \$hasPrompt -and \(\$isNewChatCue', '-not $hasPrompt -and -not $closure -and ($isNewChatCue' } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed
