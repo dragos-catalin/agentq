@@ -119,6 +119,39 @@ Push-Location $rd
 try { $o = AQ land -Branch topic -Onto main -Purpose 'real merge of both sides' } finally { Pop-Location }
 Check 'D: NOT refused (lands)' ($code -eq 0 -and $o -match 'landed topic') $o
 
+# ---- E: MUST NOT be refused - the 2026-11-28 FALSE POSITIVE, kept as the regression fixture. The topic
+# merges origin/main into itself and LEGITIMATELY replaces a line of a file main also has, while an
+# UNRELATED line of that same file was in conflict: the clean auto-merge of the tip's own parents therefore
+# carries a `<<<<<<< ... ======= ... >>>>>>>` block, and origin's line survives inside it. A line only a
+# conflict side (or a diff3 base section) carries is NOT content the merge kept, so its absence from the
+# resolution does not mean the resolution reverted origin. The old per-line test compared blindly against
+# origin's blob and refused this - which is the ordinary "merge main into my topic" workflow.
+$fe = New-Fx 'fe'; $re = $fe.repo
+Set-Content (Join-Path $re 'E.txt') "L`nM`nZ"
+GitAt $re @('add', '-A'); GitAt $re @('commit', '-qm', 'base (L,M,Z)')
+$SE = "$(& git -C $re rev-parse HEAD)".Trim()
+GitAt $re @('push', '-q', '-u', 'origin', 'main')
+Set-Content (Join-Path $re 'E.txt') "L`nM-MAIN`nZ"; GitAt $re @('commit', '-qam', 'main: M -> M-MAIN')
+GitAt $re @('push', '-q', 'origin', 'main')
+GitAt $re @('checkout', '-q', '-b', 'topic', $SE)
+Set-Content (Join-Path $re 'E.txt') "L-TOPIC`nM-TOPIC`nZ"; GitAt $re @('commit', '-qam', 'topic: L -> L-TOPIC, M -> M-TOPIC')
+& git -C $re merge -q --no-ff main -m 'topic merges main' 2>&1 | Out-Null   # conflicts on M (expected)
+Set-Content (Join-Path $re 'E.txt') "L-TOPIC`nM-MAIN`nZ"                   # resolve M to THEIRS, keep my L-TOPIC
+GitAt $re @('add', 'E.txt'); GitAt $re @('commit', '-q', '--no-edit')
+GitAt $re @('push', '-q', 'origin', 'topic')
+GitAt $re @('checkout', '-q', 'main')
+$t0e = Bare-Tip $fe
+$sbBefore = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object event -eq 'land-stale-base').Count
+Push-Location $re
+try { $o = AQ land -Branch topic -Onto main -Purpose 'merge main into topic + a one-sided line edit' } finally { Pop-Location }
+# The assertion is "the STALE-BASE guard does not accuse it", NOT "it lands": the topic's own commit edits a
+# line main also touched, so the later cherry-pick of that commit onto main may still conflict FOR REAL.
+# What is forbidden is the guard's false accusation, and any push of the topic onto the bare's main.
+Check 'E: the stale-base guard does not refuse it' ($o -notmatch 'merges origin\/main back into itself') $o
+$sbAfter = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object event -eq 'land-stale-base').Count
+Check 'E: no NEW land-stale-base journal row' ($sbAfter -eq $sbBefore)
+Check 'E: nothing pushed' ((Bare-Tip $fe) -eq $t0e)
+
 # ---- exact-leaf cleanup assertion: the whole fixture root is gone afterwards, so nothing leaks into
 # %TEMP% (the reaper sweeps it, but a suite must not rely on that).
 foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_LAND_NO_STALEBASE', 'AGENTQ_LAND_NO_PRECHECK') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }

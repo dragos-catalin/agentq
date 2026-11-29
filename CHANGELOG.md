@@ -136,6 +136,17 @@ idleSec,queueDepth}],"unavailable":[{ws,why}]}`), on stdout and nothing else - t
 
 ### Fixed
 
+- **The stale-base guard refused the ordinary "merge main into my topic" workflow.** A land whose tip merges
+  `origin/main` into itself was accused of reverting origin whenever the topic legitimately replaced a line of a
+  file main also had, while an unrelated line of that same file was in conflict: the guard compared the
+  resolution's lines against origin's blob directly, and origin's line survived only inside the clean
+  auto-merge's `<<<<<<< ... >>>>>>>` block - a place where the merge decided nothing, since a resolution must
+  choose a side. The comparison now runs over the lines the clean auto-merge kept OUTSIDE its conflict hunks,
+  and every line set is built with `join`+`split`: measured 2026-11-28, `& git cat-file -p <sha>` can return ONE
+  multi-line string rather than an array of lines, which left the sets holding a single bogus key and turned the
+  guard into a pure false-positive generator. `test-land-stale-base.ps1` gains fixture **E** (a merge-main topic
+  that replaces a line of a file which ALSO conflicted elsewhere) as the regression, mutation-checked: E is RED
+  on the pre-fix guard and GREEN after, while fixture A (a real revert) stays refused.
 - **The install gate could be held for hours by a wedge, silently.** `ps/install.ps1` took
   `Global\agentq-install-gate` and then printed nothing: on 2026-11-28 a holder left over from a shell whose
   lease had expired 18 h earlier (2 h 40 m of wall-clock, 2.1 s of CPU) blocked three installs at once with no
