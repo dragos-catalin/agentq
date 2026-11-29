@@ -2368,6 +2368,30 @@ function Invoke-Commit {
         $sz = if ($binSeen -and -not ($addCnt -or $delCnt)) { 'binary' } else { "+$addCnt/-$delCnt" }
         [Console]::Error.WriteLine("agentq: WARNING -Paths $p carries UNCOMMITTED changes ($sz) that will ride into this commit even if a sibling made them")
       }
+      # CHANGE 2 (2026-11-29): validate the repo's tracker REGISTRY before the commit object exists,
+      # so a registry that stopped conforming cannot enter history.
+      # WHY HERE and not in each repo's pre-commit hook: codai's and brivio's LAND gates submit to the
+      # Linux devcloud pool, where this machine's agentq checkout does not exist - a per-repo hook can
+      # only ever SKIP there. agentq's commit path runs on the machine that OWNS the tool and the
+      # schema, and it covers every repo at once for one ~0.1 s node run.
+      # Guarded twice, and it is never the reason an UNRELATED commit fails: a repo with no
+      # `.agentq/trackers.json` is skipped in silence, and a missing tool or node is a printed SKIP.
+      $registry = Join-Path $repo.Top '.agentq\trackers.json'
+      if (Test-Path -LiteralPath $registry) {
+        $trackerTool = Join-Path $PSScriptRoot 'validate-registry.mjs'
+        if (-not (Test-Path -LiteralPath $trackerTool)) { $trackerTool = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'tools\validate-registry.mjs' }
+        if (-not (Test-Path -LiteralPath $trackerTool)) {
+          [Console]::Error.WriteLine("agentq: SKIP registry validation - '$trackerTool' not found (a checkout keeps it in tools\); the commit proceeds untouched")
+        } elseif (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+          [Console]::Error.WriteLine('agentq: SKIP registry validation - node is not on PATH; the commit proceeds untouched')
+        } else {
+          $vr = @(& node $trackerTool --root $repo.Top 2>&1)
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($l in $vr) { [Console]::Error.WriteLine("  $l") }
+            throw "agentq commit: REFUSED - .agentq/trackers.json does not match spec/tracker.schema.json (validate-registry exit $LASTEXITCODE). Fix the registry, or set SKIP_HOOKS=1 to bypass deliberately."
+          }
+        }
+      }
       # Stage and commit in ONE critical section, pathspec-limited: a commit without a
       # pathspec takes EVERYTHING staged, including other agents' files (7cc672f7).
       # Deleted paths cannot be `git add`-ed ("pathspec did not match", 2026-09-28):

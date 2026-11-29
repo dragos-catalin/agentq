@@ -6,6 +6,24 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- **A registry that stopped conforming can no longer enter history.** `agentq commit` validates the
+  repo's `.agentq/trackers.json` against `spec/tracker.schema.json` before the commit object exists, so
+  the refusal happens BEFORE staging (`git add` never runs) and leaves the index exactly as it was.
+  Proven in a throwaway repo, both arms: an unexpected property is refused with
+  `REFUSED - .agentq/trackers.json does not match spec/tracker.schema.json (validate-registry exit 1)`
+  and the head is unchanged; a conforming registry gets past it and the commit object is created. It runs
+  here rather than in each repo's pre-commit hook because codai's and brivio's LAND gates submit to the
+  Linux devcloud pool, where this machine's agentq checkout does not exist - a per-repo hook could only
+  ever SKIP there. Guarded twice so it can never fail an unrelated commit: a repo with no registry is
+  skipped in silence, and a missing tool or node prints a SKIP and proceeds. `SKIP_HOOKS=1` is the
+  deliberate bypass.
+- The merged tracker index now refreshes itself: `codai-tracker-scan` runs daily at 04:20 (before the
+  stray reaper at 04:50) through `ps/bin/tracker-scan-task.ps1`, which runs `track scan --health` and
+  appends the full report to `~/.codai/coord/trackers/scan-<date>.log` plus one line to `scan-last.txt`.
+  The task is registered by `ps/bin/install-tracker-scan-task.ps1` (a task definition typed once by hand
+  is not recoverable from the script it runs) and reaches it through `hidden-run.vbs --wait`, so
+  LastTaskResult is the RUNNER's exit code - without `--wait` a scan failing for weeks still reads green.
+  Both the runner and the registration are in the install map.
 - The registry tooling answers three questions it previously only implied. **`validate-registry.mjs --items`
   validates the ROWS**: the schema's root `$ref` is `#/$defs/trackerItem`, so the document the schema
   describes as a whole had no consumer either - items were only ever checked indirectly, through the
