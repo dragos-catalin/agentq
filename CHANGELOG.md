@@ -4,6 +4,16 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ## [Unreleased] - ps scheduler v3 (ADR 0002)
 
+### Fixed
+
+- **`agentq status`/`bump` failed fleet-wide on ONE malformed journal `ts` (2026-11-29).** A janitor line
+  wrote its stash stamp (`20261123-045110`) as `ts`; `ParseUtc` threw inside `Read-Journal`'s `$since`
+  filter and took the verb down. `ParseUtc` is now tolerant (a bad value reads as the unknown/old
+  sentinel), journal readers use `ParseUtcOrNull` and SKIP a bad `ts` while counting it, the writers
+  reject a non-ISO `ts` at write time (janitor / cloud / sync), and the janitor keeps the raw stamp under
+  `stamp`. New `agentq journal-fsck [-Json]` scans the whole journal (exit 1 on any offender); the 88
+  historical lines were repaired. Suite `journal ts` pins the reader guard, the writer guard and the rename.
+
 ### Added
 
 - **A registry that stopped conforming can no longer enter history.** `agentq commit` validates the

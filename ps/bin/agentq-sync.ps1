@@ -325,6 +325,9 @@ function Get-NewLines([long]$offset) {
 }
 
 function Write-JournalLine([hashtable]$e) {
+  # `ts` MUST be ISO-8601 UTC: ONE non-ISO value poisons every reader (2026-11-29). A caller-supplied
+  # non-ISO `ts` is kept under `stamp`, never written as `ts`.
+  if ($e.ContainsKey('ts')) { $t = "$($e.ts)"; if ($t -and $t -notmatch '^\d{4}-\d{2}-\d{2}T' -and -not $e.ContainsKey('stamp')) { $e.stamp = $t } }
   $e.ts = Iso ([DateTime]::UtcNow)
   $line = ($e | ConvertTo-Json -Compress -Depth 6)
   $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")

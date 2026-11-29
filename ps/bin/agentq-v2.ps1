@@ -434,7 +434,9 @@ function Get-RecentLeaseLosses([int]$hours = 24) {
     # Served from the per-process journal-tail cache (2026-11-26): this used to re-read and re-parse
     # the journal tail on every call, and `status`/`since` call it on top of Get-LandHoldStats. The
     # `only` filter keeps the parse to the lines that can possibly match (25 of 4 000 here).
-    @(Get-JournalTailItems 4000 @('"event":"lease-expire"', '"event":"lease-break"') | Where-Object { "$(P $_ 'event' '')" -match '^(lease-expire|lease-break)$' -and (ParseUtc "$(P $_ 'ts' '')") -gt $cut })
+    # ParseUtcOrNull, not ParseUtc: a malformed `ts` in one line must not lose the whole list. The caller
+    # wraps this in try/catch, so the OLD form silently returned @() and dropped every lease-loss notice.
+    @(Get-JournalTailItems 4000 @('"event":"lease-expire"', '"event":"lease-break"') | Where-Object { $t = ParseUtcOrNull "$(P $_ 'ts' '')"; "$(P $_ 'event' '')" -match '^(lease-expire|lease-break)$' -and $t -and $t -gt $cut })
   } catch { @() }
 }
 

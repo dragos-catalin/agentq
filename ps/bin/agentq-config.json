@@ -159,6 +159,7 @@
       "install wiring",
       "land gate pool",
       "status readonly",
+      "journal ts",
       "slot budget",
       "prewarm verb",
       "prewarm cloud",
