@@ -1275,6 +1275,21 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         $script:TakeoverChats = @()
         if ($cur) { try { $script:TakeoverChats = @((Read-LeaseChat $cur.file).chats) } catch { $script:TakeoverChats = @() } }
         if ($cur -and $cur.stale) { if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }; $cur = $null }
+        # DEAD-OWNER INLINE TAKEOVER (2026-11-29): a lease whose owner pid is PROVABLY dead is reclaimed by
+        # the very `lease` call that needs the slot, in seconds - not only by the 1-minute reaper. The stale
+        # model above makes a dead owner wait deadIdle (~45 min task) before `$stale`, and `$cur.unsaved` is
+        # computed ONLY inside the stale branch, so it is `$false` (not trustworthy) here - we must not rely on
+        # it. Read `alive` through P with default $true so a MISSING member fails SAFE as alive (NOT reclaimed),
+        # and never reset a tree with unsaved work: reclaim only when the owner has been gone past
+        # leaseOwnerGoneIdleMin, OR the slot provably has no unsaved work. `elseif` (not a second `if`) so the
+        # stale lease above is never expired twice. The takeover-chat capture ran just above, before Expire-Lease.
+        # A caller who EXPLICITLY asked to reclaim (-Reclaim -Reason) keeps the `lease-reclaim` path below: an
+        # explicit request must not be silently downgraded to this no-reason takeover. (-not $Reclaim) is that guard.
+        elseif ($cur -and -not $Reclaim -and -not (P $cur 'alive' $true) -and -not (P $cur 'held' $false) -and (($cur.idleMin -gt [double](P $cfg 'leaseOwnerGoneIdleMin' 120)) -or (-not (Test-SlotHasWork (P $cur 'path' ''))))) {
+          if (-not (Expire-Lease $cur "dead owner - reclaimed inline by $Session (pid gone/reused, alive=false, idle $($cur.idleMin) min, role $((P $cur 'role' '')))")) { continue }
+          Write-Journal @{ event = 'lease-dead-takeover'; resource = "slot:${repoName}:$s"; ticket = (P $cur 'leaseId'); by = $Session; purpose = $purpose; holderSession = (P $cur 'session'); idleMin = $cur.idleMin; repo = $repoName }
+          $cur = $null
+        }
         # -Reclaim (idea 8): a live lease whose ONLY protection is a chat grace (idle past its threshold,
         # not held) is taken for a blocked agent instead of a foreign `unlease` break. Requires -Reason.
         if ($cur -and $Reclaim -and -not (P $cur 'held' $false) -and $cur.idleMin -gt (P $cur 'thresholdMin' 0)) {
@@ -2812,7 +2827,7 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       if ($LASTEXITCODE) { & $skip 'could not check out the rebased result in the slot'; return }
       $moved = $true
     }
-    Write-Output "land: pre-gate round $round - '$Gate' on $Branch rebased onto origin/$Onto @ $(Short $tip) (tree $(Short $tree 12)) in $sp, before the land ticket"
+    Write-Output "land: pre-gate round $round - '$Gate' on $Branch rebased onto origin/$Onto @ $(Short $tip) (tree $tree) in $sp, before the land ticket"
     $script:GateExit = 1; $script:GateSec = 0
     try { Invoke-GateRun $sp "land pregate $Branch" $repo.Name }
     finally {
