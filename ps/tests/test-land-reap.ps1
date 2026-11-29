@@ -168,12 +168,21 @@ try {
   $jf2 = @(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'stalled' })
   Check 'F: a STALLED holder is reaped and the land proceeds (exit 0)' ($r.code -eq 0) "code=$($r.code) $($r.out)"
   Check 'F: land-autoreap names the stalled ticket' ($jf2.Count -eq 1) ($jf2 | ConvertTo-Json -Compress)
-  Check 'F: the reason says stalled, with the evidence' ($jf2.Count -eq 1 -and "$($jf2[0].reason)" -match 'stalled holder' -and "$($jf2[0].reason)" -match 'NO journal event') ($jf2 | ConvertTo-Json -Compress)
+  # The reason must carry BOTH halves of the proof: the verdict ('stalled holder') and the evidence that
+  # nothing progressed ('no step event'), plus the CPU reading that distinguishes parked from working.
+  # These strings are the ones Get-StalledHolderReason actually emits - an assertion on wording the
+  # implementation does not produce is a stale test, and it turned this suite red at 467 s (caught only
+  # when the INSTALL ran it: the pre-push gate list does not include `land reap`).
+  Check 'F: the reason says stalled, with the evidence' ($jf2.Count -eq 1 -and "$($jf2[0].reason)" -match 'stalled holder' -and "$($jf2[0].reason)" -match 'no step event' -and "$($jf2[0].reason)" -match 'idle for') ($jf2 | ConvertTo-Json -Compress)
   Check 'F: the stalled holder ticket is gone' (-not (Test-Path $ff))
 
   # ---- G) negative: a holder that is still INSIDE the stall budget is never touched. Without this the
   #         branch would reap every freshly-taken lock, which is the destructive failure mode.
-  Clean-Queue; Clear-Journal; Set-Cfg 0 25 1 0.05
+  #         The budget MUST be a realistic one here (30 min). It was 0.05 min in the first version, which
+  #         is 3 SECONDS: a holder planted 'fresh' is already past it by the time the 12 s CPU probe
+  #         returns, so the branch fired correctly and this negative case was asserting the OPPOSITE of
+  #         what it claimed. A negative case whose fixture cannot express the precondition proves nothing.
+  Clean-Queue; Clear-Journal; Set-Cfg 0 25 1 30
   $gf = PlantHolder -id 'toofresh' -session 'holder-toofresh'
   $r = RunLand 's-w-g' 'w2'
   Check 'G: a holder inside the stall budget is NOT reaped (waiter exits 3)' ($r.code -eq 3) "code=$($r.code) $($r.out)"
