@@ -426,7 +426,15 @@ foreach ($k in $map.Keys) {
 # but the agentq gate list (`agentq-config.json` -> gateSuites.agentq) runs the installed tree, where the
 # suite must sit beside bin\agentq.ps1. Installing it is what lets the gate own the same coverage the
 # vitest config does; without this line the gate entry would look for a file nobody shipped.
-$outMap = [ordered]@{ '..\tools\track.mjs' = 'bin\track.mjs'; '..\tools\tracker-lint.mjs' = 'bin\tracker-lint.mjs'; '..\tools\tracker-lint.test.mjs' = 'bin\tracker-lint.test.mjs' }
+# 2026-11-29: + the registry-schema suite and the TWO data files it and `track scan` read.
+# `validate-registry.mjs` resolves `../spec/tracker.schema.json` beside itself and `track.mjs` resolves
+# `../spec/machine-roots.json`, so both must be installed at <dst>\spec for the installed tool to work at
+# all - a gate entry whose tool dies on a missing schema is worse than no entry.
+$outMap = [ordered]@{
+  '..\tools\track.mjs' = 'bin\track.mjs'; '..\tools\tracker-lint.mjs' = 'bin\tracker-lint.mjs'; '..\tools\tracker-lint.test.mjs' = 'bin\tracker-lint.test.mjs'
+  '..\tools\validate-registry.mjs' = 'bin\validate-registry.mjs'; '..\tools\validate-registry.test.mjs' = 'bin\validate-registry.test.mjs'
+  '..\spec\tracker.schema.json' = 'spec\tracker.schema.json'; '..\spec\machine-roots.json' = 'spec\machine-roots.json'
+}
 $outDrift = @()
 foreach ($k in $outMap.Keys) {
   $a = Join-Path $src $k

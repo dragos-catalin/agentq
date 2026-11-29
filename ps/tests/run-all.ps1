@@ -37,6 +37,10 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ('aq-runall-' + [guid]::NewGuid().
 # a bare `node '<path>'` is not a file the install map has to carry under ps\.
 $trackerLint = Join-Path $PSScriptRoot 'tracker-lint.test.mjs'
 if (-not (Test-Path -LiteralPath $trackerLint)) { $trackerLint = Join-Path (Split-Path -Parent $root) 'tools\tracker-lint.test.mjs' }
+# The registry-schema suite is resolved the same way, and for the same reason: it lives at the
+# REPOSITORY root (tools\) via vitest, but the installed gate runs it from bin\ beside agentq.ps1.
+$trackerSchema = Join-Path $PSScriptRoot 'validate-registry.test.mjs'
+if (-not (Test-Path -LiteralPath $trackerSchema)) { $trackerSchema = Join-Path (Split-Path -Parent $root) 'tools\validate-registry.test.mjs' }
 $suites = [ordered]@{
   'agentq v1'      = @('-File', (Join-Path $stage 'test-agentq.ps1'))
   'agentq v3'      = @('-File', (Join-Path $stage 'test-agentq-v3.ps1'))
@@ -161,6 +165,12 @@ $suites = [ordered]@{
   # the door every landing goes through was invisible to the agentq gate. Registered here and in
   # install.ps1's $outMap in this same slice - the path variable is resolved above the table.
   'tracker lint'   = @('-Command', "node '$trackerLint'; if (`$LASTEXITCODE) { exit `$LASTEXITCODE } else { 'PASS tracker lint selftest' }")
+  # 2026-11-29: the schema needed its own gate. `spec/tracker.schema.json` governs how EVERY repo's
+  # tracker is read, and until this suite existed nothing ran the tool that validates against it - a
+  # schema with no consumer always "passes". Paired with the install.ps1 $outMap entries in this same
+  # slice (the tool, its suite, the schema and the machine roots), because the installed gate cannot
+  # validate without the schema file beside it.
+  'tracker schema' = @('-Command', "node '$trackerSchema'; if (`$LASTEXITCODE) { exit `$LASTEXITCODE } else { 'PASS tracker schema selftest' }")
   # 2026-11-28: the resident acceptance check must never measure a live copy that is not this checkout's
   # copy - that is how a fixed verifier "passed" against the old one. The suite drives it with
   # -CheckSource only, so it spawns and kills no host and is safe on any machine.

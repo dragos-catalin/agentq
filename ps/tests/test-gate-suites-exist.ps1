@@ -66,6 +66,8 @@ function Get-SuiteTable([string]$RunAllPath) {
     "`$root = '$ps'"
     "`$trackerLint = Join-Path '$tests' 'tracker-lint.test.mjs'"
     "if (-not (Test-Path -LiteralPath `$trackerLint)) { `$trackerLint = Join-Path (Split-Path -Parent `$root) 'tools\tracker-lint.test.mjs' }"
+    "`$trackerSchema = Join-Path '$tests' 'validate-registry.test.mjs'"
+    "if (-not (Test-Path -LiteralPath `$trackerSchema)) { `$trackerSchema = Join-Path (Split-Path -Parent `$root) 'tools\validate-registry.test.mjs' }"
   ) -join "`n"
   $res = & ([scriptblock]::Create($pre + "`n" + $block + "`n[pscustomobject]@{ Table = `$suites }"))
   $res.Table

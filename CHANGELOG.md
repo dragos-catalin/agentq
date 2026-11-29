@@ -21,6 +21,12 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   runners - listed by name in `vitest.config.ts`, the same dual-runner shim `tracker-lint.test.mjs`
   uses - proven non-vacuous by four arms that must fail: an unexpected property, a missing required
   key, an unmapped status token, and an unimplemented keyword.
+  It runs in the agentq gate, not only in vitest: a new suite `tracker schema` in `run-all.ps1`, named
+  in `gateSuites.agentq` (both the repo config and the installed one) and carried by the install map
+  together with `spec/tracker.schema.json` and `spec/machine-roots.json` - `validate-registry.mjs`
+  resolves the schema as `../spec` beside itself and `track.mjs` resolves the roots the same way, so an
+  installed gate entry without those two files would die on a missing schema. The name is also added to
+  the preamble `test-gate-suites-exist.ps1` replicates from `run-all.ps1`, so the guard can resolve it.
 - **New suite `text encoding`** - registered in `run-all.ps1`, `install.ps1` and `gateSuites.agentq`, so it runs in
   every land's pre-gate - decodes every source file in the tree strictly as UTF-8 and fails on a run of two or more
   consecutive non-ASCII characters that contains the CP437 render of a UTF-8 lead byte. That is the shape a
