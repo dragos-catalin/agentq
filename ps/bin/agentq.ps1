@@ -474,7 +474,7 @@ $script:DoctorExit = $null
 # promise. Session liveness is unaffected: line ~2674 renews the session for `since` explicitly.
 # `perf` belongs here too: reading a lane's history must not reap, renew or register anything. The ONE
 # writing form is `agentq perf -RefreshBaseline`, which deliberately clears the flag in its dispatch arm.
-$script:ReadOnly = $Verb.ToLowerInvariant() -in 'status', 'log', 'since', 'lessons', 'metrics', 'doctor', 'help', 'timings', 'perf'
+$script:ReadOnly = $Verb.ToLowerInvariant() -in 'status', 'log', 'since', 'lessons', 'metrics', 'doctor', 'help', 'timings', 'perf', 'journal-fsck'
 $script:AdmCfg = $null; $script:LoadHoldSince = $null; $script:LoadOverride = $false
 
 # Two stores (ADR 0007, devbox teams). $Root = the USER store (~/.codai/coord, or AGENTQ_HOME): jobs,
@@ -534,7 +534,16 @@ function Now { [DateTime]::UtcNow }
 function Iso([datetime]$d) { $d.ToUniversalTime().ToString('o') }
 # ISO strings from our own files are UTC; a bare [datetime] cast converts them to LOCAL time
 # (3 h off here), which made every holder look dead/stale. Always parse through this.
-function ParseUtc($s) { if ($s -is [datetime]) { return $s.ToUniversalTime() }; [DateTimeOffset]::Parse("$s", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime }
+# TOLERANT (2026-11-29): a value that is not a date - a stash stamp, a truncated time, a missing field -
+# returns the "unknown/old" sentinel (UTC 0001-01-01) instead of THROWING. A single bad `ts` in the
+# shared journal used to abort `status`/`since`/`bump` fleet-wide; now it reads as very old, and the
+# journal's `$since` filter drops it. `ParseUtcOrNull` is the explicit-$null form for read paths that
+# must SKIP (not age) an unparseable timestamp - the shape journal readers use.
+function ParseUtc($s) {
+  if ($s -is [datetime]) { return $s.ToUniversalTime() }
+  try { [DateTimeOffset]::Parse("$s", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch { [datetime]::new(1, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }
+}
+function ParseUtcOrNull($s) { $t = ParseUtc $s; if ($t.Year -eq 1 -and $t.Month -eq 1 -and $t.Day -eq 1) { $null } else { $t } }
 
 # The LONG-LIVED process that owns this agentq call. Incident 2026-11-22: the owner was the PARENT pid,
 # which in agent harnesses (Copilot CLI/app, Claude Code, Codex) is the throw-away shell of ONE tool call.
@@ -2495,14 +2504,14 @@ function Invoke-Commit {
 # there is less than 3 holds of history, so the caller prints `unknown (no history)` instead of a number.
 function Get-LandHoldStats([string]$repoName, [int]$days = 3) {
   $res = "land:$repoName"; $since = (Now).AddDays(-$days)
-  $evs = @(Read-Journal 2000 $since $repoName | Where-Object { "$(JProp $_ 'resource')" -eq $res } | Sort-Object { ParseUtc (JProp $_ 'ts') })
+  $evs = @(Read-Journal 2000 $since $repoName | Where-Object { "$(JProp $_ 'resource')" -eq $res -and (ParseUtcOrNull (JProp $_ 'ts')) } | Sort-Object { ParseUtcOrNull (JProp $_ 'ts') })
   $terminal = @('land', 'land-gate-failed', 'land-push-failed', 'land-conflict', 'land-ungated', 'land-batch')
   $holds = @(); $lastAcq = $null
   for ($i = 0; $i -lt $evs.Count; $i++) {
     if ("$(JProp $evs[$i] 'event')" -ne 'acquired') { continue }
-    $at = ParseUtc (JProp $evs[$i] 'ts'); $sess = "$(JProp $evs[$i] 'session')"; $lastAcq = $at
+    $at = ParseUtcOrNull (JProp $evs[$i] 'ts'); if (-not $at) { continue }; $sess = "$(JProp $evs[$i] 'session')"; $lastAcq = $at
     for ($j = $i + 1; $j -lt $evs.Count; $j++) {
-      $ev = "$(JProp $evs[$j] 'event')"; $et = ParseUtc (JProp $evs[$j] 'ts')
+      $ev = "$(JProp $evs[$j] 'event')"; $et = ParseUtcOrNull (JProp $evs[$j] 'ts'); if (-not $et) { continue }
       if ($et -le $at) { continue }
       if ($ev -eq 'acquired' -or (($terminal -contains $ev) -and "$(JProp $evs[$j] 'session')" -eq $sess)) { $holds += ($et - $at).TotalSeconds; break }
     }
@@ -2656,6 +2665,7 @@ function Show-Status {
   if ($churn.Count) { Write-Output ("== QUEUE CHURN {0} resource(s) skipped: a sample vanished mid-read (re-picked up to 3x): {1}" -f $churn.Count, ($churn -join ', ')) }
   # Discoverability (2026-11-20): an agent that only ever reads `status` must still learn where the rest
   # of the tool is. One line, always last, never in -Json (that path returned above, parsers).
+  if ($script:JrnlBad) { Write-Output ("== NOTE {0} journal line(s) carry a malformed ``ts`` and were skipped (see: agentq journal-fsck)" -f $script:JrnlBad) }
   Write-Output '== HELP every verb + group: agentq help | usage + example for one: agentq help <verb> (e.g. agentq help land)'
 }
 
@@ -2689,7 +2699,12 @@ function Read-Journal([int]$n, $since, [string]$repoName) {
     $items = @($lines | ForEach-Object { try { $_ | ConvertFrom-Json -DateKind String } catch { $null } } | Where-Object { $_ })
     if ($files.Count -gt 1) { $items = @($items | Sort-Object { "$(JProp $_ 'ts')" }) }
   }
-  if ($since) { $items = @($items | Where-Object { (JProp $_ 'ts') -and (ParseUtc (JProp $_ 'ts')) -ge $since }) }
+  # A malformed/disguised `ts` (a stamp, a truncated value) must be treated as unknown, never throw:
+  # one bad line killed `status`/`since` fleet-wide (2026-11-29). ParseUtcOrNull yields $null for it, so
+  # the comparison DROPS it instead of aborting the whole filter.
+  # A SILENT skip is a hole nobody sees, so the count is exposed for the calling verb to print.
+  $script:JrnlBad = 0
+  if ($since) { $items = @($items | Where-Object { $t = ParseUtcOrNull (JProp $_ 'ts'); if (-not $t) { if ((JProp $_ 'ts')) { $script:JrnlBad++ } }; $t -and $t -ge $since }) }
   # The regex is constant, so build it ONCE: the old form compiled it again for every item.
   if ($repoName) {
     $rxRepo = "(^|:)$([regex]::Escape($repoName))(:|$)"
@@ -2752,12 +2767,50 @@ function Show-Log {
   $items | ForEach-Object { Format-Entry $_ }
 }
 
+# agentq journal-fsck [-Json]  (read-only)
+# The journal is one append-only file several tools write. A malformed `ts` used to take whole verbs
+# down (2026-11-29); this scans EVERY line, groups the offenders by event/tool, and prints the repair
+# rule. Exit 1 when any line is malformed, so a cron or a gate can watch it.
+function Show-JournalFsck {
+  $bad = [Collections.Generic.List[object]]::new()
+  $tot = 0
+  foreach ($jf in @(Get-JournalFiles)) {
+    if (-not (Test-Path -LiteralPath $jf)) { continue }
+    foreach ($ln in [IO.File]::ReadLines($jf)) {
+      $tot++
+      $i = $ln.IndexOf('"ts":"')
+      if ($i -lt 0) { continue }
+      $v = $ln.Substring($i + 6, [math]::Min(19, $ln.Length - $i - 6))
+      if ($v -match '^\d{4}-\d{2}-\d{2}T') { continue }
+      $o = try { $ln | ConvertFrom-Json -DateKind String } catch { $null }
+      $bad.Add([pscustomobject]@{ ts = $v.TrimEnd('"'); event = "$(JProp $o 'event')"; tool = "$(JProp $o 'tool')"; repo = "$(JProp $o 'repo')" })
+    }
+  }
+  if ($Json) {
+    [pscustomobject]@{
+      lines = $tot; malformed = $bad.Count
+      byEvent = @($bad | Group-Object event | Sort-Object Count -Descending | ForEach-Object { @{ event = $_.Name; n = $_.Count } })
+      byTool = @($bad | Group-Object tool | Sort-Object Count -Descending | ForEach-Object { @{ tool = $_.Name; n = $_.Count } })
+      samples = @($bad | Select-Object -First 10)
+    } | ConvertTo-Json -Depth 5
+    if ($bad.Count) { exit 1 } else { exit 0 }
+  }
+  Write-Output ("== journal-fsck: {0} line(s), {1} with a malformed ``ts``" -f $tot, $bad.Count)
+  foreach ($g in @($bad | Group-Object event | Sort-Object Count -Descending)) { Write-Output ("   {0} x{1}" -f $g.Name, $g.Count) }
+  if ($bad.Count) {
+    Write-Output '   repair: set `ts` to the ISO time the stamp encodes (yyyyMMdd-HHmmss -> ISO) and keep the raw stamp under `stamp`; the writers now reject a non-ISO `ts` at write time.'
+    exit 1
+  }
+  exit 0
+}
+
 function Show-Since {
   $repo = Get-RepoInfo $Repo
   if (-not $repo) { throw 'agentq since: not in a git repo' }
   $from = (Now).AddHours(-$Hours)
   Write-Output "== agentq journal for $($repo.Name), last $Hours h"
   $items = @(Read-Journal 0 $from $repo.Name) | Where-Object { (JProp $_ 'event') -notin 'queued', 'reap' }
+  if ($script:JrnlBad) { Write-Output ("== NOTE {0} journal line(s) in this repo's window carry a malformed ``ts`` and were skipped (see: agentq journal-fsck)" -f $script:JrnlBad) }
   if ($items) { $items | ForEach-Object { Format-Entry $_ } } else { Write-Output '(no entries)' }
   # The NAME, not $Repo: `$repo = Get-RepoInfo $Repo` above overwrote $Repo itself (PowerShell variable
   # names ignore case), so by here $Repo is the repo OBJECT and Get-RepoInfo would be handed a
@@ -3069,6 +3122,7 @@ $script:AqHelp = [ordered]@{
   'status' = @{ g = 'Queue & run'; u = 'status [<repo>] [-All] [-Json]'; d = 'who holds what, waiters, stale, marks, leases, releases, load'; e = 'agentq status --json | ConvertFrom-Json' }
   'log' = @{ g = 'Queue & run'; u = 'log [-Last 30] [-All] [-Json]'; d = 'recent journal: queued/start/done/fail/break/mark/note/commit' }
   'since' = @{ g = 'Queue & run'; u = 'since [-Hours 12] [-Json]'; d = 'what changed in this repo: journal + git log' }
+  'journal-fsck' = @{ g = 'Queue & run'; u = 'journal-fsck [-Json]'; d = 'scan the whole coord journal for a line with a malformed `ts` (the 2026-11-29 crash class): groups the offenders by event/tool and prints the repair rule. Read-only; exits 1 when any line is malformed (a cron/gate can watch it)'; e = 'agentq journal-fsck -Json' }
   'prewarm' = @{ g = 'Queue & run'; u = 'prewarm [-Ws <ws>] [-Repo <r>] [-All] [-ActivityMin n] [-MaxResumesPerDay n] [-MaxTickSec n] [-Report] [-ReportDays n] [-Off] [-Quiet]'; d = 'resume a suspended warm workspace BEFORE the job that needs it, so the ~41 s resume is not paid by the first cloud gate; only SUSPENDED acts, only while this repo is working, capped per workspace per day; -All ticks every workspace (one describe each, newest activity first), -MaxTickSec stops a tick that is over budget, -Report reads the journal and says what the wakes bought'; e = 'agentq prewarm -All   |   agentq prewarm -Report' }
   'note' = @{ g = 'Queue & run'; u = 'note -Message "..." [-Repo <r>]'; d = 'free-form journal entry: handoff, "do not touch X"' }
   'lesson' = @{ g = 'Queue & run'; u = 'lesson -Message "..." [-Repo <r>] [-Kind <class>]'; d = 'record a durable, reusable lesson (symptom -> what you believed -> what proved it -> the fix) so future agents in this repo do not relearn it'; e = 'agentq lesson -Message "vertex 400s on lone surrogates after JSON.stringify: strip them post-stringify"' }
@@ -3159,6 +3213,7 @@ switch ($Verb.ToLowerInvariant()) {
   'status' { Show-Status }
   'log' { Show-Log }
   'since' { Show-Since }
+  'journal-fsck' { Show-JournalFsck }
   'mark' { Set-Mark }
   'break' { Invoke-Break }
   'note' {

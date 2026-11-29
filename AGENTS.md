@@ -111,3 +111,18 @@ dead'. `-InstallLoop` restores the old model deliberately; `-Install` stops what
 `pwsh -File s.ps1 -Repo a,b` STRINGIFIES the array and binds the extra elements positionally. Use
 `pwsh -NoProfile -Command "& '<script>' -Repo @('a','b')"` in tests and shells. The same trap applies to every
 agentq verb that takes a list (`-Paths`, `-Scope`, `-Only`, `-Skip`): one comma-separated value, never two words.
+
+## The journal `ts` is ISO-8601 UTC, always (2026-11-29)
+
+One append-only journal (`~/.codai/coord/journal.jsonl`) is written by several tools (agentq itself, the guard
+hook, `git-autosync`, `shared-clone-janitor`, `agentq-cloud`, `agentq-sync`). `ts` is the EVENT time and MUST be
+ISO-8601 UTC - every reader compares it as a string/date, so ONE non-ISO value used to take whole verbs down: the
+janitor wrote its stash stamp (`20261123-045110`) as `ts`, `ParseUtc` threw inside `Read-Journal`'s `$since`
+filter, and `status`/`bump` failed fleet-wide.
+
+- `ts` = event time (ISO). A stash stamp, a job id or any other value belongs in its OWN field (`stamp`), never in `ts`.
+- Writers reject a caller-supplied non-ISO `ts` (it is moved to `stamp`). Do not remove that guard.
+- `ParseUtc` is TOLERANT (a bad value reads as the unknown/old sentinel, it never throws). Journal readers use
+  `ParseUtcOrNull` and SKIP an unparseable timestamp, counting it so `status`/`since` say how many they dropped.
+- `agentq journal-fsck [-Json]` scans every line and exits 1 on a malformed `ts`. The `journal ts` suite (in
+  `gateSuites.agentq`) pins the reader guard, the writer guard and the field rename.

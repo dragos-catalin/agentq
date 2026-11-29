@@ -142,6 +142,9 @@ function Get-CloudBeatLine([string]$JobId, [double]$WaitMin, [int]$QuietSec, [do
   "[agentq-cloud] {0} still in flight (queued {1} min ago, remote log silent {2}s, {3} KB streamed, deadline {4:HH:mm:ss}Z)" -f $JobId, $wMin, $QuietSec, $kb, $DeadlineUtc
 }
 function Write-Journal([hashtable]$e) {
+  # `ts` MUST be ISO-8601 UTC: ONE non-ISO value poisons every reader (2026-11-29). This writer stamps
+  # its own time; a caller-supplied non-ISO `ts` is kept under `stamp`, never written as `ts`.
+  if ($e.ContainsKey('ts')) { $t = "$($e.ts)"; if ($t -and $t -notmatch '^\d{4}-\d{2}-\d{2}T' -and -not $e.ContainsKey('stamp')) { $e.stamp = $t } }
   $e.ts = [DateTime]::UtcNow.ToString('o'); $e.session = $Session
   $line = $e | ConvertTo-Json -Compress -Depth 6
   $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")

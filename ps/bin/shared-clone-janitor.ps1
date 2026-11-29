@@ -149,7 +149,15 @@ function Write-Log([string]$repo, [string]$msg) {
 # reachable from this process, so the line is appended here directly. Best effort: a failure must never
 # break a pass.
 function Write-Journal([hashtable]$e) {
-  if (-not $e.ContainsKey('ts')) { $e.ts = ([DateTime]::UtcNow.ToString('o')) }
+  # `ts` is the EVENT time and MUST be ISO-8601 UTC: every reader compares it as a string/date, and a
+  # single non-ISO value poisons the whole journal for `agentq status`/`since` (2026-11-29: a caller
+  # passed a stash stamp `20261123-045110` as `ts`). Reject a caller-supplied non-ISO `ts`: keep its
+  # value under `stamp` (nothing is lost) and stamp the real event time instead.
+  $ts = if ($e.ContainsKey('ts')) { "$($e.ts)" } else { $null }
+  if ($ts -and $ts -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}') {
+    if (-not $e.ContainsKey('stamp')) { $e.stamp = $ts }
+    $e.ts = ([DateTime]::UtcNow.ToString('o'))
+  } elseif (-not $e.ContainsKey('ts')) { $e.ts = ([DateTime]::UtcNow.ToString('o')) }
   if (-not $e.ContainsKey('session')) { $e.session = $Session }
   try {
     $jf = Join-Path $CoordRoot 'journal.jsonl'
@@ -605,11 +613,11 @@ function Invoke-Prune([string]$top) {
     $out = @(& git -C $top stash drop $row.ref 2>&1 | ForEach-Object { "$_" })
     if ($LASTEXITCODE -ne 0) {
       $L.Add("     FAILED to drop $($row.ref): $((@($out) -join ' ').Trim())")
-      Write-Journal @{ event = 'janitor-prune-failed'; repo = $name; ref = $row.ref; ts = $row.ts; reason = (@($out) -join ' '); tool = 'shared-clone-janitor' }
+      Write-Journal @{ event = 'janitor-prune-failed'; repo = $name; ref = $row.ref; stamp = $row.ts; reason = (@($out) -join ' '); tool = 'shared-clone-janitor' }
       $r.code = 1
     } else {
       $r.dropped++
-      Write-Journal @{ event = 'janitor-prune'; repo = $name; ref = $row.ref; ts = $row.ts; tool = 'shared-clone-janitor' }
+      Write-Journal @{ event = 'janitor-prune'; repo = $name; ref = $row.ref; stamp = $row.ts; tool = 'shared-clone-janitor' }
     }
   }
   $L.Add("   dropped $($r.dropped) stash(es), kept $($r.kept)")
