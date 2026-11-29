@@ -33,14 +33,18 @@ function Wait-For([scriptblock]$cond, [int]$sec = 30) { $t = 0; while ($t -lt ($
 $order = Join-Path $tmp 'order.log'
 
 # 1. priority beats FIFO: with machineCap 1 held, a later quick/high waiter starts before an earlier batch waiter.
-# Holder sleeps 40 s and both waiters must be queued before it releases: under load pwsh startup
-# took >6 s and the old 6 s holder released before the heavy waiter existed (run-all 2026-10-18).
-$h = Start-Run $repo 'holder' 'gate' 'Start-Sleep -Seconds 40'
+# The holder releases ONLY when this test says so (sentinel file), after BOTH waiters are confirmed
+# queued: a fixed sleep is a race - under load pwsh startup reached 17-19 s, so the holder released
+# before the heavy waiter existed and the machine went to the batch waiter, giving 'batch,heavy'
+# (measured 2026-11-29: suite red inside the land gate with fail=1 while it passed standalone).
+$release = Join-Path $tmp 'release'
+$h = Start-Run $repo 'holder' 'gate' "while (-not (Test-Path '$release')) { Start-Sleep -Milliseconds 250 }"
 Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -ge 1 } 60 | Out-Null
 $b = Start-Run $repo2 'batchy' 'batch' "Add-Content '$order' batch"
-Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'batchy' }).Count -ge 1 } 60 | Out-Null
+Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'batchy' -and -not $_.held }).Count -ge 1 } 60 | Out-Null
 $g = Start-Run $repo2 'urgent' 'heavy' "Add-Content '$order' heavy" 40
-Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'urgent' }).Count -ge 1 } 60 | Out-Null
+Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'urgent' -and -not $_.held }).Count -ge 1 } 60 | Out-Null
+New-Item -ItemType File -Path $release -Force | Out-Null
 $h, $b, $g | ForEach-Object { $_.WaitForExit(90000) | Out-Null }
 $o = @(Get-Content $order -ErrorAction SilentlyContinue)
 Check 'higher priority waiter goes first' ($o.Count -eq 2 -and $o[0] -eq 'heavy') ($o -join ',')

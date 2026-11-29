@@ -183,7 +183,8 @@
       "hook reachability",
       "perf",
       "tracker lint",
-      "trackers"
+      "trackers",
+      "git net timeout"
     ]
   },
   "sharedCloneMode": "warn",
