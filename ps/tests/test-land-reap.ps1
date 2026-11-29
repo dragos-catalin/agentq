@@ -33,8 +33,8 @@ Set-Content (Join-Path $repo 'a.txt') 'a'; git -C $repo add a.txt; git -C $repo 
 git -C $repo remote add origin $bare; git -C $repo push -q -u origin dev 2>$null
 $cfg = Join-Path $tmp 'cfg.json'
 $env:AGENTQ_CONFIG = $cfg
-function Set-Cfg([int]$requeueMax, [double]$futileMin = 25) {
-  '{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"minFreeCommitGB":0,"landBatchMax":1,"landWaitMin":1,"landRequeueMax":' + $requeueMax + ',"landFutileMin":' + $futileMin + '}' | Set-Content $cfg
+function Set-Cfg([int]$requeueMax, [double]$futileMin = 25, [int]$stallStreak = 2, [double]$stallMin = 30) {
+  '{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"minFreeCommitGB":0,"landBatchMax":1,"landWaitMin":1,"landRequeueMax":' + $requeueMax + ',"landFutileMin":' + $futileMin + ',"landStallStreak":' + $stallStreak + ',"landStallMin":' + $stallMin + '}' | Set-Content $cfg
 }
 # Synthetic journal events: the futile branch counts them under the holder's ticket, so a case can stand
 # in for "this holder's gate/push kept failing" without running a real failing gate.
@@ -154,6 +154,31 @@ try {
   Check 'E: no land-autoreap for it' (@(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'onetrip' }).Count -eq 0)
   Check 'E: the holder is still in the queue' (Test-Path $ef)
   Check 'E: nothing of w4 was pushed' (-not (DevHas 'topic w4'))
+
+  # ---- F) the STALLED class (2026-11-29 crash-recovery): an ALIVE holder that journals NOTHING and whose
+  #         process tree burns no CPU is parked, not slow - a script whose console died with its VS Code
+  #         window blocks on the next write while still holding the cap-1 lock. Both older branches miss it:
+  #         the stale branch needs a stale heartbeat (refreshed by ANY agentq reader, so it never goes stale
+  #         while the fleet is busy) and the futile branch needs land-gate-failed events (a land wedged
+  #         BEFORE its gate produces none). The holder here is alive (pid = this test process), 1 min old
+  #         with landStallMin 0.05, has NO journal event under its OWN session, and is idle.
+  Clean-Queue; Clear-Journal; Set-Cfg 0 25 1 0.05
+  $ff = PlantHolder -id 'stalled' -session 'holder-stalled' -CreatedMinAgo 1
+  $r = RunLand 's-w-f' 'w1'
+  $jf2 = @(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'stalled' })
+  Check 'F: a STALLED holder is reaped and the land proceeds (exit 0)' ($r.code -eq 0) "code=$($r.code) $($r.out)"
+  Check 'F: land-autoreap names the stalled ticket' ($jf2.Count -eq 1) ($jf2 | ConvertTo-Json -Compress)
+  Check 'F: the reason says stalled, with the evidence' ($jf2.Count -eq 1 -and "$($jf2[0].reason)" -match 'stalled holder' -and "$($jf2[0].reason)" -match 'NO journal event') ($jf2 | ConvertTo-Json -Compress)
+  Check 'F: the stalled holder ticket is gone' (-not (Test-Path $ff))
+
+  # ---- G) negative: a holder that is still INSIDE the stall budget is never touched. Without this the
+  #         branch would reap every freshly-taken lock, which is the destructive failure mode.
+  Clean-Queue; Clear-Journal; Set-Cfg 0 25 1 0.05
+  $gf = PlantHolder -id 'toofresh' -session 'holder-toofresh'
+  $r = RunLand 's-w-g' 'w2'
+  Check 'G: a holder inside the stall budget is NOT reaped (waiter exits 3)' ($r.code -eq 3) "code=$($r.code) $($r.out)"
+  Check 'G: no land-autoreap for it' (@(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'toofresh' }).Count -eq 0)
+  Check 'G: the fresh holder is still in the queue' (Test-Path $gf)
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

@@ -138,6 +138,10 @@ $map = [ordered]@{
   # 2026-11-24: reap the auto-generated `publish/*` source branch after a successful land. Paired with the
   # run-all.ps1 entry - 'install wiring' pins the two.
   'tests\test-land-reap-branch.ps1' = 'bin\test-land-reap-branch.ps1'
+  # 2026-11-29 (crash recovery): the generic stalled-holder reaper suite. Paired with the run-all.ps1 and
+  # gateSuites entries - 'install wiring' pins the maps against each other, and a suite with no copy-map
+  # entry is absent from the installed copy, which is how a gate silently stops running.
+  'tests\test-stalled-reap-hook.ps1' = 'bin\test-stalled-reap-hook.ps1'
   # 2026-11-23: the `pregate lease reap` suite was in run-all.ps1 but missing from this map, so the wiring
   # gate failed on it three times (map drift, -File not a map key, gateSuites not fully installed).
   'tests\test-pregate-lease-reap.ps1' = 'bin\test-pregate-lease-reap.ps1'

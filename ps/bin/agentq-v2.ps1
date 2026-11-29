@@ -1954,6 +1954,36 @@ function Invoke-Sweep {
       } catch {}
     }
   }
+  # 2026-11-29 (crash-recovery): reap a STALLED holder on ANY resource, not only land. The same crash that
+  # wedged land:codai for 195 min parked a brivio pre-gate on gate:machine the same way: a script whose
+  # console died with its VS Code window blocks on the next write while still holding the resource, so the
+  # whole lane stays shut to every other agent. A dead PID was already covered just above; this covers the
+  # ALIVE-but-parked case, and only with a positive proof: no journal event on that resource since it took
+  # the lock, AND a process tree that burns ~no CPU. One holder per resource per sweep.
+  if ($env:AGENTQ_NO_LAND_WEDGE_REAP -ne '1') {
+    $stallMin = Get-LandStallMin
+    $seenRes = @{}
+    foreach ($qd in @(Get-ChildItem $QDir -Directory -ErrorAction SilentlyContinue)) {
+      foreach ($tf in @(Get-ChildItem -LiteralPath $qd.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'adaptive.json', 'burst.json' })) {
+        try {
+          $t = Get-Content -LiteralPath $tf.FullName -Raw | ConvertFrom-Json -DateKind String
+          $tRes = "$(P $t 'resource' '')"
+          if (-not $tRes -or $seenRes.ContainsKey($tRes)) { continue }
+          $liveT = @(Get-Live $tRes); if (-not $liveT) { continue }
+          $capT = Get-Capacity $tRes
+          foreach ($h in @($liveT | Where-Object { Test-Held $_ $liveT $capT })) {
+            $why = Get-StalledHolderReason $h $tRes $stallMin
+            if (-not $why) { continue }
+            Write-Journal @{ event = 'holder-reap'; resource = $tRes; ticket = $h.id; holderSession = "$(P $h 'session' '')"; staleMin = $h.beatAgeMin; reason = $why }
+            Remove-Ticket $h "holder-reap: $why" 'break'
+            Write-Output "reaped STALLED holder $($h.id) on ${tRes} - $why"
+            $reaped++; $seenRes[$tRes] = $true
+            break
+          }
+        } catch {}
+      }
+    }
+  }
   try { Invoke-RotateJournal } catch { Write-Output "rotate skipped: $_" }
   # OQ-006: prune state nobody needs (agents, jobs, notices, releases, idle queue folders).
   $pruned = 0
@@ -2451,6 +2481,134 @@ function Get-LandQuarantineHours { $c = Get-Config; if ($c -and $c.ContainsKey('
 # the budget after which such a holder is broken by Invoke-LandWedgeReap. Default 25 min is ~2.5x the
 # measured p90 hold of land:codai (~10 min). Config `landFutileMin`.
 function Get-LandFutileMin { $c = Get-Config; if ($c -and $c.ContainsKey('landFutileMin')) { [double]$c['landFutileMin'] } else { 25.0 } }
+# 2026-11-29 (crash-recovery): the STALLED class, which the two branches below both miss.
+#   * the stale+green branch needs a STALE heartbeat - but the heartbeat is refreshed by ANY agentq
+#     reader, including `status`, so while the fleet is busy it never goes stale and this branch can
+#     never fire for a holder that is alive;
+#   * the futile branch needs >=2 land-gate-failed/land-push-failed events - a land wedged BEFORE its
+#     gate never produces one.
+# Measured: a land held land:codai 195 min (p90 21.8) burning 0.03 s CPU over 20 s with NO land:codai
+# journal event for 6 h. Its stack was a scratch .ps1 that runs `agentq land`: its console died with the
+# VS Code window, so the next Write-Host parked the process on a console write while it still held the
+# cap-1 lock - blocking every other land in the fleet until it was killed by hand.
+# Detect it POSITIVELY (never by CPU alone): past the stall budget, with no journal event on this
+# resource since the ticket took the lock, AND a process tree that provably burns ~no CPU.
+function Get-LandStallMin { $c = Get-Config; if ($c -and $c.ContainsKey('landStallMin')) { [double]$c['landStallMin'] } else { 30.0 } }
+# How many CONSECUTIVE idle CPU samples prove a stall. 2 is the production default (the probe is throttled
+# to one a minute, so the second reading is >=60 s after the first). Lower it only for a test fixture: a
+# single idle reading is a legitimate wait, not a stall.
+function Get-LandStallStreak { $c = Get-Config; if ($c -and $c.ContainsKey('landStallStreak')) { [int]$c['landStallStreak'] } else { 2 } }
+# Events that prove a resource is being WORKED. Deliberately a whitelist: the machinery writes noise on
+# every poll (queued, bump, acquired, perf, reap, land-requeue), so "any event" is useless and "the
+# holder's session" is too strict (several gate events carry no session at all).
+function Test-ProgressEvent([string]$e) {
+  return $e -in @('land', 'land-batch', 'land-pregate-ok', 'land-pregate-failed', 'land-pregate-conflict',
+    'land-gate-failed', 'land-gate-skipped-green', 'land-install', 'land-install-ok', 'land-push-failed',
+    'land-finalize-failed', 'land-oversized', 'flake', 'post-land', 'start', 'done', 'fail', 'conflict')
+}
+# CPU seconds burned by the WHOLE process tree rooted at $RootPid over $Sec seconds. A working tree runs
+# gates/turbo/git and burns CPU; a wedged one is parked on a wait. Returns -1 when it cannot be measured,
+# and the caller then does NOT reap (fail closed).
+function Measure-TreeCpu([int]$RootPid, [int]$Sec = 12) {
+  $all = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+  if (-not $all) { return -1 }
+  $kids = @{}
+  foreach ($p in $all) {
+    $pp = [int]$p.ParentProcessId
+    if (-not $kids.ContainsKey($pp)) { $kids[$pp] = @() }
+    $kids[$pp] += [int]$p.ProcessId
+  }
+  $tree = New-Object System.Collections.Generic.List[int]
+  $stack = New-Object System.Collections.Generic.Stack[int]
+  $seen = New-Object 'System.Collections.Generic.HashSet[int]'
+  $stack.Push($RootPid)
+  while ($stack.Count) {
+    $cur = $stack.Pop()
+    if (-not $seen.Add($cur)) { continue }
+    $tree.Add($cur)
+    if ($kids.ContainsKey($cur)) { foreach ($c in $kids[$cur]) { $stack.Push($c) } }
+  }
+  $before = @{}
+  foreach ($tp in $tree) { $pr = Get-Process -Id $tp -ErrorAction SilentlyContinue; if ($pr) { $before[$tp] = [double]$pr.CPU } }
+  Start-Sleep -Seconds $Sec
+  $delta = 0.0; $n = 0
+  foreach ($tp in $tree) {
+    $pr = Get-Process -Id $tp -ErrorAction SilentlyContinue
+    if ($pr -and $before.ContainsKey($tp)) { $delta += ([double]$pr.CPU - $before[$tp]); $n++ }
+  }
+  if (-not $n) { return -1 }
+  return [math]::Round($delta, 2)
+}
+# The shared stalled-holder test. Returns a REASON string when the holder is provably parked - alive, held
+# past the budget, NOTHING journaled on $Res since it took the lock, and a process tree that burns ~no CPU -
+# or '' when it may still be a long gate. Fail closed at every step: an unreadable ticket, an empty repo
+# (the journal cannot be filtered), an unmeasurable tree, or any CPU use all return ''.
+function Get-StalledHolderReason([object]$h, [string]$Res, [double]$StallMin) {
+  if (-not ($StallMin -gt 0)) { return '' }
+  if ($h.stale) { return '' }                                  # the stale path owns that case
+  if (-not (Test-Alive $h)) { return '' }                      # a dead pid is reaped by the dead-pid path
+  $hnRepo = "$(P $h 'repo' '')"; if (-not $hnRepo) { return '' }
+  $since = ParseUtc (P $h 'created' $null)
+  if (-not $since) { return '' }
+  $heldMin = ((Now) - $since).TotalMinutes
+  if ($heldMin -lt $StallMin) { return '' }
+  # PROGRESS: any whitelisted STEP event on this resource inside the budget means the lane is alive - the
+  # holder, a sibling pre-gate, or the run machinery. A resource with activity is never touched. This is
+  # what makes the test safe for a busy queue: the wedged holder it must catch shows a MULTI-HOUR silence
+  # in step events, not a quiet minute.
+  $cut = (Now).AddMinutes(-$StallMin)
+  $prog = @(Read-Journal 0 $cut $hnRepo | Where-Object { "$(JProp $_ 'resource')" -eq $Res -and (Test-ProgressEvent "$(JProp $_ 'event')") })
+  if (-not (Get-Variable -Name StallStreak -Scope Script -ErrorAction SilentlyContinue)) { $script:StallStreak = @{} }
+  if ($prog.Count) { $script:StallStreak["$($h.id)"] = 0; return '' }
+  # One CPU sample per minute at most: callers poll often and the tree walk is not cheap.
+  if (-not (Get-Variable -Name StallProbeAt -Scope Script -ErrorAction SilentlyContinue)) { $script:StallProbeAt = [datetime]::MinValue }
+  if (((Now) - $script:StallProbeAt).TotalSeconds -lt 60) { return '' }
+  $script:StallProbeAt = (Now)
+  $cpu = Measure-TreeCpu ([int](P $h 'pid' 0)) 12
+  if ($cpu -lt 0) { return '' }                                # unmeasurable -> fail closed
+  # SUSTAINED idleness only. One idle reading is a legitimate wait (a cloud submit, a lock, a fetch) -
+  # measured while writing this: the land:codai holder read 0.02 s in one 20 s sample and 5.92 s in the
+  # next. So the first idle reading ARMS the ticket and only the next one (>=60 s later, because the probe
+  # is throttled) reaps it. A busy reading always disarms.
+  $key = "$($h.id)"
+  if ($cpu -gt 0.5) { $script:StallStreak[$key] = 0; return '' }
+  $streak = 1 + [int]$script:StallStreak[$key]
+  $script:StallStreak[$key] = $streak
+  if ($streak -lt (Get-LandStallStreak)) { return '' }         # armed, not yet proven
+  return "held $([math]::Round($heldMin, 1)) min with no step event on $Res for $([math]::Round($StallMin, 1)) min and a process tree idle for $streak consecutive samples ($cpu s CPU in the last 12 s) - a stalled holder (a dead console parks the script on a write), not a long gate"
+}
+# 2026-11-29 (crash recovery): the WAITER-side caller for Get-StalledHolderReason, so a stalled holder is
+# reaped on EVERY resource a waiter waits for - not only on land:$repo (Invoke-LandWedgeReap) and not only
+# when somebody runs `agentq sweep` by hand. The scheduler only reaps LEASES, so without this caller the
+# stall test would have no automatic trigger at all. Wait-All's poll loop in agentq.ps1 calls it with
+# `$null =`, so it returns a COUNT and never writes to stdout. The resource set is taken from the tickets
+# the waiter is actually blocked on, which bounds the work to what matters to this waiter.
+# Fail closed at every step: Test-Held excludes a waiter, Get-Live drops dead pids (and reaps them by its
+# own path), and Get-StalledHolderReason re-checks liveness, the step-event whitelist and the whole-tree
+# CPU - an unreadable ticket, an empty repo, an unmeasurable tree or any CPU use all return ''.
+function Invoke-StalledHolderReap([object[]]$Tickets) {
+  if ($script:ReadOnly) { return 0 }
+  if ($env:AGENTQ_NO_LAND_WEDGE_REAP -eq '1') { return 0 }
+  $n = 0
+  $stallMin = Get-LandStallMin
+  $res = @($Tickets | ForEach-Object { "$($_.resource)" } | Where-Object { $_ } | Sort-Object -Unique)
+  foreach ($r in $res) {
+    $live = @(Get-Live $r); if (-not $live) { continue }
+    $cap = Get-Capacity $r
+    foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
+      $why = Get-StalledHolderReason $h $r $stallMin
+      if (-not $why) { continue }
+      $heldSec = [int][math]::Round(((Now) - (ParseUtc $h.created)).TotalSeconds)
+      Write-Journal @{ event = 'holder-reap'; resource = $r; ticket = $h.id; holderSession = "$(P $h 'session' '')"; heldSec = $heldSec; staleMin = $h.beatAgeMin; reason = $why }
+      Remove-Ticket $h "holder-reap: $why" 'break'
+      [Console]::Error.WriteLine("agentq: holder-reap - broke STALLED holder $($h.id) on ${r} - $why")
+      $n++
+      break
+    }
+  }
+  return $n
+}
+$script:HasStalledReap = $true
 # Live map branch -> { at, tree, reason }, expired entries dropped (never returned; pruned on the next write).
 function Get-LandQuarantine([string]$repoName) {
   $out = @{}
@@ -3383,6 +3541,23 @@ function Invoke-LandWedgeReap($repo) {
       Remove-Ticket $h "land-autoreap: $reason2" 'break'
       [Console]::Error.WriteLine("agentq: land-autoreap - broke FUTILE holder $($h.id) (session $sess2, $fails2 failed gate/push run(s) in $([math]::Round($heldMin, 1)) min, no land event) on ${res}")
       $did = $true
+    }
+  }
+  # 2026-11-29 (crash-recovery): the STALLED branch. An alive holder that journals NOTHING on this resource
+  # and whose process tree burns no CPU is not "a long gate" - it is parked (a console that died with its
+  # VS Code window blocks the next write, and the script holds the cap-1 lock forever). Both other branches
+  # miss it for the reasons in the note above. Reap it, journaled, with the evidence that proves it.
+  if ($env:AGENTQ_NO_LAND_WEDGE_REAP -ne '1') {
+    $stallMin = Get-LandStallMin
+    foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
+      $reason3 = Get-StalledHolderReason $h $res $stallMin
+      if (-not $reason3) { continue }
+      $heldSec3 = [int][math]::Round(((Now) - (ParseUtc $h.created)).TotalSeconds)
+      Write-Journal @{ event = 'land-autoreap'; resource = $res; ticket = $h.id; holderSession = "$(P $h 'session' '')"; heldSec = $heldSec3; staleMin = $h.beatAgeMin; reason = $reason3; repo = $repo.Name }
+      Remove-Ticket $h "land-autoreap: $reason3" 'break'
+      [Console]::Error.WriteLine("agentq: land-autoreap - broke STALLED holder $($h.id) on ${res} - $reason3")
+      $did = $true
+      break
     }
   }
   $did

@@ -1562,6 +1562,19 @@ function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
     # instead of needing a manual `agentq break -Id` (2026-11-23: 85.9 min on one topic, gate already green).
     # `$null =`: the hook RETURNS a bool, and an emitted value from here would land on agentq's STDOUT.
     if ($script:WaitPoll) { try { $null = & $script:WaitPoll } catch {} }
+    # 2026-11-29 (crash recovery): EVERY waiter also reaps a STALLED holder of a resource it waits for -
+    # not only a land waiter (the WaitPoll hook above) and not only when somebody happens to run `sweep`.
+    # Nothing scheduled calls sweep (the 1-minute task is the LEASE reaper), so without this caller the
+    # fix would wait for a human. Context: a VS Code Insiders crash left an agent's pnpm child parked on a
+    # console write with its Java child already gone, so the gate never returned and land:codai stayed
+    # held 195 min while origin/main froze. Both older branches miss a parked-but-ALIVE holder (its pid is
+    # alive and it journals no failure). The flag is set in agentq-v2.ps1, which is dot-sourced at the
+    # bottom of this file, so it is set long before any waiter polls; the Get-Variable guard is this
+    # file's existing idiom for a helper that may not be loaded. Fail closed - the reaper re-checks
+    # liveness, the step-event whitelist and the CPU of the whole process tree before it breaks anything.
+    if ((Get-Variable -Name HasStalledReap -Scope Script -ErrorAction SilentlyContinue) -and $script:HasStalledReap) {
+      try { $null = Invoke-StalledHolderReap $tickets } catch {}
+    }
     # OQ-004: refresh the load sample (at most every admission.everySec, one sampler at a time) BEFORE
     # the scheduler mutex, so a slow process start on a saturated machine never holds the scheduler.
     if (@($tickets | Where-Object { $_.resource -eq 'build:machine' }).Count) { $null = Get-AdmissionLoad }

@@ -200,6 +200,11 @@ $suites = [ordered]@{
   # 2026-11-24: a successful land reaps its auto-generated `publish/*` SOURCE branch (466 piled up on
   # origin, 201 provably merged); a human-named branch, the target, or the branch a slot is on is kept.
   'land reap branch' = @('-File', (Join-Path $PSScriptRoot 'test-land-reap-branch.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-11-29 (crash recovery): the GENERIC stalled-holder reaper - the wiring that makes a stall on any
+  # resource (commit:/verify:/build:), not only on land:*, self-heal from the waiting side. test-land-reap
+  # proves the predicate through a real land waiter (slow, one land run per case); this one covers the call
+  # site, the resource generality, the fail-closed guards and the journal shape, with mutations.
+  'stalled reap hook' = @('-File', (Join-Path $PSScriptRoot 'test-stalled-reap-hook.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land install'   = @('-File', (Join-Path $PSScriptRoot 'test-land-install.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'admission'       = @('-File', (Join-Path $PSScriptRoot 'test-agentq-admission.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'status readonly' = @('-File', (Join-Path $PSScriptRoot 'test-status-readonly.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
