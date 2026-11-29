@@ -3202,8 +3202,35 @@ function Invoke-Land {
             $rP = "$(& git -C $main rev-parse --verify -q "${preRef}:$p" 2>$null)".Trim()
             if ($rP -eq $oP) { continue }
             if ($cleanTree) { $cP = "$(& git -C $main rev-parse --verify -q "${cleanTree}:$p" 2>$null)".Trim(); if ($cP -eq $rP) { continue } }
-            $rLines = @{}; foreach ($l in @(& git -C $main cat-file -p $rP 2>$null)) { $rLines["$_".Trim()] = $true }
-            $kept = $true; foreach ($l in @(& git -C $main cat-file -p $oP 2>$null)) { $t = "$l".Trim(); if ($t -and -not $rLines.ContainsKey($t)) { $kept = $false; break } }
+            # ROOT CAUSE (measured 2026-11-28): `& git cat-file -p <sha>` can come back as ONE multi-line
+            # string, not an array of lines. Both line sets then held a single bogus key, so the "kept" test
+            # below found NONE of origin's lines and flagged EVERY path that reached it - the guard was a pure
+            # false-positive generator, not the nuanced test this comment describes. join+split normalises
+            # either shape into real lines, and empty lines are dropped so `.Count` stays a reliable
+            # "did we actually get content" signal.
+            $rLines = @{}; foreach ($l in ((& git -C $main cat-file -p $rP 2>$null) -join "`n" -split "`n")) { $t = "$l".Trim(); if ($t) { $rLines[$t] = $true } }
+            # The "kept" test must run over the lines the CLEAN AUTO-MERGE also kept OUTSIDE its conflict blocks,
+            # not blindly over origin's blob. A line the merge does not keep was dropped by the merge ITSELF (a
+            # one-sided edit the topic brought in, which the auto-merge reproduces), so its absence from the
+            # resolution is not a resolution artefact - and testing $oP directly flagged every topic that merged
+            # origin into itself AND legitimately replaced a line of a file that ALSO had a text conflict
+            # elsewhere, which is the ordinary "merge main into my topic" workflow.
+            #
+            # The conflict blocks MUST be dropped first (measured 2026-11-28): the default diff3 marker form
+            # carries the BASE lines between `|||||||` and `=======`, so a line the merge did NOT keep still
+            # appears in the conflicted blob, and keeping it in the set made the guard accuse exactly that
+            # allowed workflow again. Non-conflicted regions only = what the merge itself settled on.
+            $cLines = @{}; $cInConf = $false
+            if ($cP) {
+              foreach ($l in (((& git -C $main cat-file -p $cP 2>$null) -join "`n") -split "`n")) {
+                $t = "$l".Trim()
+                if ($t.StartsWith('<<<<<<<')) { $cInConf = $true; continue }
+                if ($t.StartsWith('>>>>>>>')) { $cInConf = $false; continue }
+                if ($cInConf) { continue }
+                if ($t) { $cLines[$t] = $true }
+              }
+            }
+            $kept = $true; foreach ($l in ((& git -C $main cat-file -p $oP 2>$null) -join "`n" -split "`n")) { $t = "$l".Trim(); if (-not $t) { continue }; if ($cLines.Count -and -not $cLines.ContainsKey($t)) { continue }; if (-not $rLines.ContainsKey($t)) { $kept = $false; break } }
             if ($kept) { continue }
             $offend += $p
           }
