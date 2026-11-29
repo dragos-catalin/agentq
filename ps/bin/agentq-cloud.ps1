@@ -57,6 +57,13 @@ EXIT  remote exit code; 3 = timed out waiting after submit; 4 = workspace unavai
 #>
 $Ws = 'codai'; $Purpose = $null; $Lane = 'gate'; $TimeoutMin = 60; $RepoArg = $null; $NoPatch = $false
 $Status = $false; $Suspend = $false; $Json = $false; $Project = $null; $Zone = $null; $CtlProject = 'dragos-devcloud'; $NoInstall = $false
+# -Prewake: ensure the named workspace is RUNNING and RETURN, without submitting a job. This is the
+# primitive the alarm->agent path needs ("wake a cloud agent in a fast-started dev env"): a caller that
+# was woken by an incident (or is about to queue work) warms the VM first and learns the real cost of
+# doing so. It is a no-op when the VM is already RUNNING (one describe, exit 0), so calling it before
+# every submit is cheap. Bounded by -PrewakeWaitSec; a wake that never reaches RUNNING exits 4
+# (workspace unavailable), the same contract the submit path already uses.
+$Prewake = $false; $PrewakeWaitSec = 300
 $StaleClaimMin = 3; $NoHeal = $false
 # The first heal wait when THIS run performed the wake (see the HEAL note in the header). Only the base
 # of the doubling changes, so the attempts still pace 30 s, 1 min, 2 min instead of 3, 6, 12 min.
@@ -75,6 +82,7 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
     'ws' { $Ws = & $val } 'purpose' { $Purpose = & $val } 'lane' { $Lane = (& $val).ToLowerInvariant() }
     'timeoutmin' { $TimeoutMin = [int](& $val) } 'repo' { $RepoArg = & $val } 'nopatch' { $NoPatch = $true }
     'noinstall' { $NoInstall = $true } 'status' { $Status = $true } 'suspend' { $Suspend = $true } 'json' { $Json = $true }
+    'prewake' { $Prewake = $true } 'prewakewaitsec' { $PrewakeWaitSec = [int](& $val) }
     'staleclaimmin' { $StaleClaimMin = [int](& $val) } 'noheal' { $NoHeal = $true }
     'wakefirsthealmin' { $WakeFirstHealMin = [double](& $val) }
     'asyncresume' { $AsyncResume = $true } 'asyncresumewaitsec' { $AsyncResumeWaitSec = [int](& $val) }
@@ -350,6 +358,20 @@ function Get-CloudHealDecision {
   if ($PeerBusy) { return @{ action = 'skip-peer'; intervalMin = $due; reason = 'another job is in flight on this workspace' } }
   return @{ action = 'act'; intervalMin = $due; reason = 'the workspace is stale and idle' }
 }
+function Get-PrewakeAction {
+  # Pure: the lifecycle op that WAKES a VM in the given state, so the whole decision is provable
+  # offline. 'none' = already RUNNING (nothing to do); 'resume' = SUSPENDED; 'start' = TERMINATED or
+  # STOPPED; 'wait' = a transient state that must settle first (SUSPENDING/STAGING/PROVISIONING/REPAIRING
+  # and anything unrecognised). An unknown status is 'wait', never an op - issuing a lifecycle call on a
+  # state we do not understand is exactly how a wake turns into a second fault.
+  param([string]$Status)
+  switch -Regex (("$Status").Trim().ToUpperInvariant()) {
+    '^RUNNING$' { return 'none' }
+    '^SUSPENDED$' { return 'resume' }
+    '^(TERMINATED|STOPPED|STOPPING)$' { return 'start' }
+    default { return 'wait' }
+  }
+}
 # Transport: GCS JSON API + Compute REST with ONE gcloud access token. A gcloud process costs
 # 4-5 s on this machine (measured 2026-10-12), and a job made ~15 of them (83 s "upload").
 $script:Tok = $null; $script:TokAt = [DateTime]::MinValue
@@ -527,6 +549,32 @@ if ($Status) {
   exit 0
 }
 if ($Suspend) { Invoke-VmOp suspend; Out-Line "suspend requested for $Vm"; exit 0 }
+if ($Prewake) {
+  # Wake the workspace and RETURN. No job, no queue entry: the caller wanted a running VM, not a run.
+  # The op is chosen by the pure Get-PrewakeAction; a transient state is polled (no op) until it settles.
+  $from = Get-VmStatus
+  $action = Get-PrewakeAction -Status $from
+  $latencyS = 0.0
+  if ($action -eq 'resume') { Invoke-VmOp resume }
+  elseif ($action -eq 'start') { Invoke-VmOp start }
+  if ($action -ne 'none') {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $PrewakeWaitSec) {
+      Start-Sleep -Seconds 5
+      if ((Get-VmStatus) -eq 'RUNNING') { $latencyS = [math]::Round($sw.Elapsed.TotalSeconds, 1); break }
+    }
+    if ($latencyS -eq 0.0) {
+      if ($Json) { Out-Line (([ordered]@{ ws = $Ws; vm = $Vm; from = $from; action = $action; to = 'timeout'; latencyS = $null }) | ConvertTo-Json -Compress) }
+      [Console]::Error.WriteLine("agentq-cloud: $Vm did not reach RUNNING within ${PrewakeWaitSec}s (was $from, action $action)")
+      exit 4
+    }
+  }
+  if ($Json) { Out-Line (([ordered]@{ ws = $Ws; vm = $Vm; from = $from; action = $action; to = 'RUNNING'; latencyS = $latencyS }) | ConvertTo-Json -Compress) }
+  elseif ($action -eq 'none') { Out-Line "[agentq-cloud] $Vm already RUNNING (nothing to do)" }
+  else { Out-Line ("[agentq-cloud] {0} {1} -> RUNNING after {2:N1}s (prewake)" -f $Vm, $action, $latencyS) }
+  Write-Journal @{ event = 'cloud-prewake'; resource = "cloud:$Ws"; ws = $Ws; from = $from; action = $action; latencyS = $latencyS }
+  exit 0
+}
 if (-not $Rest.Count) { [Console]::Error.WriteLine('agentq-cloud: no command (put it after --)'); exit 2 }
 if (-not $Purpose -or $Purpose.Length -lt 3) { [Console]::Error.WriteLine('agentq-cloud: -Purpose is required'); exit 2 }
 
