@@ -69,7 +69,10 @@ if (-not $PSBoundParameters.ContainsKey('Follow')) {
 if ($NoFollow) { $Follow = '' }
 
 function Resolve-Sha([string]$r) {
-  git -C $Root fetch -q origin 2>$null
+  # Bounded: git has no transfer timeout, so a stalled fetch would freeze the whole deploy (it once
+  # held a land for 55 minutes). The inline belt-and-braces abandons a transfer below 1 KB/s for 30 s,
+  # and the rev-parse below then fails loudly instead of hanging forever.
+  git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 -C $Root fetch -q origin 2>$null
   $s = (git -C $Root rev-parse --verify "$r^{commit}" 2>$null)
   if ($LASTEXITCODE -ne 0 -or -not $s) { throw "deploy-clean: cannot resolve ref '$r'." }
   $s.Trim()

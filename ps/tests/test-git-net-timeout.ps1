@@ -126,9 +126,8 @@ if ($fns.Count -eq 2) {
 # allowed when the line goes through a wrapper (Invoke-GitNet / Invoke-GitBounded / autosync G) or
 # carries the inline belt-and-braces (-c http.lowSpeedTime=), which abandons a transfer stalled below
 # 1 KB/s for 30 s and keeps the caller's own `$LASTEXITCODE` semantics.
-# $Allowed may only SHRINK. Its single entry is deploy-clean.ps1: the fix is written but installing a
-# hooks file needs an owner ticket for the trust surface, so the line is pinned here instead of left
-# ungated. Delete the entry in the same change that installs the fix.
+# $Allowed may only SHRINK, and is now EMPTY: deploy-clean.ps1's fetch carries the inline
+# belt-and-braces, so every network verb in ps/bin + ps/hooks is bounded on its own line.
 # Walk past `git`'s global options (and past a bare `G`) to the SUBCOMMAND, so `git stash push` is not
 # mistaken for a network push and `git -c k=v fetch` is still seen as one.
 function Get-NetGitSubcommand([string]$t) {
@@ -147,7 +146,7 @@ function Get-NetGitSubcommand([string]$t) {
   if ($i -ge $toks.Count) { return '' }
   "$($toks[$i].Trim('"', "'"))"
 }
-$Allowed = @('hooks/deploy-clean.ps1')   # paths below are relative to ps/
+$Allowed = @()   # paths below are relative to ps/; may only SHRINK, never grow
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $scan = @()
 foreach ($dir in 'bin', 'hooks') {
