@@ -85,7 +85,8 @@ $results = foreach ($d in $dirs) {
   $c = (git -C $d commit-tree $tree @parents -m "wip($HostName/$slot): $dirty changed paths on $(git -C $d branch --show-current) $(Get-Date -Format o)").Trim()
   git -C $d update-ref $ref $c
   if ($private) { $dest = 'origin'; $rref = $ref } else { $dest = $BackupUrl; $rref = "refs/wip/$name/$HostName/$slot/latest" }
-  git -C $d push -q --force --no-verify $dest "${c}:$rref" 2>&1 | Out-Null
+  # 2026-11-28: bound the network verb - a stalled backup push must not hold the nightly snapshot run.
+  git -C $d -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 push -q --force --no-verify $dest "${c}:$rref" 2>&1 | Out-Null
   [pscustomobject]@{ slot = $slot; status = $(if ($LASTEXITCODE -eq 0) { 'pushed' } else { 'PUSH-FAILED' }); dirty = $dirty; secrets = $sec.Count; dest = $(if ($private) { 'origin' } else { 'backup' }); ref = $rref }
 }
 $results | Format-Table -AutoSize | Out-String -Width 200
