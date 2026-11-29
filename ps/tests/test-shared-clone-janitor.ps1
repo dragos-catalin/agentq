@@ -293,5 +293,41 @@ Ok ((Dirty $k.a).Count -eq 0) 'K the path is salvaged + cleaned'
 Ok ((Stashes $k.a).Count -eq 1) 'K exactly one stash now'
 $env:SHARED_CLONE_JANITOR_OWNER_CHECK = 'off'
 
+# ---- L: retention - drop a janitor stash ONLY when its backup still verifies (2026-11-29). The backup the
+#         SAME pass wrote is the durability proof (sha256 per path), so a drop never removes the only copy.
+$l = New-Repo 'scj-l'
+Write-Cfg @{ 'scj-l' = 'refuse' } @($l.a)
+function Write-Manifest([string]$leaf, [string]$ts, [string]$rel, [string]$content) {
+  $dir = Join-Path (Join-Path $env:SHARED_CLONE_JANITOR_BACKUP $leaf) $ts
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $tgt = Join-Path $dir $rel
+  W $tgt $content
+  $sha = (Get-FileHash -LiteralPath $tgt -Algorithm SHA256).Hash.ToLowerInvariant()
+  $doc = [ordered]@{ repo = $leaf; at = $ts; paths = @([ordered]@{ path = $rel; present = $true; deleted = $false; sha256 = $sha }) }
+  W (Join-Path $dir 'manifest.json') ($doc | ConvertTo-Json -Depth 4)
+}
+# a janitor-style stash whose backup verifies -> droppable
+W (Join-Path $l.a 'base.txt') "salvaged-newer`n"
+Write-Manifest 'scj-l' '20260101-000000' 'base.txt' "salvaged-newer`n"
+& git -C $l.a stash push -u -m 'shared-clone-janitor scj-l 20260101-000000: published by t' 2>$null | Out-Null
+Ok ((Stashes $l.a).Count -eq 1) 'L a janitor stash was created'
+# a janitor-style stash whose backup is MISSING -> kept
+W (Join-Path $l.a 'base.txt') "no-backup-here`n"
+& git -C $l.a stash push -u -m 'shared-clone-janitor scj-l 20260102-000000: published by t' 2>$null | Out-Null
+Ok ((Stashes $l.a).Count -eq 2) 'L two janitor stashes exist'
+# dry run drops nothing
+$r = RunJ @('-Repo', $l.a, '-Prune')
+Ok ($r.code -eq 0) 'L dry-run prune exit 0'
+Ok ((Stashes $l.a).Count -eq 2) 'L dry run dropped nothing'
+OkText $r.text 'would drop 1, keep 1' 'L the dry run plans one drop and one keep'
+# apply
+$r = RunJ @('-Repo', $l.a, '-Prune', '-Apply')
+Ok ($r.code -eq 0) 'L prune apply exit 0'
+Ok ((Stashes $l.a).Count -eq 1) 'L exactly the verified stash was dropped'
+OkText ((Stashes $l.a) -join "`n") '20260102-000000' 'L the unverified stash is kept'
+Ok ((JEvents 'scj-l') -contains 'janitor-prune') 'L journaled janitor-prune'
+# the backup (the proof) is NOT deleted by the prune
+Ok (Test-Path (Join-Path (Join-Path $env:SHARED_CLONE_JANITOR_BACKUP 'scj-l') '20260101-000000\manifest.json')) 'L the backup that proved durability is kept'
+
 Remove-Item -Recurse -Force $root
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }

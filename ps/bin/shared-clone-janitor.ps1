@@ -56,6 +56,9 @@ WHAT ONE PASS DOES, per repo whose config marks it `sharedCloneMode=refuse` and 
 
   shared-clone-janitor.ps1 [-Repo <name|path>[,...]] [-Apply] [-WhatIf] [-MaxFiles 50]
                            [-LiveWriterSec 900] [-Message "<type(scope): msg>"] [-Purpose "<why>"]
+                           [-Prune] [-PruneMinAgeDays 0]
+  -Prune drops janitor-created stashes whose backup manifest still verifies (sha256 per path); dry run
+  unless -Apply. It only ever drops a stash whose bytes are proven present in BackupRoot\<repo>\<ts>\.
 
   DEFAULT IS A DRY RUN: it prints the dirty set, each path's age, the keep/skip decision with its reason
   and the exact commands it WOULD run, and touches nothing. -Apply acts; -WhatIf is the same as the
@@ -86,6 +89,11 @@ param(
   [string[]]$Repo = @(),
   # Acting requires this. Default (and -WhatIf) is a dry run that only prints the plan.
   [switch]$Apply, [switch]$WhatIf,
+  # Retention (2026-11-29): the janitor's own stashes accumulate (one per clean) and bury `git stash list`.
+  # -Prune DROPS a janitor stash ONLY when the backup the SAME pass wrote (BackupRoot\<repo>\<ts>\manifest.json)
+  # still verifies sha256 per present path - so a drop never removes the only copy of anyone's work.
+  [switch]$Prune,
+  [int]$PruneMinAgeDays = 0,
   # Above this many dirty paths the set is a live agent, not debris.
   [int]$MaxFiles = 50,
   # A dirty file written within this many seconds belongs to a live writer.
@@ -528,6 +536,86 @@ function Invoke-Repo([string]$top) {
   }
 }
 
+# ---------------------------------------------------------------- prune (retention)
+# The janitor writes a backup of every path it salvages BEFORE the stash (BackupRoot\<repo>\<ts>\manifest.json,
+# with a sha256 per path). A stash is therefore safe to DROP exactly when that manifest still VERIFIES against
+# the files on disk - the bytes live in the backup, so dropping the stash cannot lose anyone's work. Dry run
+# unless -Apply; -PruneMinAgeDays skips a recent pass even if verified.
+function Test-BackupHolds([string]$repo, [string]$ts) {
+  $dir = Join-Path (Join-Path $BackupRoot $repo) $ts
+  $man = Join-Path $dir 'manifest.json'
+  if (-not (Test-Path -LiteralPath $man)) { return @{ ok = $false; why = "no backup manifest at $man" } }
+  try { $doc = Get-Content -LiteralPath $man -Raw | ConvertFrom-Json -AsHashtable } catch { return @{ ok = $false; why = 'unreadable backup manifest' } }
+  if ("$($doc['repo'])" -ne $repo) { return @{ ok = $false; why = "manifest repo '$($doc['repo'])' != $repo" } }
+  $checked = 0
+  foreach ($p in @($doc['paths'])) {
+    if (-not $p['present']) { continue }   # a deleted path has no bytes to prove; the delete itself is recorded
+    $rel = "$($p['path'])".Replace('/', $sep)
+    $file = Join-Path $dir $rel
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ ok = $false; why = "backup missing $($p['path'])" } }
+    $h = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($h -ne "$($p['sha256'])".ToLowerInvariant()) { return @{ ok = $false; why = "sha256 mismatch for $($p['path'])" } }
+    $checked++
+  }
+  return @{ ok = $true; why = "$checked file(s) verified" }
+}
+
+function Invoke-Prune([string]$top) {
+  $L = [Collections.Generic.List[string]]::new()
+  $r = @{ code = 0; decision = 'prune'; reason = ''; lines = @(); dropped = 0; kept = 0 }
+  $name = (Split-Path $top -Leaf).ToLowerInvariant()
+  $L.Add("== $name  ($top)  [prune]")
+  if (-not (Test-Path -LiteralPath (Join-Path $top '.git'))) {
+    $r.decision = 'skip'; $r.reason = 'not a git worktree'; $r.code = 3; $L.Add('   skip: not a git worktree'); $r.lines = $L.ToArray(); return $r
+  }
+  if (-not (Test-IsMainWorktree $top)) {
+    $r.decision = 'skip'; $r.reason = 'linked worktree, not the shared clone'; $r.code = 3; $L.Add('   skip: linked worktree, not the shared clone'); $r.lines = $L.ToArray(); return $r
+  }
+  $rows = [Collections.Generic.List[object]]::new()
+  foreach ($line in @(& git -C $top stash list --format='%gd%x09%gs' 2>$null)) {
+    $s = "$line"
+    $tab = $s.IndexOf("`t")
+    if ($tab -lt 0) { continue }
+    $ref = $s.Substring(0, $tab).Trim()
+    $subj = $s.Substring($tab + 1)
+    $m = [regex]::Match($subj, "shared-clone-janitor $([regex]::Escape($name)) (\d{8}-\d{6})")
+    if (-not $m.Success) { continue }
+    $im = [regex]::Match($ref, '\{(\d+)\}')
+    if (-not $im.Success) { continue }
+    $rows.Add([pscustomobject]@{ ref = $ref; idx = [int]$im.Groups[1].Value; ts = $m.Groups[1].Value })
+  }
+  if (-not $rows.Count) { $L.Add('   no janitor stashes'); $r.lines = $L.ToArray(); return $r }
+  $L.Add("   $($rows.Count) janitor stash(es)")
+  $droppable = [Collections.Generic.List[object]]::new()
+  foreach ($row in $rows) {
+    if ($PruneMinAgeDays -gt 0) {
+      try { $when = [datetime]::ParseExact($row.ts, 'yyyyMMdd-HHmmss', $null, [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $when = $null }
+      if ($when -and ((([datetime]::UtcNow) - $when).TotalDays -lt $PruneMinAgeDays)) { $L.Add("     keep $($row.ref) $($row.ts): younger than $PruneMinAgeDays day(s)"); $r.kept++; continue }
+    }
+    $v = Test-BackupHolds $name $row.ts
+    if ($v.ok) { $droppable.Add($row); $L.Add("     DROP $($row.ref) $($row.ts): backup verified ($($v.why))") }
+    else { $L.Add("     keep $($row.ref) $($row.ts): $($v.why)"); $r.kept++ }
+  }
+  if ($dry) {
+    $L.Add("   dry run: would drop $($droppable.Count), keep $($r.kept) (re-run with -Apply to act)")
+    $r.lines = $L.ToArray(); return $r
+  }
+  # Drop the HIGHEST index first: dropping a lower one first would shift every higher `stash@{N}`.
+  foreach ($row in @($droppable | Sort-Object idx -Descending)) {
+    $out = @(& git -C $top stash drop $row.ref 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) {
+      $L.Add("     FAILED to drop $($row.ref): $((@($out) -join ' ').Trim())")
+      Write-Journal @{ event = 'janitor-prune-failed'; repo = $name; ref = $row.ref; ts = $row.ts; reason = (@($out) -join ' '); tool = 'shared-clone-janitor' }
+      $r.code = 1
+    } else {
+      $r.dropped++
+      Write-Journal @{ event = 'janitor-prune'; repo = $name; ref = $row.ref; ts = $row.ts; tool = 'shared-clone-janitor' }
+    }
+  }
+  $L.Add("   dropped $($r.dropped) stash(es), kept $($r.kept)")
+  $r.lines = $L.ToArray(); return $r
+}
+
 # ---------------------------------------------------------------- config + selection
 $cfg = $null
 if (Test-Path -LiteralPath $CfgPath) { try { $cfg = Get-Content -LiteralPath $CfgPath -Raw | ConvertFrom-Json -AsHashtable } catch { $cfg = $null } }
@@ -560,20 +648,23 @@ $targets = @($selected | Where-Object { $_ } | Select-Object -Unique)
 "shared-clone-janitor: $(if ($dry) { 'DRY RUN (nothing will be touched)' } else { 'APPLY' }) - $($targets.Count) repo(s) selected, config $CfgPath"
 ''
 $rc = 0; $nClean = 0; $nSkip = 0; $nAct = 0; $nErr = 0
+$nPruned = 0
 foreach ($t in $targets) {
-  $res = Invoke-Repo $t
+  $res = if ($Prune) { Invoke-Prune $t } else { Invoke-Repo $t }
   $res.lines | ForEach-Object { $_ }
   ''
   switch ($res.decision) {
     'clean' { $nClean++ }
     'skip' { $nSkip++ }
     'act' { if ($res.acted) { $nAct++ } else { $nSkip++ } }
+    'prune' { $nPruned += $res.dropped; if ($res.kept) { $nSkip++ } }
     'error' { $nErr++; Write-Log $t "error: $($res.reason)" }
   }
   if ($res.code -eq 1) { $rc = 1 }
   elseif ($res.code -eq 3 -and $rc -eq 0) { $rc = 3 }
 }
-$parts = @("$nClean clean", "$nAct acted", "$($nSkip) skipped$(if ($dry) { ' (or would act)' })")
+$parts = if ($Prune) { @("$nPruned stash(es) dropped", "$($nSkip) kept/skipped$(if ($dry) { ' (dry run)' })") }
+else { @("$nClean clean", "$nAct acted", "$($nSkip) skipped$(if ($dry) { ' (or would act)' })") }
 if ($nErr) { $parts += "$nErr error" }
 "shared-clone-janitor: $($targets.Count) repo(s) - $($parts -join ', ')"
 exit $rc
