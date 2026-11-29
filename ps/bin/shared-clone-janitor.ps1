@@ -21,7 +21,10 @@ WHAT ONE PASS DOES, per repo whose config marks it `sharedCloneMode=refuse` and 
          ticket, so a permanently deep land queue starved the janitor at every 2-minute tick: E:\gh\codai
          refused to fast-forward for 2h44m over a 2h-stale 35-path draft while 10 lands drained one at a
          time, and the tool that exists to fix exactly that never ran;
-       * a dirty file's mtime is newer than now - -LiveWriterSec (120 s): a live writer owns it;
+       * a dirty file's mtime is newer than now - -LiveWriterSec (900 s): a live writer owns it;
+ * a live agent session (touched the file in the last 6 h) owns one of the paths (who-owns-file.ps1); the
+   live-writer window above only covers -LiveWriterSec, so an agent that saved 3 minutes ago and is still
+   working would otherwise have its edit stashed out from under it (the 2026-11-29 report: 90 cleans in codai);
        * a rebase/merge/cherry-pick is in progress (.git\rebase-merge, .git\rebase-apply, .git\MERGE_HEAD,
          .git\CHERRY_PICK_HEAD, .git\REVERT_HEAD, .git\index.lock);
        * the dirty set is larger than -MaxFiles (50): a big dirty set is a live agent, not debris.
@@ -52,7 +55,7 @@ WHAT ONE PASS DOES, per repo whose config marks it `sharedCloneMode=refuse` and 
      (ts, session, event, ...), mutex-guarded by the same helper name.
 
   shared-clone-janitor.ps1 [-Repo <name|path>[,...]] [-Apply] [-WhatIf] [-MaxFiles 50]
-                           [-LiveWriterSec 120] [-Message "<type(scope): msg>"] [-Purpose "<why>"]
+                           [-LiveWriterSec 900] [-Message "<type(scope): msg>"] [-Purpose "<why>"]
 
   DEFAULT IS A DRY RUN: it prints the dirty set, each path's age, the keep/skip decision with its reason
   and the exact commands it WOULD run, and touches nothing. -Apply acts; -WhatIf is the same as the
@@ -86,7 +89,7 @@ param(
   # Above this many dirty paths the set is a live agent, not debris.
   [int]$MaxFiles = 50,
   # A dirty file written within this many seconds belongs to a live writer.
-  [int]$LiveWriterSec = 120,
+  [int]$LiveWriterSec = 900,
   # Override the published commit subject / purpose (defaults name the repo and the path count).
   [string]$Message, [string]$Purpose
 )
@@ -159,6 +162,19 @@ function Test-IsMainWorktree([string]$top) {
   if (-not $gd -or -not $cd) { return $false }   # cannot prove it is the main tree -> do not act
   $norm = { param($p) ([IO.Path]::GetFullPath("$p")).TrimEnd([char[]]@('\', '/')).ToLowerInvariant() }
   ((& $norm $gd) -eq (& $norm $cd))
+}
+
+# A file a live agent session (active <30 min) touched in the last 6 h is NEVER salvaged, however old its
+# mtime - a hot tracker kept codai 33 commits behind for hours (2026-10-17) until git-autosync learnt this.
+# Verbatim from git-autosync.ps1 Test-ActiveOwner: who-owns-file.ps1 exit 3 = ACTIVE-OWNER, 0 = nobody;
+# anything else (missing, crash) counts as active (fail-closed). SHARED_CLONE_JANITOR_OWNER_CHECK=off in tests.
+function Test-ActiveOwner([string]$top, [string]$rel) {
+  $chk = if ($env:SHARED_CLONE_JANITOR_OWNER_CHECK) { $env:SHARED_CLONE_JANITOR_OWNER_CHECK } else { Join-Path $HOME '.copilot\hooks\who-owns-file.ps1' }
+  if ($chk -eq 'off') { return $false }
+  if (-not (Test-Path -LiteralPath $chk)) { return $true }
+  Push-Location $top
+  try { & pwsh -NoProfile -ExecutionPolicy Bypass -File $chk -Path $rel -Repo $top -TouchedWithinHours 6 *> $null; $rc = $LASTEXITCODE } finally { Pop-Location }
+  return ($rc -ne 0)
 }
 
 # The dirty set, as git's own relative paths (forward slashes, core.quotepath=off so non-ASCII is literal).
@@ -332,6 +348,23 @@ function Invoke-Repo([string]$top) {
     foreach ($n in $names) { $L.Add("     $n") }
     Write-Journal @{ event = 'skipped'; repo = $name; reason = "live writer: $($live.Count) path(s) written in the last ${LiveWriterSec}s"; paths = @($live | ForEach-Object { $_.path }); tool = 'shared-clone-janitor' }
     $r.lines = $L.ToArray(); return $r
+  }
+
+  # ---- gate: a live AGENT SESSION owns one of the paths (not merely a fresh mtime)
+  # The live-writer gate above only looks at the last -LiveWriterSec. An agent that wrote a file minutes
+  # ago and is STILL working on it (its session touched it) is not debris, however old the mtime now reads;
+  # salvaging it made work vanish mid-task. This is the exact check git-autosync.ps1 has always had; before
+  # 2026-11-29 the janitor stashed such files with no owner question at all (90 cleans / 114 stashes in codai).
+  if ($env:SHARED_CLONE_JANITOR_OWNER_CHECK -ne 'off') {
+    $owned = @($rows | Where-Object { $_.present -and (Test-ActiveOwner $top $_.path) })
+    if ($owned.Count) {
+      $names = @($owned | ForEach-Object { $_.path })
+      $r.decision = 'skip'; $r.reason = "a live agent session owns $($owned.Count) path(s): $($names -join '; ')"; $r.code = 3
+      $L.Add("   skip: a live agent session owns $($owned.Count) path(s) (touched in the last 6 h) - coordinate, do not steal:")
+      foreach ($n in $names) { $L.Add("     $n") }
+      Write-Journal @{ event = 'skipped'; repo = $name; reason = "live agent session owns $($owned.Count) path(s)"; paths = $names; tool = 'shared-clone-janitor' }
+      $r.lines = $L.ToArray(); return $r
+    }
   }
 
   # ---- would act (or act)

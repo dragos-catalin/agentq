@@ -25,6 +25,9 @@ $env:SHARED_CLONE_JANITOR_COORD = Join-Path $root 'coord'
 $env:SHARED_CLONE_JANITOR_AGENTQ = $agentq
 $env:AGENTQ_HOME = Join-Path $root 'coord'
 $env:AGENTQ_CONFIG = Join-Path $root 'agentq-config.json'
+# The owner gate shells out to the REAL who-owns-file.ps1; temp repos are in no session store, but a
+# per-scenario stub (scenario K) is the only deterministic way to exercise both verdicts. Default off here.
+$env:SHARED_CLONE_JANITOR_OWNER_CHECK = 'off'
 # A stale expectation left by the shell that runs the tests must not leak into the publish child.
 Remove-Item Env:\AGENTQ_EXPECT_REPO -ErrorAction SilentlyContinue
 $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'
@@ -262,6 +265,33 @@ Ok ((PublishRefs $j.o).Count -eq 0) 'J nothing was pushed'
 Ok ((Backups 'scj-j').Count -eq 1) 'J the pre-publish backup is kept'
 Ok ((JEvents 'scj-j') -contains 'publish-refused') 'J journaled publish-refused'
 Ok ((JEvents 'scj-j') -notcontains 'cleaned') 'J never journaled cleaned'
+
+# ---- K: a live AGENT SESSION that owns a path is never salvaged, however old its mtime (2026-11-29).
+# A path its session touched in the last 6 h is not debris - the janitor must coordinate, not steal. This
+# is the gate the tool lacked: before it, 90 cleans / 114 stashes in codai moved files out from under agents.
+$k = New-Repo 'scj-k'
+Write-Cfg @{ 'scj-k' = 'refuse' } @($k.a)
+W (Join-Path $k.a 'base.txt') "an-agent-is-still-editing-this`n"
+Age (Join-Path $k.a 'base.txt') 10
+# a stub whose exit code IS the owner verdict: 3 = an active session owns it, 0 = nobody.
+$stub = Join-Path $root 'owner-stub.ps1'
+W $stub "exit 3`n"
+$env:SHARED_CLONE_JANITOR_OWNER_CHECK = $stub
+$r = RunJ @('-Repo', $k.a, '-Apply', '-LiveWriterSec', '0')
+Ok ($r.code -eq 3) 'K exit 3 when a live session owns the path'
+OkText $r.text 'a live agent session owns' 'K the reason names the owning session'
+Ok ((Dirty $k.a).Count -eq 1) 'K the tree is left alone'
+Ok ((PublishRefs $k.o).Count -eq 0) 'K nothing was published'
+Ok ((Backups 'scj-k').Count -eq 0) 'K no backup was taken before the gate'
+Ok ((Stashes $k.a).Count -eq 0) 'K nothing was stashed'
+Ok ((JEvents 'scj-k') -contains 'skipped') 'K journaled skipped'
+# once nobody owns it, the very same repo is salvaged and cleaned
+W $stub "exit 0`n"
+$r = RunJ @('-Repo', $k.a, '-Apply', '-LiveWriterSec', '0')
+Ok ($r.code -eq 0) 'K exit 0 once the owner is gone'
+Ok ((Dirty $k.a).Count -eq 0) 'K the path is salvaged + cleaned'
+Ok ((Stashes $k.a).Count -eq 1) 'K exactly one stash now'
+$env:SHARED_CLONE_JANITOR_OWNER_CHECK = 'off'
 
 Remove-Item -Recurse -Force $root
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }
