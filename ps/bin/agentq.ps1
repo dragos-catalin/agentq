@@ -475,7 +475,11 @@ $script:DoctorExit = $null
 # `perf` belongs here too: reading a lane's history must not reap, renew or register anything. The ONE
 # writing form is `agentq perf -RefreshBaseline`, which deliberately clears the flag in its dispatch arm.
 $script:ReadOnly = $Verb.ToLowerInvariant() -in 'status', 'log', 'since', 'lessons', 'metrics', 'doctor', 'help', 'timings', 'perf', 'journal-fsck'
-$script:AdmCfg = $null; $script:LoadHoldSince = $null; $script:LoadOverride = $false
+# $script:JrnlBad counts journal lines skipped for a malformed `ts`. It MUST be defined here, before any
+# verb runs: Read-Journal sets it, but it returns EARLY when there is no journal file, and under
+# StrictMode 3 a later `if ($script:JrnlBad)` in Show-Status/Show-Since then throws (broke 4a/4b of the
+# status suite, caught by the land pre-gate 2026-11-29).
+$script:AdmCfg = $null; $script:LoadHoldSince = $null; $script:LoadOverride = $false; $script:JrnlBad = 0
 
 # Two stores (ADR 0007, devbox teams). $Root = the USER store (~/.codai/coord, or AGENTQ_HOME): jobs,
 # notices, agent registry, prep state - private to the person. $SysRoot = the SYSTEM store shared by every
@@ -2699,6 +2703,7 @@ function JProp($o, [string]$k) { $p = $o.PSObject.Properties[$k]; if ($p) { $p.V
 
 function Read-Journal([int]$n, $since, [string]$repoName) {
   $files = @(Get-JournalFiles)
+  $script:JrnlBad = 0
   if (-not $files) { return @() }
   if ($n -gt 0) {
     # The tail is what almost every caller wants, and the same tail is asked for several times per command.
