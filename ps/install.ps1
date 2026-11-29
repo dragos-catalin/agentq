@@ -233,6 +233,17 @@ $map = [ordered]@{
   # The hook itself: without this line the module and its suites install and the resume hook never does,
   # so the installed suite went red looking for a file nobody shipped (found 2026-11-28).
   'hooks\user-prompt-resume.ps1' = 'hooks\user-prompt-resume.ps1'
+  # 2026-11-29: the STOP-hook family was the last unmapped one -- it lived only in
+  # ~\.copilot\hooks, so it was not in git and no fresh install could reproduce it.
+  # Mirrored whole: the dispatched hook, its classifier module, capture-handoff
+  # (whose resume cue now folds diacritics by CODE POINT like its two siblings, so
+  # an ANSI read cannot silently stop it capturing), and the two suites beside them
+  # in hooks\, which is where test-config-integrity.ps1 looks for a hook's suite.
+  'hooks\no-permission-stop.ps1' = 'hooks\no-permission-stop.ps1'
+  'hooks\lib\StopClassifier.psm1' = 'hooks\lib\StopClassifier.psm1'
+  'hooks\capture-handoff.ps1' = 'hooks\capture-handoff.ps1'
+  'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
+  'tests\test-stop-mutations.ps1' = 'hooks\test-stop-mutations.ps1'
   'tests\test-agentq-trackers.ps1' = 'bin\test-agentq-trackers.ps1'
   # A suite for a REGISTERED hook installs beside it in hooks\ - test-config-integrity.ps1 reads the
   # hook suites that sit there, so a suite parked in bin\ leaves the hook counted as untested.
