@@ -1,7 +1,8 @@
 # Focused acceptance check for the resident hook (run after ANY change to hookc4/resident-server).
 #   powershell -NoProfile -File verify-resident.ps1 [-N 5] [-BindMs 30000] [-CheckSource]
 #       [-SourceRoot <resident dir|repo root>] [-AllowUnprovenSource]
-# Prints ONE verdict block and writes verify-resident.out.txt. Asserts, in this order:
+# Prints ONE verdict block and writes its scratch (the report plus the per-case captures) under %TEMP%.
+# Asserts, in this order:
 #   0. CORPUS parity: every guard path returns the same DECISION (and stderr) in both paths, with
 #      fellBack=False on every call - a byte-identical answer that fell back proves nothing;
 #   1. the fallback really re-runs hook-pre.ps1 with the SAME payload (byte-identical when down);
@@ -37,7 +38,16 @@ param([int]$N = 5, [int]$TimeoutMs = 10000, [int]$DeadlineMs = 3000, [int]$BindM
     [string]$SourceRoot = '', [switch]$AllowUnprovenSource, [switch]$CheckSource)
 $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
-$out  = Join-Path $here 'verify-resident.out.txt'
+# 2026-11-29: scratch used to be written BESIDE THIS SCRIPT, i.e. inside ~\.copilot\hooks\resident\ on an
+# installed machine, where one run left ~70 `v.*` files plus verify-resident.out.txt and the installer
+# only copies - it never prunes. That is litter in a trust-surface folder, and it made every run
+# accumulate. It now goes to a per-process directory under %TEMP%, announced in the report so the
+# evidence is still findable. `server.log` is deliberately NOT part of this: the HOST writes that beside
+# resident-server.ps1, cases 2 and 6 read it from there, and the runbook documents it as the only place a
+# served request is visible.
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ("verify-resident-" + $PID)
+[void][IO.Directory]::CreateDirectory($scratch)
+$out  = Join-Path $scratch 'verify-resident.out.txt'
 $L = [System.Collections.Generic.List[string]]::new()
 function W($s) { $L.Add([string]$s) }
 
@@ -164,6 +174,10 @@ if ($CheckSource) {
     exit 0
 }
 
+# The run's own scratch location, printed with the verdict: the captures are no longer written beside
+# this script, so a reader needs the path to trace a number back to the file it came from.
+W ("verify-resident scratch: " + $scratch)
+
 # The corpus budget is deliberately GENEROUS. It measures the DECISION, not latency, and this machine's
 # load swings by ~10x: the same guard was measured at 350 ms one moment and 3315 ms the next (server.log,
 # 2026-11-25 - read as `total 3.402 ms` because N0 renders thousands with '.' in ro-RO). A tight budget
@@ -247,7 +261,7 @@ function Procs($pat) {
 }
 
 function Call([string]$exe, [string[]]$pre, [string]$json, [string]$tag) {
-    $so = Join-Path $here "v.so.$tag"; $se = Join-Path $here "v.se.$tag"
+    $so = Join-Path $scratch "v.so.$tag"; $se = Join-Path $scratch "v.se.$tag"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $json | & $exe @pre 1> $so 2> $se
     $rc = $LASTEXITCODE; $sw.Stop()
@@ -520,17 +534,17 @@ W ("rude client: before fell={0} | broken writes {1}->{2} | req lines {3}->{4} |
 # really used in parallel. Neither depends on how slow the box is. Callers beyond the pool may queue and
 # fall back - that is the queue doing its job, not a defect.
 $cc = 6
-$ccIn = Join-Path $here 'v.conc.in'
+$ccIn = Join-Path $scratch 'v.conc.in'
 Set-Content -LiteralPath $ccIn -Value $allowJson -NoNewline -Encoding utf8
 $ccProc = @()
 for ($i = 0; $i -lt $cc; $i++) {
     $ccProc += Start-Process -FilePath $client -ArgumentList @($guard, $pipe) -RedirectStandardInput $ccIn `
-                -RedirectStandardOutput (Join-Path $here "v.conc.$i.out") -RedirectStandardError (Join-Path $here "v.conc.$i.err") -NoNewWindow -PassThru
+                -RedirectStandardOutput (Join-Path $scratch "v.conc.$i.out") -RedirectStandardError (Join-Path $scratch "v.conc.$i.err") -NoNewWindow -PassThru
 }
 $ccProc | Wait-Process -Timeout 90 -EA SilentlyContinue
 $concServed = 0; $concFall = 0
 for ($i = 0; $i -lt $cc; $i++) {
-    if ((Get-Content (Join-Path $here "v.conc.$i.err") -Raw -Encoding utf8 -EA SilentlyContinue) -match 'falling back') { $concFall++ } else { $concServed++ }
+    if ((Get-Content (Join-Path $scratch "v.conc.$i.err") -Raw -Encoding utf8 -EA SilentlyContinue) -match 'falling back') { $concFall++ } else { $concServed++ }
 }
 $concOk = ($poolN -ge 2) -and ($concServed -ge 2)
 W ("concurrent burst ({0} at once): served by the resident {1}/{0}, fell back {2} | pool instances={3} (claim must be >= 2, and at least TWO callers served without a spawn)" -f $cc, $concServed, $concFall, $poolN)

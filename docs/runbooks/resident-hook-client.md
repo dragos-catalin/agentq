@@ -20,7 +20,7 @@ All live in `ps\hooks\resident\` in the repo and in `~/.copilot/hooks/resident/`
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `resident-server.ps1`    | the host: owns `\\.\pipe\codai-hookc`, hosts the guard text in-process (`HostMode subst`), replies with the binary frame the C client expects.                                                                                                                                   |
 | `hookc.exe` / `hookc4.c` | the client the harness invokes, and its source. Connects to the pipe; falls back on any failure.                                                                                                                                                                                 |
-| `build-client.ps1`       | builds the client from `hookc4.c` (needs mingw `gcc`). `-Check` compiles to a temp name and compares bytes, so source↔binary drift is detectable. Default output name is `hookc4.exe`; the live name the host launcher looks for is `hookc.exe`, so build with `-Out hookc.exe`. |
+| `build-client.ps1`       | builds the client from `hookc4.c` (needs mingw `gcc`). `-Check` compiles to a temp name and byte-compares against the client **on disk** — the installed `hookc.exe` first, then the builder's `hookc4.exe` — so source↔binary drift is detectable; with neither present it refuses loudly instead of comparing against nothing. Default output name is `hookc4.exe`; the live name the host launcher looks for is `hookc.exe`, so build with `-Out hookc.exe`. |
 | `resident-ensure.ps1`    | starts the host if the pipe is not listening (silent), or `-Restart` replaces a running one. Called by `session-start.ps1` and by `install.ps1` after a guards change.                                                                                                           |
 | `verify-resident.ps1`    | the acceptance check (below).                                                                                                                                                                                                                                                    |
 | `dummy-silent.ps1`       | a peer that accepts a connection and never answers — the only fixture that can prove the client's own deadline.                                                                                                                                                                  |
@@ -36,12 +36,24 @@ powershell -NoProfile -File ps/hooks/resident/verify-resident.ps1 [-N 5] [-BindM
 
 Flags are real (`param()` block): `-N 5` timing calls, `-TimeoutMs 10000` client budget,
 `-DeadlineMs 3000` the tight silent-peer budget, `-BindMs 30000` how long to wait for the host to bind.
-It prints one verdict block and writes `verify-resident.out.txt`.
+It prints one verdict block. Its scratch — `verify-resident.out.txt` plus the per-case captures — is
+written into a per-run directory under `%TEMP%` (`verify-resident-<pid>`); the report's second line names
+the path. It used to write them beside itself, i.e. inside `~\.copilot\hooks\resident\` on an installed
+machine, where a run left ~70 `v.*` files that the installer copies but never prunes. `server.log` is
+**not** in that directory: the host writes it beside `resident-server.ps1` and case 2 reads it there.
 
 **Run it on a quiet machine.** The point of the measure is latency, so it compares classic against
 resident averages; a concurrent gate changes both numbers and a loaded box can go red against the
 machine, not the client. Measured 2026-11-28: the same unchanged copy printed `ALL PASS: True` at
 17.7-18.7 busy cores of 32 and went red at 21.7. Treat ~19 busy cores as the practical ceiling.
+
+The `deadline` case is the one red that tracks load rather than the client: its ceiling is
+`DeadlineMs + 4000`, and the client pays a fallback spawn there (idle ~1.2 s, loaded ~7-9 s), so the same
+installed binary measured **4027 ms isolated** and **8234-12229 ms while a sibling gate held
+`build:machine`** — it honoured its 3 s budget in every run. The property itself is therefore guarded
+independently, and load-independently, by `ps/tests/test-resident-deadline.ps1`: a silent peer on its own
+unique pipe name, with the window anchored on the peer's 30 s hold instead of on the box. Read a red
+`deadline` under load as a statement about the machine.
 
 Two thresholds in that block used to judge the machine and had to be rewritten:
 

@@ -11,7 +11,7 @@ process** and answers over the pipe. Measured 2026-11-25 in the acceptance rig: 
 | `resident-server.ps1` | the host: owns `\\.\pipe\codai-hookc`, runs the guard text in-process, replies with the binary frame the C client expects.                                                                                        |
 | `hookc.exe`           | the client the harness invokes (built from `hookc4.c`). Connects to the pipe; on ANY failure it falls back to `powershell.exe -File hook-pre.ps1`, i.e. exactly what ran before this existed.                     |
 | `hookc4.c`            | the client source.                                                                                                                                                                                                |
-| `build-client.ps1`    | builds `hookc.exe` from `hookc4.c` (needs a C compiler, e.g. mingw `gcc`).                                                                                                                                        |
+| `build-client.ps1`    | builds the client from `hookc4.c` (needs a C compiler, e.g. mingw `gcc`). `-Check` byte-compares against the client **on disk** (installed `hookc.exe` first) and refuses loudly when there is none.              |
 | `verify-resident.ps1` | the acceptance check: corpus parity between the classic and resident paths, deny-is-deny, the installed bare-argv form, the rude-client recovery, the deadline. Run after ANY change to the server or the client. |
 | `resident-ensure.ps1` | start the host if it is not listening (silent), or `-Restart` replace a running one. Called by `session-start.ps1` and by `install.ps1` after a code change.                                                      |
 

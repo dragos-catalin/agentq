@@ -179,6 +179,7 @@
       "lease spawns",
       "text encoding",
       "resident freshness",
+      "resident deadline",
       "slo second red",
       "hook reachability",
       "perf",

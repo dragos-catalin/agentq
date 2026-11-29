@@ -176,6 +176,10 @@ $map = [ordered]@{
   'tests\slo-second-red.test.mjs' = 'bin\slo-second-red.test.mjs'
   'tests\slo-second-red-baseline.json' = 'bin\slo-second-red-baseline.json'
   'tests\test-verify-resident-freshness.ps1' = 'bin\test-verify-resident-freshness.ps1'
+  # 2026-11-29: the client's deadline property against a silent peer on a unique pipe - load-independent,
+  # so it can be trusted while another chat is running a gate. Paired with the run-all.ps1 entry in this
+  # same slice; 'install wiring' pins the two lists together.
+  'tests\test-resident-deadline.ps1' = 'bin\test-resident-deadline.ps1'
   # 2026-11-28 (hook reachability slice): every top-level ps/hooks/*.ps1 must be REACHED - named in the
   # dispatcher (hook-pre.ps1), the harness registration or this map. A hook added to ps/hooks/ and wired
   # nowhere (the reported nudge-parallel.ps1) shipped unreached for months because nothing checked.

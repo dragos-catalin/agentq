@@ -165,6 +165,13 @@ $suites = [ordered]@{
   # copy - that is how a fixed verifier "passed" against the old one. The suite drives it with
   # -CheckSource only, so it spawns and kills no host and is safe on any machine.
   'resident freshness' = @('-File', (Join-Path $PSScriptRoot 'test-verify-resident-freshness.ps1'))
+  # 2026-11-29: the client's DEADLINE property, proven against a silent peer on its OWN pipe name so the
+  # verdict measures the client's budget and not the box (the same installed binary answered case 5 in
+  # 4027 ms isolated but 8234/12229 ms while a sibling gate held build:machine). Safe on any machine: the
+  # dynamic half reports SKIPPED with its reason when there is no Windows named-pipe client, and the static
+  # half pins the contract that makes case 5 meaningful either way. Paired with the install.ps1 map entry
+  # in this same slice - 'install wiring' pins the two lists together.
+  'resident deadline' = @('-File', (Join-Path $PSScriptRoot 'test-resident-deadline.ps1'))
   # ADR 0009 (tracker OQ-*): a suite whose file is not there yet is a SKIP, not a failure
   'lease chat'      = @('-File', (Join-Path $PSScriptRoot 'test-lease-chat.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   'lease liveness' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-lease-liveness.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
