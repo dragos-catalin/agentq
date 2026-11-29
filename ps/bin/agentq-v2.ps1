@@ -1704,7 +1704,9 @@ function Resolve-BackupRef([string]$repoName, [string]$what) {
   # 2026-11-28: a well-known SALVAGE ref (refs/heads/salvage/<repo>/<ts>) lives on origin, not under
   # refs/backup/*; fetch that namespace, then accept the ref itself, its refs/salvage mirror, a bare
   # <ts>, or the commit sha recorded in a SALVAGE.json.
-  & git -C $main fetch -q origin "refs/heads/salvage/${repoName}/*:refs/salvage/${repoName}/*" 2>$null | Out-Null
+  # Bounded like every other network verb (see Invoke-GitNet): a wedged salvage fetch must fail, never
+  # hold the recover/land path. It stays best-effort - a timeout just leaves the candidate list short.
+  Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', "refs/heads/salvage/${repoName}/*:refs/salvage/${repoName}/*") | Out-Null
   $mirror = if ($what -match '^refs/heads/salvage/(.+)$') { "refs/salvage/$($Matches[1])" } else { $null }
   foreach ($cand in @($what, $mirror, "refs/salvage/$repoName/$what")) {
     if (-not $cand) { continue }
