@@ -66,7 +66,7 @@ $hook = Join-Path $repo '.git\hooks\pre-push'
 $procs = @()
 try {
   Set-Content $env:FAKE_GATE_HOLD 'x'
-  Topic 'blocker' 'blk.txt'; Topic 'w1' 'w1.txt'
+  Topic 'blocker' 'blk.txt'; Topic 'w1' 'w1.txt'; Topic 'w2' 'w2.txt'
   $bOut = Join-Path $tmp 'blocker.out'
   $cmd = "`$env:AGENTQ_SESSION='s-blk'; Set-Location '$repo'; & pwsh -NoProfile -File '$Aq' land -Branch blocker -Onto dev -Gate 'gate' -Purpose 'land blocker' *> '$bOut'; exit `$LASTEXITCODE"
   $b = Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden
@@ -88,6 +88,23 @@ try {
   $parts = if ($h.Count) { $h[-1].Split('|') } else { @('', '', '') }
   Check 'pre-push told the gated tree' ($h.Count -ge 1 -and $parts[0] -and $parts[0] -eq $parts[1]) ($h -join ' / ')
   Check 'pre-push told the gate command' ($parts[2] -eq 'gate') ($h -join ' / ')
+
+  # A REJECTED push must journal the HOOK's own verdict, not only the last lines of its output: measured
+  # 2026-11-29, 21 of the 131 codai `land-push-failed` reasons in 7 days were EMPTY because a build-perf
+  # failure ends in a blank tail, so nothing named the failing step (agentq Get-PushFailureVerdict).
+  "#!/bin/sh`necho `"x build finished, nothing to report`"`necho `"pre-push failed: an artifact this push builds is over its size budget`"`necho `"last noise line`"`nexit 1`n" | Set-Content -NoNewline $hook
+  $env:AGENTQ_SESSION = 's-w2'
+  Push-Location $repo
+  $o2 = @(& pwsh -NoProfile -File $Aq land -Branch w2 -Onto dev -Gate 'gate' -Purpose 'land w2' 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  $code2 = $LASTEXITCODE
+  Pop-Location
+  Check 'a hook-rejected push exits 7' ($code2 -eq 7) "code=$code2 $o2"
+  $pf = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -ErrorAction SilentlyContinue |
+      ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
+      Where-Object { $_ -and $_.event -eq 'land-push-failed' })
+  $pr = if ($pf.Count) { "$($pf[-1].reason)" } else { '' }
+  Check 'land-push-failed carries the hook verdict first' ($pf.Count -ge 1 -and $pr -match 'an artifact this push builds is over its size') $pr
+  Check 'land-push-failed still carries the output tail after it' ($pf.Count -ge 1 -and $pr -match 'last noise line') $pr
 } finally {
   foreach ($p in $procs) { if (-not $p.HasExited) { try { $p.Kill($true) } catch {} } }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

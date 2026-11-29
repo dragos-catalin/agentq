@@ -3067,7 +3067,12 @@ function Invoke-LandRebaseOnConflict([string]$wt, [string]$ref, [string]$onto, [
 # gate seconds earlier). Map ONLY that exact wrapper name -> the equivalent literal; any other gate keeps
 # its real string, and a mismatched tree still gates (the hook compares HEAD^{tree}). Never lie to the hook.
 function Resolve-HookGateName([string]$RepoName, [string]$Gate) {
-  if ($RepoName -eq 'codai' -and $Gate -eq 'pwsh -NoProfile -File scripts/ops/cloud-land-gate.ps1') { return 'pnpm gate:platform' }
+  # 2026-11-29: the wrapper now runs `pnpm gate:land` ($tokens = @('pnpm','gate:land'),
+  # scripts/ci/gate-land.mjs = the cheap gates + gate:platform + the turbo block + the pre-push tail), so
+  # the honest handshake names THAT, not the 2026-11-25 pre-seam string. The hook still accepts
+  # `pnpm gate:platform` too (it is what any not-yet-updated caller in the fleet exports), so this change
+  # cannot strand an older hook - and the check stays tree-exact either way. Never lie to the hook.
+  if ($RepoName -eq 'codai' -and $Gate -eq 'pwsh -NoProfile -File scripts/ops/cloud-land-gate.ps1') { return 'pnpm gate:land' }
   return $Gate
 }
 # 2026-11-25: a land's push output used to be tailed only on failure, so a rejected land's pre-push hook
@@ -3081,6 +3086,19 @@ function Write-LandPushLog([string]$Slot, [object[]]$Lines) {
     @($Lines) | Set-Content -LiteralPath $file -Encoding utf8
     return $file
   } catch { return $null }
+}
+# 2026-11-29: a rejected push journaled only the LAST 6 lines of the hook's output. For a build-perf or
+# bundle-budget failure those lines are blank or the fix HINT (never the failing step), so 21 of the 131
+# codai `land-push-failed` reasons in the 7 days to 2026-11-29 were EMPTY - no step named at all, and
+# `agentq-slo.mjs`'s pre-push classifier counted them with no cause. The hook prints its own verdict as
+# `pre-push failed: <why>`; carry THAT text to the front of the reason so the journal, the SLO report and
+# the next agent all see which step rejected the push.
+function Get-PushFailureVerdict([object[]]$Lines) {
+  $hit = @($Lines | ForEach-Object { "$_" } | Where-Object { $_ -match 'pre-push failed:\s*\S' } | Select-Object -Last 1)
+  if (-not $hit.Count) { return '' }
+  $m = [regex]::Match("$($hit[0])", 'pre-push failed:\s*(.+)')
+  if (-not $m.Success) { return '' }
+  return ($m.Groups[1].Value -replace '\s+', ' ').Trim()
 }
 function Invoke-LandSet([object[]]$set) {
   $o = @{ results = @{}; failExit = 0; failSet = @(); dropped = @(); sha = '' }
@@ -3266,7 +3284,12 @@ function Invoke-LandSet([object[]]$set) {
     $out | Select-Object -Last 20 | ForEach-Object { [Console]::Error.WriteLine($_) }
     $tail = (@($out | Select-Object -Last 6) -join ' | ')
     if ($pushLog) { [Console]::Error.WriteLine("land: full push output (incl. the pre-push hook log): $pushLog") }
-    Write-Journal @{ event = 'land-push-failed'; resource = $res; exit = 7; branch = $Onto; log = $pushLog; reason = $tail.Substring(0, [math]::Min(500, $tail.Length)); repo = $repo.Name }
+    # The hook's own verdict first, then the tail: the last 6 lines alone were blank for a build-perf
+    # failure, so the reason named no step at all (see Get-PushFailureVerdict).
+    $verdict = Get-PushFailureVerdict $out
+    $why = if ($verdict) { "pre-push failed: $verdict | $tail" } else { $tail }
+    if ($verdict) { [Console]::Error.WriteLine("land: the hook rejected the push: $verdict") }
+    Write-Journal @{ event = 'land-push-failed'; resource = $res; exit = 7; branch = $Onto; log = $pushLog; reason = $why.Substring(0, [math]::Min(500, $why.Length)); repo = $repo.Name }
     $o.failExit = 7; return
   }
   [Console]::Error.WriteLine("land: origin kept moving (3 rounds) - try again ($label)")
@@ -3336,8 +3359,9 @@ function Invoke-LandWedgeReap($repo) {
   # 2026-11-29: the STALE+green branch above never fires for a holder that is ALIVE, heartbeating, and
   # looping a gate that FAILS - which is indistinguishable from "a long gate" by design, so it held the
   # cap-1 lock indefinitely (measured today: 165 min, 16 waiters, 3 land-gate-failed events, nothing
-  # landed; released only by a manual kill). Bound it: past the futile budget, with >=2 failed gate runs
-  # under this ticket and no land event, the holder is provably not making progress.
+  # landed; released only by a manual kill). Bound it: past the futile budget, with >=2 failed gate OR
+  # push runs under this ticket and no land event, the holder is provably not making progress. A rejected
+  # push counts too - since 2026-11-29 the gate is a superset of the hook, so the two are one class.
   if ($env:AGENTQ_NO_LAND_WEDGE_REAP -ne '1') {
     $futileMin = Get-LandFutileMin
     foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
@@ -3348,14 +3372,16 @@ function Invoke-LandWedgeReap($repo) {
       $heldMin = ((Now) - $since2).TotalMinutes
       if ($heldMin -lt $futileMin) { continue }
       $evs2 = @(Read-Journal 0 $since2 $repo.Name | Where-Object { "$(JProp $_ 'resource')" -eq $res })
-      $fails2 = @($evs2 | Where-Object { "$(JProp $_ 'event')" -eq 'land-gate-failed' }).Count
+      # A rejected PUSH is as fatal to progress as a failed gate, and until 2026-11-29 it was not counted
+      # here: a holder whose gate stayed green while `.husky/pre-push` kept rejecting had no bound at all.
+      $fails2 = @($evs2 | Where-Object { $e2 = "$(JProp $_ 'event')"; $e2 -eq 'land-gate-failed' -or $e2 -eq 'land-push-failed' }).Count
       if ($fails2 -lt 2) { continue }                             # fewer failures may still be a long gate
       if (@($evs2 | Where-Object { $e2 = "$(JProp $_ 'event')"; $e2 -eq 'land' -or $e2 -eq 'land-batch' }).Count) { continue }
       $heldSec2 = [int][math]::Round(((Now) - $since2).TotalSeconds)
-      $reason2 = "held $([math]::Round($heldMin, 1)) min with $fails2 failed gate run(s) under this ticket and no land event - a futile loop, not a long gate"
+      $reason2 = "held $([math]::Round($heldMin, 1)) min with $fails2 failed gate/push run(s) under this ticket and no land event - a futile loop, not a long gate"
       Write-Journal @{ event = 'land-autoreap'; resource = $res; ticket = $h.id; holderSession = $sess2; heldSec = $heldSec2; staleMin = $h.beatAgeMin; reason = $reason2; repo = $repo.Name }
       Remove-Ticket $h "land-autoreap: $reason2" 'break'
-      [Console]::Error.WriteLine("agentq: land-autoreap - broke FUTILE holder $($h.id) (session $sess2, $fails2 failed gate run(s) in $([math]::Round($heldMin, 1)) min, no land event) on ${res}")
+      [Console]::Error.WriteLine("agentq: land-autoreap - broke FUTILE holder $($h.id) (session $sess2, $fails2 failed gate/push run(s) in $([math]::Round($heldMin, 1)) min, no land event) on ${res}")
       $did = $true
     }
   }

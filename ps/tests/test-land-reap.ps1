@@ -33,7 +33,16 @@ Set-Content (Join-Path $repo 'a.txt') 'a'; git -C $repo add a.txt; git -C $repo 
 git -C $repo remote add origin $bare; git -C $repo push -q -u origin dev 2>$null
 $cfg = Join-Path $tmp 'cfg.json'
 $env:AGENTQ_CONFIG = $cfg
-function Set-Cfg([int]$requeueMax) { '{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"minFreeCommitGB":0,"landBatchMax":1,"landWaitMin":1,"landRequeueMax":' + $requeueMax + '}' | Set-Content $cfg }
+function Set-Cfg([int]$requeueMax, [double]$futileMin = 25) {
+  '{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"minFreeCommitGB":0,"landBatchMax":1,"landWaitMin":1,"landRequeueMax":' + $requeueMax + ',"landFutileMin":' + $futileMin + '}' | Set-Content $cfg
+}
+# Synthetic journal events: the futile branch counts them under the holder's ticket, so a case can stand
+# in for "this holder's gate/push kept failing" without running a real failing gate.
+function JWrite([string]$event) {
+  $o = [ordered]@{ ts = (Get-Date).ToUniversalTime().ToString('o'); event = $event; resource = 'land:repo'; repo = 'repo'; branch = 'dev'; exit = 7; reason = "fixture $event" }
+  Add-Content -LiteralPath (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Value ($o | ConvertTo-Json -Compress)
+}
+function Clear-Journal { Remove-Item -LiteralPath (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Force -ErrorAction SilentlyContinue }
 $tw = Join-Path $tmp 'topic'
 git -C $repo worktree add -q --detach $tw origin/dev 2>$null
 git -C $tw config user.email t@t; git -C $tw config user.name t; git -C $tw config core.autocrlf false
@@ -46,7 +55,7 @@ function Topic([string]$name, [string]$file) {
 $qdir = Join-Path $env:AGENTQ_HOME 'queues\land_repo'
 function Clean-Queue { if (Test-Path $qdir) { Get-ChildItem $qdir -File -Filter '*.json*' -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } } }
 # A holder ticket that looks ALIVE (pid = this test process) but is not managed by any agentq run.
-function PlantHolder([string]$id, [string]$session, [switch]$Stale, [switch]$Green) {
+function PlantHolder([string]$id, [string]$session, [switch]$Stale, [switch]$Green, [double]$CreatedMinAgo = 0) {
   New-Item -ItemType Directory -Force $qdir | Out-Null
   [IO.File]::WriteAllText((Join-Path $qdir 'capacity'), '1')
   [IO.File]::WriteAllText((Join-Path $qdir 'seq'), '5')   # -> the waiter's own ticket gets seq 6, ranked AFTER the holder
@@ -54,7 +63,7 @@ function PlantHolder([string]$id, [string]$session, [switch]$Stale, [switch]$Gre
   $t = [ordered]@{
     id = $id; seq = 1; resource = 'land:repo'; pid = $PID; procStart = $me.StartTime.ToUniversalTime().ToString('o')
     session = $session; purpose = "holder $id"; cmd = 'land'; repo = 'repo'; host = [Environment]::MachineName
-    created = (Get-Date).ToUniversalTime().ToString('o'); v = 3; lane = 'gate'; prio = 0; bump = 0
+    created = (Get-Date).ToUniversalTime().AddMinutes(-$CreatedMinAgo).ToString('o'); v = 3; lane = 'gate'; prio = 0; bump = 0
     held = $true; ready = $true; claims = @(); leaseCreated = ''
   }
   $file = Join-Path $qdir ("{0:D8}-{1}.json" -f 1, $id)
@@ -83,6 +92,7 @@ function RunLand([string]$session, [string]$branch) {
 function DevHas([string]$pattern) { [bool]@(git -C $bare log --format=%s dev | Where-Object { "$_" -match $pattern }).Count }
 try {
   Topic 'w1' 'w1.txt'; Topic 'w2' 'w2.txt'; Topic 'w3' 'w3.txt'
+  Topic 'w4' 'w4.txt'
 
   # ---- C) negative: STALE but NOT green -> must never be touched (run first: nothing pre-litters the queue)
   Clean-Queue; Set-Cfg 0
@@ -117,6 +127,33 @@ try {
   Check 'B: a FRESH holder is never reaped' (@(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'fresh01' }).Count -eq 0)
   Check 'B: the fresh holder is still in the queue' (Test-Path $hf)
   Check 'B: nothing of w2 was pushed' (-not (DevHas 'topic w2'))
+
+  # ---- D) the futile bound counts a REJECTED PUSH as well as a failed gate (2026-11-29). Before this,
+  #         a holder whose gate stayed green while .husky/pre-push kept rejecting had NO bound at all: the
+  #         stale branch needs a stale heartbeat, and the futile branch looked only at land-gate-failed.
+  #         `landFutileMin` 0.05 makes a 1-minute-old holder past the budget; the heartbeat stays FRESH, so
+  #         only the futile branch can fire.
+  Clean-Queue; Clear-Journal; Set-Cfg 0 0.05
+  $df = PlantHolder -id 'pushloop' -session 'holder-push' -CreatedMinAgo 1
+  JWrite 'land-push-failed'; JWrite 'land-push-failed'
+  $r = RunLand 's-w-d' 'w3'
+  $jd = @(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'pushloop' })
+  Check 'D: a holder looping a REJECTED PUSH is reaped and the land proceeds (exit 0)' ($r.code -eq 0) "code=$($r.code) $($r.out)"
+  Check 'D: land-autoreap names the push-looping ticket' ($jd.Count -eq 1) ($jd | ConvertTo-Json -Compress)
+  Check 'D: the reason says gate/push run(s)' ($jd.Count -eq 1 -and "$($jd[0].reason)" -match 'failed gate/push run\(s\)') ($jd | ConvertTo-Json -Compress)
+  Check 'D: the push-looping holder ticket is gone' (-not (Test-Path $df))
+  Check 'D: its topic still landed on dev' (DevHas 'topic w3')
+
+  # ---- E) negative: ONE rejection is not futility - a remote can refuse a push transiently, and a
+  #         holder that is merely slow must keep the lock (the >=2 threshold).
+  Clean-Queue; Clear-Journal; Set-Cfg 0 0.05
+  $ef = PlantHolder -id 'onetrip' -session 'holder-one' -CreatedMinAgo 1
+  JWrite 'land-push-failed'
+  $r = RunLand 's-w-e' 'w4'
+  Check 'E: a single push rejection does not reap the holder (waiter exits 3)' ($r.code -eq 3) "code=$($r.code) $($r.out)"
+  Check 'E: no land-autoreap for it' (@(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'onetrip' }).Count -eq 0)
+  Check 'E: the holder is still in the queue' (Test-Path $ef)
+  Check 'E: nothing of w4 was pushed' (-not (DevHas 'topic w4'))
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
