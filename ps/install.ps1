@@ -244,6 +244,12 @@ $map = [ordered]@{
   'hooks\capture-handoff.ps1' = 'hooks\capture-handoff.ps1'
   'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
   'tests\test-stop-mutations.ps1' = 'hooks\test-stop-mutations.ps1'
+  # 2026-11-29: the weekly miss report (cron payload + its registration) lives beside
+  # the bin scripts it belongs to. It replays the Stop classifier over the last week
+  # and counts the endings the user had to resume by hand, so the NEXT class of
+  # camouflage is visible without the user having to notice it.
+  'bin\stop-miss-report-task.ps1' = 'bin\stop-miss-report-task.ps1'
+  'bin\install-stop-miss-report-task.ps1' = 'bin\install-stop-miss-report-task.ps1'
   'tests\test-agentq-trackers.ps1' = 'bin\test-agentq-trackers.ps1'
   # A suite for a REGISTERED hook installs beside it in hooks\ - test-config-integrity.ps1 reads the
   # hook suites that sit there, so a suite parked in bin\ leaves the hook counted as untested.
