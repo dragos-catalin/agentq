@@ -204,6 +204,15 @@ Foloseste un SA dedicat pentru worker. Orice subiect nou poate incepe intr-un ch
 # ... while a closure that names NO work stays allowed, cue or no cue.
 Assert-Case 'closure, nothing outstanding' 'Everything requested is built, tested and pushed to `origin/main`. Anything new can begin in a fresh chat.' $false
 
+Write-Host "`n== round 2: shapes the 7-day miss report found still escaping (2026-11-29) ==" -ForegroundColor Cyan
+# Verbatim from ~/.codai/reports/stop-miss-2026-11-29.md -- every one of these was
+# followed by the user typing "Continua", which is the only ground truth here.
+Assert-Case 'RO wait with a bound (astept marginit)' 'Lint-ul cloud ruleaza (8 min) - normal sub incarcare. Astept marginit.' $true -Kind 'wait'
+Assert-Case 'RO first-person next action (investighez)' 'Asteptarea a raportat STALLED - investighez cauza (nu mai astept).' $true
+Assert-Case 'RO impersonal reflexive at the very end' 'Rebazat peste origin/main, conflict rezolvat pe docs/tracker.csv. Acum se landeaza.' $true
+Assert-Case 'EN the results will resume me' 'In flight: a 9-min poll for the file, a queued holder check and the detached watcher. Their results will resume me.' $true
+Assert-Case 'RO tracker pointer as the last line' 'Butoanele handoff in chat. Urmarirea de proiect este in `plan/agent-asks-sessions-prompts-CANONICAL.md`.' $true
+
 Write-Host "`n== exhausted context: allowed WITH a handoff note, blocked without (user 2026-11-29) ==" -ForegroundColor Cyan
 # The user's decision: an exhausted context is a real stop (blocking loops until the
 # runaway guard yields), but the handoff note is not optional -- it is the whole

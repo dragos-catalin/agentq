@@ -96,6 +96,12 @@ $mutations = @(
     # 2026-11-29: an exhausted context is allowed only with a handoff note. Making
     # the cue invisible is the same as dropping that requirement.
     @{ Name = 'context limit not recognised'; Do = { param($s) $s -replace "(?m)^\`$script:ContextLimit = '.*'", "`$script:ContextLimit = '(?!)'" } }
+    # 2026-11-29 round 2, from the 7-day miss report: three shapes that survived every
+    # list. Each is neutralised by rewriting its own alternation to something impossible,
+    # and each has a dedicated case below, so a survivor would be a red suite.
+    @{ Name = 'reflexive announcement cue removed'; Do = { param($s) $s -replace 'se \(landeaz\|public\|repar\|testeaz\|verific\|aplic\|scri\|adaug\|activeaz\|rul\|proceseaz\)', 'se (zzz)' } }
+    @{ Name = 'results-will-resume-me cue removed'; Do = { param($s) $s -replace '\(results\|they\|it\|the jobs\?\) will \(resume\|wake\|come back to\|get back to\) me', '(zzz) will (resume) me' } }
+    @{ Name = 'tracker-pointer cue removed'; Do = { param($s) $s -replace '\(urm[^)]*rirea\|tracker-ul\|trackerul\)', '(zzz)' } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed

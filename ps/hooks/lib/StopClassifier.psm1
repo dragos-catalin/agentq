@@ -118,7 +118,7 @@ $script:WaitStops = @(
     # "Astept o runda finala lunga, apoi consemnez" -- waiting on a GATE verdict
     # or a queue round (not a job handle) with the plan after it. Plain ASCII
     # again: the fold covers "Aștept".
-    '(?i)\bastept\b[^\n]{0,25}\b(PASS|verde|verdict|gate|CI|coada|rularea|finalizarea|terminarea|slot|runda|round|finala)\b',
+    '(?i)\bastept\b[^\n]{0,25}\b(PASS|verde|verdict|gate|CI|coada|rularea|finalizarea|terminarea|slot|runda|round|finala|marginit|bounded)\b',
     # ...and the same promise with the noun that was missing from the list:
     # "revin cu confirmarea când termina".
     '(?i)\brevin cu (rezultatul|verdictul|raportul|concluzia|restul|r[ăa]spunsul|confirmarea|confirmare)\b'
@@ -368,7 +368,15 @@ $script:StillWorking = @(
 
     # An announcement of the very next action, in first person.
     '(?im)(?:^|[.!?,;:]\s+)(?:Now\s+)?(?:let me|I(''ll| will)|I am|I''m)\s+(?:read|check|look|start|begin|write|implement|fix|apply|update|verify|test|build|run|compile|dispatch|launch|spawn|continue|proceed|correct|adopt|open|cite|inspect|trace|measure|compare|extract|list|validate|re-?read|re-?check|diagnose|find|grep|search|locate|collect|gather|port|refactor|patch|move|rename|wire|scope|review|browse|walk|figure|swap|bump|pin|trim|tighten|harden)\b',
-    '(?im)(?:^|[.!?,;:]\s+)(?:Acum\s+)?(?:citesc|verific|adaug|modific|implementez|scriu|rulez|testez|aplic|repar|corectez|continui|adopt|deschid|urmaresc|m[ăa]sor|compar|validez|extrag|listez|reiau|reverific|recitesc|scanez|deleg|dispatch|lansez|lanshez|pornesc|preg[ăa]tesc|[îi]ncerc|raportez)\b',
+    '(?im)(?:^|[.!?,;:\-\u2013\u2014]\s+)(?:Acum\s+)?(?:citesc|verific|adaug|modific|implementez|scriu|rulez|testez|aplic|repar|corectez|continui|adopt|deschid|urmaresc|m[ăa]sor|compar|validez|extrag|listez|reiau|reverific|recitesc|scanez|deleg|dispatch|lansez|lanshez|pornesc|preg[ăa]tesc|[îi]ncerc|raportez|investighez|analizez|diagnostichez|reproduc|izolez|opresc|urc|ridic|inchid|repornesc|relansez|refac|port|migrez|curat)\b',
+    # Week report 2026-11-29 (7 days): three shapes survived every list above.
+    # (a) the impersonal reflexive announcement at the very END of the message --
+    # "...Acum se landeaza."; (b) the promise that the RESULTS will come back to
+    # the agent -- "Their results will resume me."; (c) a tracker pointer as the
+    # last line -- "Urmarirea de proiect este in plan/...csv".
+    '(?im)\b(?:acum\s+)?se (landeaz|public|repar|testeaz|verific|aplic|scri|adaug|activeaz|rul|proceseaz)\w*\b[^\n]{0,40}\.\s*$',
+    '(?i)\b(results|they|it|the jobs?) will (resume|wake|come back to|get back to) me\b',
+    '(?i)\b(urm[ăa]rirea|tracker-ul|trackerul) (de proiect )?(este|e) [îi]n\b',
     # Present-progressive reporting of the next action, with a trailing colon.
     # The words too/now are common but not required: measured 2026-11-29, real
     # endings were "Adopting V1 in my file and correcting the help text:".
