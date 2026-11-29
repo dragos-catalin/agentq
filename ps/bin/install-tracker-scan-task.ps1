@@ -42,6 +42,25 @@ if ($WhatIf) { Write-Host '(WhatIf: not registering)'; return }
 
 & schtasks.exe /Create /TN $taskName /SC DAILY /ST $Time /RU $env:USERNAME /F /TR $tr | Out-String | Write-Host
 
+# `schtasks /Create` gives the task NO execution time limit, and the default multiple-instances policy
+# is IgnoreNew. Together those are a silent failure mode: one run that wedges (a git spawn waiting on a
+# busy machine, measured 2026-11-29) makes every later run a no-op while Status reads "Running" and
+# LastTaskResult keeps the stale value - the job looks alive and has stopped doing anything. A 30-minute
+# bound turns that into a recorded failure, and the policy is stated rather than inherited.
+$set = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+$set.Settings.ExecutionTimeLimit = 'PT30M'
+$set.Settings.MultipleInstances = 'IgnoreNew'
+# `Set-ScheduledTask -TaskName x -InputObject y` is a PARAMETER-SET conflict ("Parameter set cannot be
+# resolved using the specified named parameters") and it fails the whole registration AFTER the task was
+# created, so the settings silently kept their defaults (measured: ExecutionTimeLimit read back PT72H).
+# -InputObject alone carries the name.
+Set-ScheduledTask -InputObject $set | Out-Null
+
+# Read back the SETTINGS too, not just the action: the first version of this installer reported success
+# while the limit had never been applied.
+$chk = Get-ScheduledTask -TaskName $taskName
+if ($chk.Settings.ExecutionTimeLimit -ne 'PT30M') { throw "execution time limit did not apply (got '$($chk.Settings.ExecutionTimeLimit)')" }
+
 # Read the definition back: /Create reporting SUCCESS says nothing about what was stored.
 $back = (& schtasks.exe /query /tn $taskName /v /fo list 2>&1) -join "`n"
 foreach ($k in 'Task To Run', 'Schedule Type', 'Start Time', 'Run As User', 'Status') {
