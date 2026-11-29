@@ -126,7 +126,7 @@ idleSec,queueDepth}],"unavailable":[{ws,why}]}`), on stdout and nothing else - t
   a batch, which is exactly what makes a subset safe. Repos are packed greedily in index order against their
   compact per-repo sizes, so the report reads `batch 1/2: 37 repo(s), 8786484 bytes` then
   `batch 2/2: 2 repo(s), 281140 bytes`, and `pushed 39 repo(s) in 2 batches`. New suite
-    `tests/test-agentq-trackers.ps1` (61 checks): a 6-repo fixture under a 1024-byte ceiling makes SIX requests,
+  `tests/test-agentq-trackers.ps1` (61 checks): a 6-repo fixture under a 1024-byte ceiling makes SIX requests,
   a 512-byte ceiling is refused with exit 2, and the mutation that defeats the fast path (`if ($true)`) gives one
   request and no batch report. The second batch's timestamp re-renders as `2026-01-02T00:00:00Z` because
   `ConvertFrom-Json` yields a `[datetime]`: the wrapper is not byte-identical to the sender's envelope, so the
@@ -136,6 +136,14 @@ idleSec,queueDepth}],"unavailable":[{ws,why}]}`), on stdout and nothing else - t
 
 ### Fixed
 
+- **A dead-owner lease carrying a CHAT BINDING was taken over by a different chat.** The 2026-11-29 inline
+  dead-owner takeover reclaimed any lease whose owner pid looked gone whenever the slot "provably had no unsaved
+  work" - and `Test-SlotHasWork` reports *no work* for a directory it cannot read as a git repo, so a slot bound
+  to another chat was taken and reset in the very call that asked for a free slot. That breaks the D7 contract
+  (a reloading chat gets its OWN slot back WITH its uncommitted tree) and left `lease chat` red on main, which
+  made every land whose inputs touch `agentq-v2.ps1` fail its pre-gate. The takeover now skips a slot whose chat
+  binding names a chat other than the caller's - the dead-takeover suite's fixtures carry no binding, so the
+  feature itself is untouched there - and `lease chat` check 10d covers the regression.
 - **The stale-base guard refused the ordinary "merge main into my topic" workflow.** A land whose tip merges
   `origin/main` into itself was accused of reverting origin whenever the topic legitimately replaced a line of a
   file main also had, while an unrelated line of that same file was in conflict: the guard compared the
@@ -218,7 +226,7 @@ idleSec,queueDepth}],"unavailable":[{ws,why}]}`), on stdout and nothing else - t
 pass=53 fail=2 sec=14` where the two failures were the group's own exit code and the coverage ratchet, with
 - **A worker that dies WITHOUT asserting anything no longer reds the land gate.** The cloud pool that gates
   every land is shared, so one flaky suite stops the whole fleet: measured 2026-11-28, `guard format exit=1
-  pass=53 fail=2 sec=14` where the two failures were the group's own exit code and the coverage ratchet, with
+pass=53 fail=2 sec=14` where the two failures were the group's own exit code and the coverage ratchet, with
   **no output from the worker at all** - a process that was killed or crashed, not one that judged (the two
   pool runs either side of it were `pass=54 fail=0 sec=6`). The shape is not a spawn that never happened: the
   orchestrator re-emits worker stderr and the worker prints `N failure(s)` before exiting 1, so a throw would
@@ -238,7 +246,7 @@ exited non-zero exit=1` plus `FAIL required check not exercised: case prettier -
 - **A `guard format` worker could die mid-shard and leave the gate red with no failing assertion behind it.**
   Measured in the cloud land-gate pool on 2026-11-28: the run that took `sec=14` (against `sec=6` for the two
   green pool runs either side of it) reported `guard format exit=1 pass=53 fail=2` as `FAIL group block-3
-  exited non-zero exit=1` plus `FAIL required check not exercised: case prettier --write --config (no cfg)` -
+exited non-zero exit=1` plus `FAIL required check not exercised: case prettier --write --config (no cfg)` -
   one check short of 54, and the missing one was the LAST case of the last shard. A worker writes its id file
   from its own `finally`, so a case that never runs is a check the coverage ratchet can never see, and the
   gate goes red for something that was never asserted. The shape is a spawn that never happened: `& $Exe`
@@ -249,10 +257,10 @@ exited non-zero exit=1` plus `FAIL required check not exercised: case prettier -
     the ratchet. Mutation-checked in a copy: forcing both attempts to throw gives 43 FAIL lines naming
     `RuntimeException: synthetic spawn failure` with **zero** `required check not exercised` lines, and forcing
     only the first attempt to throw still gives `checks=54 pass=54 fail=0`.
-  that case with the exception type and message**, reporting BOTH of its ids so a warn case cannot also trip
-  the ratchet. Mutation-checked in a copy: forcing both attempts to throw gives 43 FAIL lines naming
-  `RuntimeException: synthetic spawn failure` with **zero** `required check not exercised` lines, and forcing
-  only the first attempt to throw still gives `checks=54 pass=54 fail=0`.
+    that case with the exception type and message**, reporting BOTH of its ids so a warn case cannot also trip
+    the ratchet. Mutation-checked in a copy: forcing both attempts to throw gives 43 FAIL lines naming
+    `RuntimeException: synthetic spawn failure` with **zero** `required check not exercised` lines, and forcing
+    only the first attempt to throw still gives `checks=54 pass=54 fail=0`.
 
 - **The `PowerShell suites` job was red on `main` for four independent reasons, none of them a defect in the
   code it judged.** Baseline run 46080801888 finished `suites=92 failed=4` on a commit whose tooling was fine,
@@ -287,11 +295,9 @@ test-sat-report.ps1`, "every suite -File is a map key", "`gateSuites.agentq` is 
 list") and GREEN at`pass=19 fail=0`once the file was mapped. The suite resolves its subject as`$PSScriptRoot\..\bin\sat-report.ps1`, which is exactly the installed layout, so `bin\sat-report.ps1` and its
 test are mapped together. Proven by running the three suites through the sanctioned runner
 (`run-all.ps1 -Only 'hook pre,sat report,install wiring'`): `hook pre`60/60,`sat report`16/16,`install wiring`19/19,`RUNALL_EXIT=0`; before the map edit the same command ended `failed=1`.
-  list") and GREEN at `pass=19 fail=0` once the file was mapped. The suite resolves its subject as
-  `$PSScriptRoot\..\bin\sat-report.ps1`, which is exactly the installed layout, so `bin\sat-report.ps1` and its
-  test are mapped together. Proven by running the three suites through the sanctioned runner
-  (`run-all.ps1 -Only 'hook pre,sat report,install wiring'`): `hook pre` 60/60, `sat report` 16/16,
-  `install wiring` 19/19, `RUNALL_EXIT=0`; before the map edit the same command ended `failed=1`.
+list") and GREEN at `pass=19 fail=0`once the file was mapped. The suite resolves its subject as`$PSScriptRoot\..\bin\sat-report.ps1`, which is exactly the installed layout, so `bin\sat-report.ps1` and its
+test are mapped together. Proven by running the three suites through the sanctioned runner
+(`run-all.ps1 -Only 'hook pre,sat report,install wiring'`): `hook pre`60/60,`sat report`16/16,`install wiring`19/19,`RUNALL_EXIT=0`; before the map edit the same command ended `failed=1`.
 - **Nine `gateSuites.agentq` suites could never be SKIPPED, because the pool's input map had no entry for
   them.** `Select-AqSuites` fails open on an unknown name: with no globs it always runs the suite, so every
   gated change paid for `lease spawns`, `land capacity`, `land stale base`, `agentq reclaim`, `agentq approve`,

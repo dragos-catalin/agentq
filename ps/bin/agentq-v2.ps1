@@ -1274,6 +1274,13 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         # list is the ONLY record of which chat was working in the slot, so it must be read while it exists.
         $script:TakeoverChats = @()
         if ($cur) { try { $script:TakeoverChats = @((Read-LeaseChat $cur.file).chats) } catch { $script:TakeoverChats = @() } }
+        # D7 invariant, restored 2026-11-29 (`lease chat` check 10d): a slot CHAT-BOUND to a DIFFERENT chat is
+        # not this caller's to take over, however dead its owner looks - that chat may come back, and the whole
+        # point of the chat key is that it gets its OWN slot back WITH its uncommitted tree. One process-cached
+        # chat lookup (the idiom Test-LeaseChatMine uses); a slot with no chat binding - the common dead-terminal
+        # case, and every fixture of the dead-takeover suite - is unaffected.
+        if (-not (Get-Variable -Name MineChat -Scope Script -ErrorAction SilentlyContinue)) { $script:MineChat = @{ v = "$(Get-CurrentChatId)" } }
+        $chatBoundElsewhere = (@($script:TakeoverChats | Where-Object { $_ -and $_ -ne "$($script:MineChat.v)" }).Count -gt 0)
         if ($cur -and $cur.stale) { if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }; $cur = $null }
         # DEAD-OWNER INLINE TAKEOVER (2026-11-29): a lease whose owner pid is PROVABLY dead is reclaimed by
         # the very `lease` call that needs the slot, in seconds - not only by the 1-minute reaper. The stale
@@ -1285,7 +1292,7 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         # stale lease above is never expired twice. The takeover-chat capture ran just above, before Expire-Lease.
         # A caller who EXPLICITLY asked to reclaim (-Reclaim -Reason) keeps the `lease-reclaim` path below: an
         # explicit request must not be silently downgraded to this no-reason takeover. (-not $Reclaim) is that guard.
-        elseif ($cur -and -not $Reclaim -and -not (P $cur 'alive' $true) -and -not (P $cur 'held' $false) -and (($cur.idleMin -gt [double](P $cfg 'leaseOwnerGoneIdleMin' 120)) -or (-not (Test-SlotHasWork (P $cur 'path' ''))))) {
+        elseif ($cur -and -not $Reclaim -and -not $chatBoundElsewhere -and -not (P $cur 'alive' $true) -and -not (P $cur 'held' $false) -and (($cur.idleMin -gt [double](P $cfg 'leaseOwnerGoneIdleMin' 120)) -or (-not (Test-SlotHasWork (P $cur 'path' ''))))) {
           if (-not (Expire-Lease $cur "dead owner - reclaimed inline by $Session (pid gone/reused, alive=false, idle $($cur.idleMin) min, role $((P $cur 'role' '')))")) { continue }
           Write-Journal @{ event = 'lease-dead-takeover'; resource = "slot:${repoName}:$s"; ticket = (P $cur 'leaseId'); by = $Session; purpose = $purpose; holderSession = (P $cur 'session'); idleMin = $cur.idleMin; repo = $repoName }
           $cur = $null
