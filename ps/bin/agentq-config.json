@@ -6,17 +6,11 @@
     "codai": 2
   },
   "pinned": {
-    "codai": [
-      "db-live"
-    ],
-    "brivio": [
-      "qa-prod"
-    ]
+    "codai": ["db-live"],
+    "brivio": ["qa-prod"]
   },
   "autosync": {
-    "daemons": [
-      "git-autosync"
-    ],
+    "daemons": ["git-autosync"],
     "repos": [
       "E:\\gh\\codai",
       "E:\\gh\\brivio",
