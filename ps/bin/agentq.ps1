@@ -2342,6 +2342,32 @@ function Invoke-Commit {
           throw "agentq commit: core.hooksPath='$hp' has no pre-commit (hooks would be skipped silently). Run 'pnpm exec husky' in $($repo.Top) first."
         }
       }
+      # CHANGE 1 (2026-11-29): the WORKING TREE can differ from HEAD on a path nobody in THIS session
+      # edited - a SIBLING's uncommitted hunk then rides into the commit and reads as the caller's.
+      # Measured: `agentq commit -Paths ps/bin/agentq.ps1` carried a sibling's dot-source of an untracked
+      # file into the commit, and that hunk killed a fresh clone. The information is here BEFORE staging.
+      # ONE `git diff --numstat` for every path (never one spawn per path); this is a WARNING, never a
+      # refusal and never a prompt. `who-owns-file.ps1` answers "who owns it" only through a sqlite3 spawn
+      # over every session-store.db, so the diffstat is reported WITHOUT naming the owner (2026-11-29).
+      $numstat = @(& git diff --numstat -- @plist 2>$null)
+      $topSlash = ($repo.Top -replace '\\', '/')
+      foreach ($p in $plist) {
+        $pn = if ([IO.Path]::IsPathRooted($p)) { ([IO.Path]::GetFullPath($p) -replace '\\', '/') } else { ($p -replace '\\', '/') }
+        if ($pn.StartsWith("$topSlash/", [StringComparison]::OrdinalIgnoreCase)) { $pn = $pn.Substring($topSlash.Length + 1) }
+        $pn = ($pn -replace '^/+', '').TrimEnd('/')
+        $addCnt = 0; $delCnt = 0; $binSeen = $false; $rows = 0
+        foreach ($line in $numstat) {
+          $f = "$line" -split "`t"
+          if ($f.Count -lt 3) { continue }
+          if ($f[2] -eq $pn -or $f[2].StartsWith("$pn/")) {
+            $rows++
+            if ($f[0] -eq '-') { $binSeen = $true } else { $addCnt += [int]$f[0]; $delCnt += [int]$f[1] }
+          }
+        }
+        if (-not $rows) { continue }
+        $sz = if ($binSeen -and -not ($addCnt -or $delCnt)) { 'binary' } else { "+$addCnt/-$delCnt" }
+        [Console]::Error.WriteLine("agentq: WARNING -Paths $p carries UNCOMMITTED changes ($sz) that will ride into this commit even if a sibling made them")
+      }
       # Stage and commit in ONE critical section, pathspec-limited: a commit without a
       # pathspec takes EVERYTHING staged, including other agents' files (7cc672f7).
       # Deleted paths cannot be `git add`-ed ("pathspec did not match", 2026-09-28):

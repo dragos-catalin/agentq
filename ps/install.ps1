@@ -279,6 +279,11 @@ $map = [ordered]@{
   'tests\test-install.ps1' = 'bin\test-install.ps1'
   'tests\test-shared-clone-janitor.ps1' = 'bin\test-shared-clone-janitor.ps1'
   'tests\test-install-wiring.ps1' = 'bin\test-install-wiring.ps1'
+  # 2026-11-29: the two static guards of the gate list - the land gate list resolves to real files, and
+  # the LIVE ~\.copilot tree is this checkout. Paired with the run-all.ps1 entries in the same commit;
+  # 'install wiring' pins the two lists so a suite the installed gate cannot run is impossible.
+  'tests\test-gate-suites-exist.ps1' = 'bin\test-gate-suites-exist.ps1'
+  'tests\test-install-drift.ps1' = 'bin\test-install-drift.ps1'
   # 2026-11-23: elastic scratch pool + resource-derived machine task-slot budget
   'tests\test-slot-budget.ps1' = 'bin\test-slot-budget.ps1'
   # 2026-11-27: the SPAWN SHAPE of a lease (perf). Paired with the run-all.ps1 entry in this same

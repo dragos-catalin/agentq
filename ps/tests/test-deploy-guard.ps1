@@ -53,6 +53,29 @@ try {
   Pop-Location
   Remove-Item -Recurse -Force $fx -ErrorAction SilentlyContinue
 }
+
+# Resolve-Sha must keep its BOUNDED fetch: git has no transfer timeout, so an unbounded fetch would
+# freeze the whole deploy (it once held a land for 55 minutes). test-git-net-timeout.ps1 covers the
+# class indirectly; assert it EXPLICITLY here, on the FUNCTION's own AST text - asserting on the whole
+# file would pass even if the flags were moved elsewhere, so extract Resolve-Sha and assert on THAT.
+if (-not (Test-Path $DeployClean)) {
+  $fail += "deploy-clean.ps1 not found at $DeployClean"
+} else {
+  $tokens = $null; $parseErrors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $DeployClean).Path, [ref]$tokens, [ref]$parseErrors)
+  $fn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-Sha' }, $true)) | Select-Object -First 1
+  if (-not $fn) {
+    $fail += 'Resolve-Sha function not found in deploy-clean.ps1'
+  } else {
+    $fetchLines = @($fn.Extent.Text -split '\r?\n' | Where-Object { $_ -match '\bgit\b' -and $_ -match '\bfetch\b' })
+    if (-not @($fetchLines | Where-Object { $_ -match 'http\.lowSpeedTime=' }).Count) {
+      $fail += 'Resolve-Sha: bounded fetch flag http.lowSpeedTime= missing from the git fetch line'
+    }
+    if (@($fetchLines | Where-Object { $_ -match 'git\s+-C\s+\$Root\s+fetch' }).Count) {
+      $fail += 'Resolve-Sha: an unbounded `git -C $Root fetch` line remains'
+    }
+  }
+}
 if ($fail) { $fail | ForEach-Object { Write-Host "FAIL  $_" -ForegroundColor Red }; exit 1 }
 Write-Host 'deploy guard OK (registered dispatcher, both dialects, dirty+clean)' -ForegroundColor Green
 exit 0

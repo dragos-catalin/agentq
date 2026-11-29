@@ -578,6 +578,31 @@ if ($Prewake) {
 if (-not $Rest.Count) { [Console]::Error.WriteLine('agentq-cloud: no command (put it after --)'); exit 2 }
 if (-not $Purpose -or $Purpose.Length -lt 3) { [Console]::Error.WriteLine('agentq-cloud: -Purpose is required'); exit 2 }
 
+# ---- delta decision (pure: ps/tests/test-agentq-cloud.ps1 drives these directly) ------------------
+# A clean working tree makes the delta patch PROVABLY empty - `read-tree HEAD; add -A; diff` can only
+# produce nothing when `git status --porcelain` says nothing - so building it is pure waste. Measured
+# on the proposal's repo (18 671 tracked files): 3.59 s clean vs 4.02-4.62 s with one file dirty, and
+# there are five submissions per land. This is the GENERAL form of the -NoPatch the codai gate wrapper
+# passes: the property belongs here, for every repo, not in each repo's gate wrapper.
+function Test-PorcelainClean {
+  # Pure: is `git status --porcelain` output empty? That is the SSOT for "the working tree has nothing
+  # to send": untracked files appear as `??`, so an untracked-only tree is NOT clean (the temp-index
+  # build would capture them). A whitespace-only line counts as nothing - git emits none, but a captured
+  # stream can carry a trailing blank, and a blank is never a change.
+  param([string[]]$Lines)
+  return (@($Lines | Where-Object { "$_".Trim() }).Count -eq 0)
+}
+function Get-PatchDecision {
+  # Pure: whether to BUILD the working-tree delta patch. Two independent reasons to skip, each NAMED so
+  # the caller can say which fired: `nopatch` (the explicit flag, unchanged) and `clean-tree` (the
+  # porcelain is empty, so the build can only produce an empty patch). `dirty-tree` is the one case that
+  # builds. Kept pure so both the new branch and the old one are provable offline, without a cloud run.
+  param([bool]$NoPatch = $false, [bool]$RepoClean = $false)
+  if ($NoPatch) { return @{ build = $false; reason = 'nopatch' } }
+  if ($RepoClean) { return @{ build = $false; reason = 'clean-tree' } }
+  return @{ build = $true; reason = 'dirty-tree' }
+}
+
 # ---- repo + delta ---------------------------------------------------------------------------
 $repoDir = if ($RepoArg) { $RepoArg } else { (Get-Location).Path }
 $top = (& git -C $repoDir rev-parse --show-toplevel 2>$null); if (-not $top) { [Console]::Error.WriteLine("agentq-cloud: $repoDir is not a git repo"); exit 2 }
@@ -626,9 +651,21 @@ try {
     Out-Line ("[agentq-cloud] bundle {0} ({1:N1} MB, base {2})" -f $(if ($base) { "$($base.Substring(0,9))..$($head.Substring(0,9))" } else { "full $($head.Substring(0,9))" }), ((Get-Item $bf).Length / 1MB), $(if ($base) { 'known' } else { 'none' }))
   } else { Out-Line "[agentq-cloud] workspace already has $($head.Substring(0,9)), no bundle" }
 
-  # 3. patch: working tree vs HEAD incl. untracked, in a temp index (shared index untouched)
+  # 3. patch: working tree vs HEAD incl. untracked, in a temp index (shared index untouched).
+  #    The build is SKIPPED when the tree is provably clean: `git status --porcelain` empty means
+  #    read-tree/add/diff can only produce an empty patch (see Get-PatchDecision). The porcelain read
+  #    is one `git status` instead of a full add -A pass, and `--no-optional-locks` keeps it off the
+  #    shared index (no refresh write) - the same guarantee the build's own temp index gives. A git
+  #    error lands on stderr and reads as NOT clean, so the fail-safe direction is always to build.
   $hasPatch = $false
+  $porcelain = @()
   if (-not $NoPatch) {
+    $ErrorActionPreference = 'Continue'
+    $porcelain = @(& git --no-optional-locks -C $top status --porcelain 2>&1)
+    $ErrorActionPreference = $prevEap
+  }
+  $patchDec = Get-PatchDecision -NoPatch $NoPatch -RepoClean (Test-PorcelainClean $porcelain)
+  if ($patchDec.build) {
     $pf = Join-Path $tmp 'patch'; $ix = Join-Path $tmp 'index'
     $oldIx = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $ix
     $ErrorActionPreference = 'Continue'
@@ -645,6 +682,10 @@ try {
     if ($rc) { throw "git diff for the patch failed (rc $rc)" }
     $hasPatch = (Test-Path $pf) -and (Get-Item $pf).Length -gt 0
     Out-Line ("[agentq-cloud] patch {0}" -f $(if ($hasPatch) { '{0:N1} KB' -f ((Get-Item $pf).Length / 1KB) } else { 'none (clean tree)' }))
+  } elseif ($patchDec.reason -eq 'clean-tree') {
+    # ONE line, the same `[agentq-cloud] patch ...` shape other agents and docs parse. `nopatch` prints
+    # nothing, exactly as before - the explicit flag has always meant "the caller already knows".
+    Out-Line "[agentq-cloud] patch none (clean tree; git status --porcelain empty, build skipped)"
   }
 
   # 4. upload artefacts, then the queue entry LAST (the agent may claim it the moment it lands)

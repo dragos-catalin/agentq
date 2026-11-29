@@ -184,7 +184,9 @@
       "perf",
       "tracker lint",
       "trackers",
-      "git net timeout"
+      "git net timeout",
+      "gate suites exist",
+      "install drift"
     ]
   },
   "sharedCloneMode": "warn",

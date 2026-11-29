@@ -208,6 +208,66 @@ if ($fn.Success) {
     (($acTxt -match 'AGENTQ_CLOUD_BEAT_SEC') -and ($acTxt -match '\$beatSec -gt 0 -and') -and ($acTxt -match 'Out-Line \(Get-CloudBeatLine -JobId')) ''
 }
 
+
+# 7b. The delta-patch decision. A land submits its pre-gate to the cloud FIVE times, and each submit built
+# the working-tree patch over the whole repo even when the tree was clean and the patch was provably empty
+# (the proposal measured 3.59 s clean in an 18 671-file repo). The decision is a PURE helper now, so the
+# suite drives the PRODUCTION text (a rename fails here) and mutation-checks that the NEW branch can go red
+# - a test that cannot fail pins nothing.
+$patchPath = Join-Path (Split-Path $PSScriptRoot) 'bin\agentq-cloud.ps1'
+$patchTxt = Get-Content -LiteralPath $patchPath -Raw
+$pTok = $null; $pErr = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($patchTxt, [ref]$pTok, [ref]$pErr)
+Check 'agentq-cloud.ps1 parses (no syntax errors)' (@($pErr).Count -eq 0) ("errors: " + (@($pErr) | ForEach-Object { $_.Message } | Select-Object -First 3))
+$mClean = [regex]::Match($patchTxt, '(?ms)^function Test-PorcelainClean.*?\r?\n\}')
+$mDec = [regex]::Match($patchTxt, '(?ms)^function Get-PatchDecision.*?\r?\n\}')
+Check 'Test-PorcelainClean is defined in agentq-cloud.ps1' $mClean.Success ''
+Check 'Get-PatchDecision is defined in agentq-cloud.ps1' $mDec.Success ''
+if ($mClean.Success) { . ([scriptblock]::Create($mClean.Value)) }
+if ($mDec.Success) { . ([scriptblock]::Create($mDec.Value)) }
+if (-not (Get-Command Test-PorcelainClean -ErrorAction SilentlyContinue)) {
+  Write-Host "$([math]::Max($fail, 1)) FAILED (the delta-decision helpers are not in $patchPath)"
+  exit 1
+}
+
+# the porcelain predicate: empty / whitespace = clean; any real status line = dirty (untracked included)
+Check 'porcelain empty is clean' (Test-PorcelainClean @()) ''
+Check 'porcelain of only blank lines is clean' (Test-PorcelainClean @('', '   ')) ''
+Check 'porcelain with a tracked change is dirty' (-not (Test-PorcelainClean @(' M a.txt'))) ''
+Check 'porcelain with an untracked file is dirty' (-not (Test-PorcelainClean @('?? new.txt'))) ''
+Check 'porcelain null is clean' (Test-PorcelainClean $null) ''
+
+# the decision: the NEW branch (clean tree -> skip) and the EXISTING one (dirty -> build)
+$dClean = Get-PatchDecision -RepoClean $true
+Check 'THE NEW BRANCH: a clean tree skips the patch build' ($dClean.build -eq $false -and $dClean.reason -eq 'clean-tree') ($dClean | ConvertTo-Json -Compress)
+$dDirty = Get-PatchDecision -RepoClean $false
+Check 'a dirty tree builds the patch (unchanged)' ($dDirty.build -eq $true -and $dDirty.reason -eq 'dirty-tree') ''
+$dNo = Get-PatchDecision -NoPatch $true -RepoClean $false
+Check '-NoPatch still skips (unchanged)' ($dNo.build -eq $false -and $dNo.reason -eq 'nopatch') ''
+Check '-NoPatch wins even on a clean tree' ((Get-PatchDecision -NoPatch $true -RepoClean $true).reason -eq 'nopatch') ''
+
+# mutation: the assertions must be able to FAIL
+$mutClean = $mClean.Value -replace '-eq 0', '-ne 0'
+Check 'mutation changed Test-PorcelainClean' ($mutClean -ne $mClean.Value)
+if ($mutClean -ne $mClean.Value) {
+  . ([scriptblock]::Create($mutClean))
+  Check 'mutant caught (empty porcelain no longer clean)' (-not (Test-PorcelainClean @()))
+  . ([scriptblock]::Create($mClean.Value))   # restore
+}
+$mutDec = $mDec.Value -replace 'build = \$false; reason = ''clean-tree''', 'build = $true; reason = ''clean-tree'''
+Check 'mutation changed Get-PatchDecision' ($mutDec -ne $mDec.Value)
+if ($mutDec -ne $mDec.Value) {
+  . ([scriptblock]::Create($mutDec))
+  Check 'mutant caught (a clean tree now builds)' ((Get-PatchDecision -RepoClean $true).build -eq $true)
+  . ([scriptblock]::Create($mDec.Value))     # restore
+}
+
+# wiring a pure extract cannot see: the porcelain read is off the shared index, and the skip is wired
+Check 'the submit path reads porcelain with --no-optional-locks' ($patchTxt -match 'git --no-optional-locks -C \$top status --porcelain') ''
+Check 'the submit path calls Get-PatchDecision' ($patchTxt -match 'Get-PatchDecision -NoPatch \$NoPatch -RepoClean') ''
+Check 'the skip prints one line with the existing [agentq-cloud] patch shape' ($patchTxt -match '\[agentq-cloud\] patch none \(clean tree; git status --porcelain empty, build skipped\)') ''
+Check 'the build still emits its original patch line' ($patchTxt -match "\[agentq-cloud\] patch \{0\}") ''
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTQ_CONFIG, Env:AGENTQ_SESSION, Env:AGENTQ_CLOUD_TOOL -ErrorAction SilentlyContinue
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

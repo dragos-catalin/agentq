@@ -335,6 +335,14 @@ $suites = [ordered]@{
   # command on this workstation the way agentq's own gate did (2160 s, 26 suites). Paired with the
   # install.ps1 map entry in this same commit - 'install wiring' pins the two.
   'land gate pool'  = @('-File', (Join-Path $PSScriptRoot 'test-land-gate-pool.ps1'))
+  # 2026-11-29: the two STATIC guards of the gate list itself. 'gate suites exist' proves every name in
+  # gateSuites.agentq resolves, through this table, to a file that exists - a name with no entry, or an
+  # entry whose script is gone, is a DEAD GATE the land gate believes it runs (2026-11-28: a name in the
+  # table with the file missing from the pool list). 'install drift' proves the LIVE ~\.copilot tree is
+  # this checkout (DRIFT exits 1; MISSING is reported, never failed). Paired with the install.ps1 map
+  # entries in the same slice - 'install wiring' pins the two lists, so an installed gate can run both.
+  'gate suites exist' = @('-File', (Join-Path $PSScriptRoot 'test-gate-suites-exist.ps1'))
+  'install drift'   = @('-File', (Join-Path $PSScriptRoot 'test-install-drift.ps1'))
 }
 $names = @($suites.Keys)
 # -RepoSuites: the suites THIS repo's gate runs, from bin/agentq-config.json -> gateSuites.<repo>

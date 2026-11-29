@@ -30,6 +30,17 @@ function Start-Run([string]$dir, [string]$purpose, [string]$lane, [string]$body,
   Start-Process pwsh -ArgumentList $a -WorkingDirectory $dir -PassThru -WindowStyle Hidden
 }
 function Wait-For([scriptblock]$cond, [int]$sec = 30) { $t = 0; while ($t -lt ($sec * 4) -and -not (& $cond)) { Start-Sleep -Milliseconds 250; $t++ }; & $cond }
+# Wait until a ticket for $Purpose exists in the machine queue AND is NOT held (i.e. it is genuinely
+# WAITING). A plain "the ticket exists" wait is a race: the ticket can appear after the holder has
+# already released, and the scheduler then admits the wrong waiter (measured 2026-11-29). Returns
+# $true/$false, so a caller can still fail visibly if a waiter never queues.
+function Wait-ForWaiting([string]$Purpose, [int]$Sec = 60) {
+  [bool](Wait-For {
+    @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue |
+      ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } |
+      Where-Object { $_.purpose -eq $Purpose -and -not $_.held }).Count -ge 1
+  } $Sec)
+}
 $order = Join-Path $tmp 'order.log'
 
 # 1. priority beats FIFO: with machineCap 1 held, a later quick/high waiter starts before an earlier batch waiter.
@@ -41,9 +52,9 @@ $release = Join-Path $tmp 'release'
 $h = Start-Run $repo 'holder' 'gate' "while (-not (Test-Path '$release')) { Start-Sleep -Milliseconds 250 }"
 Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -ge 1 } 60 | Out-Null
 $b = Start-Run $repo2 'batchy' 'batch' "Add-Content '$order' batch"
-Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'batchy' -and -not $_.held }).Count -ge 1 } 60 | Out-Null
+Wait-ForWaiting 'batchy' 60 | Out-Null
 $g = Start-Run $repo2 'urgent' 'heavy' "Add-Content '$order' heavy" 40
-Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'urgent' -and -not $_.held }).Count -ge 1 } 60 | Out-Null
+Wait-ForWaiting 'urgent' 60 | Out-Null
 New-Item -ItemType File -Path $release -Force | Out-Null
 $h, $b, $g | ForEach-Object { $_.WaitForExit(90000) | Out-Null }
 $o = @(Get-Content $order -ErrorAction SilentlyContinue)

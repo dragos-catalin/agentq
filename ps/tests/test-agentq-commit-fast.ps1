@@ -98,6 +98,38 @@ try {
   Check '6 a repo without origin commits locally and exits 0' ($c4 -eq 0 -and $o4 -match 'stays LOCAL') "exit=$c4`n$o4"
   $l4 = @(& git -C $lonely log --oneline -2 2>$null | ForEach-Object { "$_" }) -join ' | '
   Check '6 the commit is in that repo' ($l4 -match 'test:local-only') $l4
+  # 7. CHANGE 1 (2026-11-29): a listed path whose WORKING TREE differs from HEAD carries hunks that are
+  #    not necessarily the caller's - a sibling's uncommitted change rides into `git commit -- <path>`
+  #    (measured: a dot-source of an untracked file in ps/bin/agentq.ps1 killed a fresh clone). The verb
+  #    must WARN (naming the path and its +A/-D) and still commit - never refuse, never prompt.
+  #    b.txt was committed as 'b2' by agent-2 above; writing 'b3' makes it dirty and NOT ours.
+  $env:AGENTQ_SESSION = 'agent-7'
+  Push-Location $repo
+  try {
+    [IO.File]::WriteAllText("$repo\b.txt", "b3`n")
+    $o7 = @(& pwsh -NoProfile -File $Aq commit -Purpose 'foreign-hunks:fires' -Message 'test:seven' -Paths 'b.txt' -NoPush 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $c7 = $LASTEXITCODE
+  } finally { Pop-Location }
+  Check '7 a dirty path warns before staging and still commits (exit 0)' ($c7 -eq 0 -and $o7 -match 'committed') "exit=$c7`n$o7"
+  Check '7 the warning names the path and its +A/-D' ($o7 -match 'WARNING -Paths b\.txt carries UNCOMMITTED changes \(\+\d+/-1\)') $o7
+  Check '7 the warning says the hunks ride into the commit whatever their author' ($o7 -match 'ride into this commit even if') $o7
+  $blob7 = (@(& git -C $repo cat-file blob HEAD:b.txt) -join "`n")
+  Check '7 the warning is truthful - the sibling hunk IS in the commit' ($blob7 -match 'b3' -and $blob7 -notmatch 'b2') $blob7
+
+  # 8. NEGATIVE: the warning is PER PATH and silent on a clean path. With b.txt dirty again and d.txt
+  #    committed clean, only b.txt is named (an untracked NEW path has no `git diff --numstat` line and
+  #    stays silent too - the same silent branch the clean d.txt exercises here).
+  $env:AGENTQ_SESSION = 'agent-8'
+  Push-Location $repo
+  try {
+    [IO.File]::WriteAllText("$repo\d.txt", "d1`n"); & git -C $repo add d.txt; & git -C $repo commit -qm 'test:d-clean'
+    [IO.File]::WriteAllText("$repo\b.txt", "b4`n")
+    $o8 = @(& pwsh -NoProfile -File $Aq commit -Purpose 'foreign-hunks:clean' -Message 'test:eight' -Paths 'd.txt,b.txt' -NoPush 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $c8 = $LASTEXITCODE
+  } finally { Pop-Location }
+  Check '8 the mixed commit still succeeds' ($c8 -eq 0 -and $o8 -match 'committed') "exit=$c8`n$o8"
+  Check '8 it warns for the dirty path' ($o8 -match 'WARNING -Paths b\.txt') $o8
+  Check '8 it does NOT warn for the clean path' ($o8 -notmatch 'WARNING -Paths d\.txt') $o8
 } finally {
   Pop-Location
   foreach ($p in @($p1, $p3)) { if ($p -and -not $p.HasExited) { $p.Kill() } }
