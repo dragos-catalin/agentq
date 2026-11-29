@@ -253,6 +253,32 @@ and the in-flight jobs are fields in it, not three separate memories.
 - **Reusable.** A new repo is onboarded by writing one ~20-line mapping file; no
   code, no schema change.
 
+## Layer 2b — the repo mirror (`ps/bin/track-tasks-mirror.ps1`)
+
+**Decided 2026-11-29 (owner): "both, with a periodic sync."** A claimable task
+lives canonically in the agentq state store (`$STATE/tasks/<id>.json`), because
+that store has ONE writer and its claim is atomic, and it is ALSO mirrored into
+the committed repo so the work travels with a clone.
+
+- **Canonical:** `$STATE/tasks/<id>.json` (STATE = `$env:AGENTQ_HOME` or
+  `~/.codai/coord`). Single writer; `task claim` takes an exclusive lock.
+- **Mirror:** `<repo>/.agentq/state.json` — the DEFAULT path of
+  `track export` and the path `track import` reads with no `-In`. Do not
+  invent a second location.
+- **Direction is ONE-WAY (local -> repo).** `ps/bin/track-tasks-mirror.ps1`
+  only exports. `track import` is the way back and it is deliberately
+  conservative: on an owner divergence, or when the LOCAL record is newer, it
+  keeps the local record and exits 1. A repo copy therefore can never silently
+  overwrite live state, and a conflict stays a human decision.
+- **Cadence:** scheduled task `codai-track-mirror`, every 15 minutes, running
+  the script from the checkout with `-NoCommit` unset, so it commits through
+  `agentq commit -Paths .agentq/state.json` (pathspec only, so a sibling's
+  uncommitted work is never swept in). Exit 3 means the commit queue was busy;
+  the next tick retries. Remove it with
+  `pwsh -NoProfile -File ps/bin/track-tasks-mirror.ps1 -Unregister`.
+- **Flags:** `-Check` reports drift and writes nothing; `-NoCommit` writes the
+  file and never commits; `-Register`/`-Unregister` manage the scheduled task.
+
 ## Roadmap (maps onto the existing OQ tracker — this is not new scope)
 
 | step                               | tracker row      | what                                                |
@@ -269,11 +295,14 @@ and the in-flight jobs are fields in it, not three separate memories.
 
 ## Open decisions
 
-- **Where tasks are claimable from** — agentq state only, or also mirrored into
-  the committed repo (so a claim survives even without the state dir)?
+- ~~**Where tasks are claimable from**~~ — **DECIDED 2026-11-29: both**, the
+  agentq state store plus a one-way periodic mirror into the repo (see
+  [Layer 2b](#layer-2b--the-repo-mirror-psbintrack-tasks-mirrorps1)).
 - **Cloud mirror granularity** — the whole index, or a summary + per-project
   drill-down on demand?
-- **How strict the resume hook is** — inject-only (never blocks the prompt), or
-  refuse to proceed when the plan is missing/stale.
+- ~~**How strict the resume hook is**~~ — **DECIDED 2026-11-29: advisory**.
+  `user-prompt-resume.ps1` injects the workspace's newest handoff note and the
+  matching plan and never blocks a prompt; a resume word is matched against the
+  WHOLE prompt so a longer sentence is left alone.
 - **Whether `tracker-lint` becomes a hard gate** in each repo's land gate, or an
   advisory `agentq doctor` check first.
