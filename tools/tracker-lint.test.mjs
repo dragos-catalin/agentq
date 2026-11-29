@@ -23,11 +23,26 @@
 //   * "collapses ..." on assert.equal(cov.byToken.active.mapped, false)
 //   * and both on the exit code, because the per-token finding is emitted from
 //     the same predicate. Restore it and all pass again. Observed in this repo.
+//
+// Non-vacuous proof (the markdown reader and the index-driven --all, added
+// 2026-11-29): three mutations, each caught by a named test below -
+//   * resolve ONE header per file (records[0].fields) instead of one per table
+//     -> "reads several markdown tables ..." fails on the 3-column table, whose
+//        rows then carry the 5-column header's width;
+//   * stop unescaping `\|` inside a cell -> the same test fails on the title of
+//     the row that carries an escaped pipe (and its arity);
+//   * make mdSegments accept every table instead of only the ones with the
+//     mapped id column -> the "not a tracker" row appears as an item;
+//   * inherit every root of the previous index -> "does not inherit a card that
+//     only explains a missing mapping" fails with the unmapped sibling present;
+//   * drop the pass-through loop that copies every declared optional field ->
+//     "reads several markdown tables ..." fails on byId["F-01"].category, which
+//     the wide table's Surface column supplies.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { tmpdir } from "node:os";
 
 const runner = process.env.VITEST ? await import("vitest") : await import("node:test");
@@ -46,6 +61,53 @@ function makeRepo() {
 function run(...args) {
     const r = spawnSync(process.execPath, [TOOL, ...args], { encoding: "utf8" });
     return { code: r.status, stdout: r.stdout || "", stderr: r.stderr || "" };
+}
+
+function runWithEnv(env, ...args) {
+    const r = spawnSync(process.execPath, [TOOL, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, ...env },
+    });
+    return { code: r.status, stdout: r.stdout || "", stderr: r.stderr || "" };
+}
+
+// A markdown tracker mapping: several tables of different widths in one file,
+// the title column spelled two ways (Item / Check), and a status vocabulary that
+// needs patterns because it carries an argument.
+function mdTracker(over = {}) {
+    return {
+        id: "fx",
+        file: "t.md",
+        format: "md",
+        columns: {
+            id: "ID",
+            title: ["Item", "Check"],
+            status: "Status",
+            evidence: "Evidence",
+            category: "Surface",
+            decision: "Decision",
+        },
+        idPattern: "^(?:F|R)-\\d{2}$",
+        status: {
+            map: { done: "done", todo: "todo", wip: "in-progress" },
+            patterns: [
+                { match: "^done\\b", status: "done" },
+                { match: "^blocked\\b", status: "blocked" },
+            ],
+        },
+        ...over,
+    };
+}
+
+function writeMdRepo(repo, md, tracker) {
+    mkdirSync(join(repo, ".agentq"), { recursive: true });
+    writeFileSync(join(repo, "t.md"), md, "utf8");
+    writeFileSync(
+        join(repo, ".agentq", "trackers.json"),
+        JSON.stringify({ version: 1, repo: "fixture", trackers: [tracker] }, null, 2),
+        "utf8",
+    );
+    return repo;
 }
 
 // A minimal valid mapping: one tracker, the three required columns, an idPattern
@@ -194,4 +256,187 @@ test("a declared tracker that does not exist reports empty coverage, not a missi
     });
     const human = run("--root", repo);
     assert.match(human.stdout, /tracker fx: 0 row\(s\), 0 token\(s\), 0 mapped, 0 unmapped$/m);
+});
+
+test("reads several markdown tables of different widths, groups by heading, unescapes a pipe", () => {
+    const md = [
+        "# Fixture tracker",
+        "",
+        "A prose line with a | pipe that is not a table.",
+        "",
+        "## 0. Foundations",
+        "",
+        "| ID | Item | Surface | Decision | Status | Evidence |",
+        "|---|---|---|---|---|---|",
+        "| F-01 | First thing | C | adopt | done | `a.txt` |",
+        "| F-02 | Second thing | D | defer | todo | |",
+        "",
+        "## 1. Checks",
+        "",
+        "| ID | Check | Status |",
+        "|---|---|---|",
+        "| R-01 | Every row above is proven | todo |",
+        "",
+        "## 2. Not a tracker",
+        "",
+        "| Name | Value |",
+        "|---|---|",
+        "| zeta | 1 |",
+        "",
+        "## 3. Rich statuses",
+        "",
+        "| ID | Item | Status | Evidence |",
+        "|---|---|---|---|",
+        "| F-03 | Shipped but unbuilt | done (unbuilt) | |",
+        "| F-04 | Waiting on someone | blocked(Apple entitlement) | |",
+        "| F-05 | In flight | wip | |",
+        "| F-06 | A cell with an escaped pipe a\\|b inside | done | |",
+        "",
+    ].join("\n");
+    const repo = writeMdRepo(makeRepo(), md, mdTracker());
+
+    const r = run("--root", repo, "--json");
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const entry = JSON.parse(r.stdout);
+    assert.equal(entry.drift.length, 0, JSON.stringify(entry.drift));
+    const items = entry.trackers[0].items;
+    const byId = Object.fromEntries(items.map((i) => [i.id, i]));
+
+    // Both tracker tables are read (5 columns and 3 columns), the checklist row
+    // is found through its own `Check` header, and the row whose cell carries an
+    // escaped pipe is ONE row with a literal pipe in its title - not two.
+    assert.equal(items.length, 7, JSON.stringify(items.map((i) => i.id)));
+    assert.equal(byId["R-01"].title, "Every row above is proven");
+    assert.match(byId["F-06"].title, /escaped pipe a\|b inside/);
+    assert.equal(byId["F-01"].group, "0. Foundations");
+    assert.equal(byId["R-01"].group, "1. Checks");
+    assert.equal(byId["F-03"].group, "3. Rich statuses");
+    assert.equal(byId["F-01"].category, "C", "a mapped column that only the wide table has is still read");
+    assert.equal(byId["F-02"].category, "D", "the same field is read per table, from that table's own header");
+    assert.equal(
+        byId["F-01"].decision,
+        "adopt",
+        "every declared optional field is copied through, not only the two the reader knew",
+    );
+    assert.equal(
+        byId["F-03"].decision,
+        undefined,
+        "a declared field absent from a table's header is simply not present",
+    );
+    assert.equal(byId["F-01"].evidence, "`a.txt`");
+
+    // The `## 2. Not a tracker` table has no id column, so it contributes no
+    // row at all rather than a phantom item called zeta.
+    assert.equal(byId["zeta"], undefined, "a table without the mapped id column is not a tracker");
+
+    // A status with an argument maps through the declared pattern, and the raw
+    // token is what the coverage report names.
+    assert.equal(byId["F-03"].status, "done");
+    assert.equal(byId["F-04"].status, "blocked");
+    assert.equal(byId["F-05"].status, "in-progress");
+    const cov = entry.trackers[0].coverage;
+    assert.equal(cov.rows, 7);
+    assert.equal(cov.unmapped, 0, JSON.stringify(cov.byToken));
+    assert.equal(cov.byToken["done (unbuilt)"].mapped, true);
+    assert.equal(cov.byToken["blocked(Apple entitlement)"].mapped, true);
+});
+
+test("checks arity against the table the row belongs to, not the first table in the file", () => {
+    const md = [
+        "## 0. First",
+        "",
+        "| ID | Item | Status |",
+        "|---|---|---|",
+        "| F-01 | fine | done |",
+        "",
+        "## 1. Second",
+        "",
+        "| ID | Item | Surface | Status |",
+        "|---|---|---|---|",
+        "| F-02 | one cell too many | C | done | extra |",
+        "",
+    ].join("\n");
+    const repo = writeMdRepo(makeRepo(), md, mdTracker());
+
+    const r = run("--root", repo, "--json");
+    assert.equal(r.code, 1, r.stderr + r.stdout);
+    const entry = JSON.parse(r.stdout);
+    const arity = entry.drift.filter((d) => d.kind === "arity");
+    assert.equal(arity.length, 1, JSON.stringify(entry.drift));
+    assert.equal(arity[0].ref, "line 11");
+    assert.match(arity[0].detail, /row has 5 columns, expected 4/);
+    assert.equal(entry.trackers[0].items.length, 2);
+});
+
+test("an unmapped markdown status is still a finding, named once per distinct token", () => {
+    const md = ["| ID | Item | Status |", "|---|---|---|", "| F-01 | one | shipped |", "| F-02 | two | shipped |"].join(
+        "\n",
+    );
+    const repo = writeMdRepo(makeRepo(), md, mdTracker());
+    const r = run("--root", repo, "--json");
+    assert.equal(r.code, 1, r.stderr + r.stdout);
+    const entry = JSON.parse(r.stdout);
+    const unmapped = entry.drift.filter((d) => d.kind === "unmapped-status");
+    assert.equal(unmapped.length, 1);
+    assert.match(unmapped[0].detail, /status 'shipped' has no mapping in 2 rows/);
+    assert.equal(entry.trackers[0].coverage.unmapped, 1);
+});
+
+test("a markdown file whose tables all lack the id column reports one finding, not one per table", () => {
+    const md = ["| Name | Value |", "|---|---|", "| a | 1 |", "", "| Other | Thing |", "|---|---|", "| b | 2 |"].join(
+        "\n",
+    );
+    const repo = writeMdRepo(makeRepo(), md, mdTracker());
+    const r = run("--root", repo, "--json");
+    assert.equal(r.code, 1, r.stderr + r.stdout);
+    const entry = JSON.parse(r.stdout);
+    const missing = entry.drift.filter((d) => d.kind === "missing-column");
+    assert.equal(missing.length, 1, JSON.stringify(entry.drift));
+    assert.match(missing[0].detail, /no table in t\.md has a 'ID' column/);
+    assert.equal(entry.trackers[0].items.length, 0);
+});
+
+test("--all refreshes what is indexed, adopts a newly mapped sibling, and does not inherit a bare card", () => {
+    const parent = makeRepo();
+    const tracked = join(parent, "a");
+    const bare = join(parent, "b");
+    const grown = join(parent, "c");
+    for (const d of [tracked, bare, grown]) mkdirSync(d, { recursive: true });
+    // A .git is what makes the unscanned sibling eligible for a root-issue card
+    // in the first place, so without it this test could not catch an inherited
+    // card: the guard being tested is the inheritance rule, not the .git check.
+    mkdirSync(join(bare, ".git"), { recursive: true });
+    writeRepo(tracked, "id,title,status\nA-1,one,done\n", { done: "done" });
+    writeRepo(grown, "id,title,status\nA-2,two,todo\n", { todo: "todo" });
+
+    const state = join(parent, "state");
+    mkdirSync(join(state, "trackers"), { recursive: true });
+    writeFileSync(
+        join(state, "trackers", "index.json"),
+        JSON.stringify({
+            version: 1,
+            generatedAt: "2026-01-01T00:00:00.000Z",
+            repos: [
+                {
+                    repo: "a",
+                    root: tracked,
+                    trackers: [{ id: "fx", file: "t.csv", items: [{ id: "A-1" }] }],
+                    drift: [],
+                },
+                { repo: "b", root: bare, rootIssue: "mapping-missing-at-root", trackers: [], drift: [] },
+            ],
+        }),
+        "utf8",
+    );
+
+    const r = runWithEnv({ AGENTQ_HOME: state }, "--scan", "--all", "--json");
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const index = JSON.parse(r.stdout);
+    const names = index.repos.map((x) => basename(x.root)).sort();
+    assert.deepEqual(names, ["a", "c"], `expected the tracked repo and the grown sibling, got ${names.join(", ")}`);
+    assert.equal(
+        index.repos.some((x) => x.rootIssue),
+        false,
+        "a card that only explains a missing mapping must not be inherited by --all",
+    );
 });

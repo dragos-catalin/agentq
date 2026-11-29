@@ -53,8 +53,10 @@
     },
     "columnMap": {
       "type": "object",
-      "description": "Maps this schema's field names to the physical column names of one tracker file. A field absent from the map is not present in that file.",
-      "additionalProperties": { "type": "string" }
+      "description": "Maps this schema's field names to the physical column names of one tracker file. A field absent from the map is not present in that file. A field may name SEVERAL columns (an array), because one markdown file can spell the same field two ways in two of its tables - titi's tracker calls the title column 'Item' in its slice tables and 'Check' in its reality-check table - and without that the second table reads as a missing column. The first name present in a table's header wins.",
+      "additionalProperties": {
+        "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" }, "minItems": 1 }]
+      }
     },
     "trackerFile": {
       "type": "object",
@@ -63,7 +65,10 @@
       "properties": {
         "id": { "type": "string", "description": "Tracker id, unique within the repo." },
         "file": { "type": "string", "description": "Path relative to the repo root." },
-        "format": { "enum": ["csv", "json"] },
+        "format": {
+          "enum": ["csv", "json", "md"],
+          "description": "How the file is read. 'csv' = the first record is the header and every later record is a row. 'md' = every GFM pipe table whose header carries the mapped id column is a tracker: the table's own header row names its columns, so several tables of different widths may live in one file, and the nearest preceding '##'-or-deeper heading is the row's group. A markdown cell is trimmed of the padding that is part of its syntax; a CSV cell is looked up verbatim."
+        },
         "columns": { "$ref": "#/$defs/columnMap" },
         "idPattern": {
           "type": "string",
@@ -78,6 +83,22 @@
               "type": "object",
               "description": "Native token -> canonical status. A native token not in the map is a drift finding.",
               "additionalProperties": { "$ref": "#/$defs/status" }
+            },
+            "patterns": {
+              "type": "array",
+              "description": "Ordered regex fallbacks, tried only when the exact map misses. A native vocabulary that carries an argument - blocked(reason), deferred(0.2), done (unbuilt) - cannot be written as a finite map, and refusing to read it would report every such row as unmapped. First match wins, and a pattern that matches nothing is not a finding.",
+              "items": {
+                "type": "object",
+                "required": ["match", "status"],
+                "additionalProperties": false,
+                "properties": {
+                  "match": {
+                    "type": "string",
+                    "description": "Regular expression tested against the raw status cell."
+                  },
+                  "status": { "$ref": "#/$defs/status" }
+                }
+              }
             },
             "column": {
               "type": "string",
@@ -101,6 +122,10 @@
       "required": ["version", "trackers"],
       "additionalProperties": false,
       "properties": {
+        "$schema": {
+          "type": "string",
+          "description": "Optional self-description: the URL of THIS schema. Four registries (vitals, brivio, agentq, gta-nexus) named it before the schema allowed it, so the field is part of the contract rather than an accident - a registry that says which schema it follows can be checked against a newer one without guessing."
+        },
         "version": { "const": 1 },
         "repo": {
           "type": "string",

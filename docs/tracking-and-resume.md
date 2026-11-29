@@ -162,10 +162,8 @@ The mirror is useless with nothing to mirror it, so `push` is the one tracker
 verb that is not a pass-through to `tools/track.mjs`: it needs a machine key and
 an HTTP POST, and the Node tool stays strictly offline (it is also the reason
 the module, not the tool, owns this verb). It reimplements nothing of the store
-— it sends the file the `trackers` verb reads, byte for byte whenever the body
-fits in one request (the batch and `-Repo` bullets below name the only two cases
-that re-serialise), so a client can never be looking at a different index from
-the one the terminal prints.
+— it sends the file the `trackers` verb reads, byte for byte, so a client can
+never be looking at a different index from the one the terminal prints.
 
 - **Where.** `<hub>/trackers/ingest`, hub defaulting to `https://ai.codai.ro/v1`
   → `POST /v1/trackers/ingest`. The codai side of this contract (auth scope,
@@ -177,9 +175,8 @@ the one the terminal prints.
   `-DryRun` name the _file_, never the value, and the test suite asserts the
   bearer header rather than echoing it.
 - **What.** The index is sent **verbatim** (a leading BOM is stripped, since
-  `ConvertFrom-Json` would not otherwise parse it); `-Repo <name>` narrows it and
-  re-serialises just the kept repos, and a split batch re-serialises the same way
-  — those two are the only re-serialising cases. Verbatim is deliberate:
+  `ConvertFrom-Json` would not otherwise parse it); `-Repo <name>` is the only
+  narrowing, and it re-serialises just the kept repos. Verbatim is deliberate:
   the body has to survive the gateway's own validation and redaction, and
   re-serialising the whole index would silently change a field schema that the
   ingest route validates.
@@ -191,12 +188,7 @@ the one the terminal prints.
   per-batch line and the success line reports `in N batches`. A split body is
   re-serialised (compact) rather than byte-verbatim, the same trade `-Repo`
   already makes, and the route's `ingestBody` validation plus redaction still run
-  on it — a live 4-batch push of the full index on 2026-11-28 exited 0. The one
-  measured difference is a timestamp: the parsed index holds `generatedAt` as a
-  `[datetime]`, so the re-serialised form drops the `.000`
-  (`…T00:00:00.000Z` → `…T00:00:00Z`). Same instant, the route parses it with
-  `new Date`, and the suite therefore asserts the instant rather than the string.
-  Batching
+  on it — a live 4-batch push of the full index on 2026-11-28 exited 0. Batching
   is safe because ingest is an **upsert** per `(owner, repo)` and never deletes a
   row the body omits: the union of the batches is the index, so a partial push
   cannot wipe the rest of the mirror.

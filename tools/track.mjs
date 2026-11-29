@@ -47,14 +47,18 @@ import {
     openSync,
     closeSync,
     unlinkSync,
+    statSync,
 } from "node:fs";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname, resolve, basename } from "node:path";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 // The drift computation lives in tracker-lint and is NOT re-implemented here:
 // `track drift` imports the very same scanRepo that wrote the index, so the two
 // can never disagree about what a drift finding is.
-import { scanRepo } from "./tracker-lint.mjs";
+// `track scan` likewise imports tracker-lint's own `main`, so the index has ONE
+// writer: a second writer is how the file and its readers drift apart.
+import { scanRepo, main as lintMain } from "./tracker-lint.mjs";
 
 const STATE = process.env.AGENTQ_HOME || join(homedir(), ".codai", "coord");
 const CHATS = join(STATE, "chats");
@@ -397,7 +401,10 @@ function cmdStatus(flags) {
     // A repo that committed its mapping yet was never scanned has no card at
     // all: name it and the exact command that indexes it, so the gap heals.
     if (mappingNotIndexed.length > 0) {
-        const roots = repos.map((r) => r.root).filter(Boolean).join(" ");
+        const roots = repos
+            .map((r) => r.root)
+            .filter(Boolean)
+            .join(" ");
         for (const dir of mappingNotIndexed)
             console.log(
                 `mapping not indexed: ${dir} (has .agentq/trackers.json, absent from the index)  fix: node tools/tracker-lint.mjs --scan ${roots} ${dir}`,
@@ -945,6 +952,73 @@ function cmdDrift(flags) {
 }
 
 // ---- dispatch ---------------------------------------------------------------
+// ---- scan -------------------------------------------------------------------
+
+// The machine's repo parents, declared once in spec/machine-roots.json. `track
+// scan` reads THIS instead of guessing $HOME/gh, which is where the fleet does
+// NOT live on this machine: measured 2026-11-28, `tracker-lint.mjs --scan --all`
+// resolved ~/gh, found no such directory, fell back to $HOME and reported 0
+// repos while 38 registries sat under E:\gh. The file is committed, so the scan
+// is reproducible from any clone, slot or cloud workspace.
+const DEFAULT_ROOTS = join(dirname(fileURLToPath(import.meta.url)), "..", "spec", "machine-roots.json");
+
+function readRoots(file) {
+    const doc = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(doc.parents)) throw new Error(`${file}: 'parents' must be an array`);
+    return doc.parents.map((p) => resolve(p));
+}
+
+// A machine root holds the repos as VISIBLE children that are MAIN clones. Two kinds of
+// child are not repos: a HIDDEN directory is machine tooling (E:\gh holds .wt, .clones,
+// .r5clone, .land, .copilot-tmp …), and a linked worktree (`.git` is a FILE, not a
+// directory) is a view of a repo that is already indexed under its own root. Measured
+// 2026-11-28: without this filter the scan indexed 110 roots - 39 repos plus 71 slot and
+// clone aliases, each a "mapping-missing-at-root" card for a repo that was already there.
+function isRepoRoot(dir) {
+    if (basename(dir).startsWith(".")) return false;
+    try {
+        return statSync(join(dir, ".git")).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+// Regenerate the merged cross-repo index from the declared machine roots. It does
+// NOT reimplement the scan: it enumerates the children of each parent and hands
+// them to tracker-lint's own `--scan`, so the file `agentq trackers` reads is the
+// file this writes.
+function cmdScan(flags) {
+    const file = typeof flags.roots === "string" ? resolve(flags.roots) : DEFAULT_ROOTS;
+    if (!existsSync(file)) {
+        console.error(`track: no machine roots at ${file}`);
+        return 2;
+    }
+    let parents;
+    try {
+        parents = readRoots(file);
+    } catch (e) {
+        console.error(`track: ${e.message}`);
+        return 2;
+    }
+    const dirs = [];
+    for (const parent of parents) {
+        // A parent may BE a repo, or hold repos as children (E:\gh\frontiers).
+        if (isRepoRoot(parent)) dirs.push(parent);
+        try {
+            for (const e of readdirSync(parent, { withFileTypes: true })) {
+                if (!e.isDirectory()) continue;
+                const dir = resolve(join(parent, e.name));
+                if (isRepoRoot(dir)) dirs.push(dir);
+            }
+        } catch {
+            console.error(`track scan: cannot read ${parent} (skipped)`);
+        }
+    }
+    console.error(`track scan: ${dirs.length} candidate root(s) from ${parents.length} parent(s) in ${file}`);
+    const argv = ["--scan", ...dirs];
+    if (flags.json) argv.push("--json");
+    return lintMain(argv);
+}
 
 function usage() {
     console.error(
@@ -964,6 +1038,7 @@ function usage() {
             `  track export [--out <path>]      (default .agentq/state.json in the repo)`,
             `  track import [--in  <path>] [--json]`,
             `  track drift  [--repo <dir>] [--json]`,
+            `  track scan   [--roots <file>] [--json]   (rebuild the index from spec/machine-roots.json)`,
         ].join("\n"),
     );
 }
@@ -982,6 +1057,7 @@ export function run(argv) {
     if (cmd === "export") return cmdExport(flags);
     if (cmd === "import") return cmdImport(flags);
     if (cmd === "drift") return cmdDrift(flags);
+    if (cmd === "scan") return cmdScan(flags);
     usage();
     return 2;
 }

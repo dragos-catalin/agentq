@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tracker-lint — one linter for every plan/tracker on this machine.
 //
-// A repo keeps its native tracker file (CSV or Markdown narrative) and declares
+// A repo keeps its native tracker file (CSV, or Markdown tables) and declares
 // how to read it in `.agentq/trackers.json` (see ../spec/tracker.schema.json).
 // This tool turns that declaration into facts: it reads each tracker, maps the
 // columns and the status vocabulary onto the unified schema, checks the shape
@@ -25,8 +25,10 @@
 //   For every tracker this reports how the RAW status tokens actually present in
 //   the file were mapped, so "no unmapped token" is provable from the output
 //   rather than inferred from a clean exit code. A token counts as mapped when
-//   status.map has it AS SPELLED IN THE FILE - the cell is looked up verbatim (it
-//   is never trimmed or case-folded first), and this report uses that same raw
+//   status.map (or one of its patterns) has it AS SPELLED IN THE FILE - a CSV
+//   cell is looked up verbatim (never trimmed or case-folded first), a markdown
+//   cell is trimmed of the padding that is part of markdown's own syntax, and
+//   this report uses that same raw
 //   string, so the vocabulary of the report is the vocabulary of the mapping.
 //   Per tracker the shape is:
 //     { rows, tokens, mapped, unmapped, byToken: { "<raw token>": { rows, mapped } } }
@@ -39,7 +41,7 @@
 //   the detail and ref = the first row that carried it, so a token repeated over
 //   500 rows costs one finding rather than 500.
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
 import { homedir } from "node:os";
 // The single definition of root health lives in track.mjs (this file imports it
@@ -50,6 +52,16 @@ import { rootIssueFor } from "./track.mjs";
 
 const CANONICAL = ["todo", "in-progress", "blocked", "review", "done", "dropped", "deferred"];
 const REQUIRED = ["id", "title", "status"];
+// Fields the item builder reads by hand. Every OTHER field a mapping declares is
+// copied straight through into the item (see the loop in readTrackerFile): the
+// schema calls `columns` the map from its field names to this file's physical
+// columns, so a field that is both declared and present must survive into the
+// index - otherwise a mapping can promise a column no client ever receives.
+// vitals declares category and decision, and both were silently dropped here
+// until 2026-11-29.
+const HANDLED_FIELDS = new Set(["id", "title", "status", "group", "evidence", "notes"]);
+// The schema's only two array-valued fields, so a single cell is split on commas.
+const ARRAY_FIELDS = new Set(["paths", "deps"]);
 
 // Coverage starts empty and grows only from rows that were actually read, so a
 // missing or empty tracker reports zeros instead of being absent from the report.
@@ -127,8 +139,7 @@ function parseCsv(text) {
             // A blank line is not a record (RFC 4180), and the canonical
             // generators emit separator lines inside generated files, so
             // counting one as a 1-column record reports phantom arity drift.
-            if (fields.some((f) => f.trim() !== ""))
-                records.push({ line: recordLine, fields });
+            if (fields.some((f) => f.trim() !== "")) records.push({ line: recordLine, fields });
             fields = [];
             line++;
             recordLine = line;
@@ -138,16 +149,248 @@ function parseCsv(text) {
     }
     if (sb.length > 0 || fields.length > 0) {
         fields.push(sb);
-        if (fields.some((f) => f.trim() !== ""))
-            records.push({ line: recordLine, fields });
+        if (fields.some((f) => f.trim() !== "")) records.push({ line: recordLine, fields });
     }
     return records;
+}
+
+// A GFM pipe-table reader, for the trackers that are written as markdown rather
+// than kept as a spreadsheet. Three things about a real markdown tracker decide
+// this shape, all of them measured on titi's docs/TRACKER.md (196 rows):
+//   * ONE FILE HOLDS SEVERAL TABLES OF DIFFERENT WIDTHS (a 5-column section
+//     table, 4-column ones, a 3-column checklist), so the header and the width
+//     are resolved per table - a per-FILE header is what silently mis-reads the
+//     second table;
+//   * THE GROUPING LIVES IN THE HEADINGS, not in a column: the nearest preceding
+//     `##`-or-deeper heading is the row's group, and an H1 (the file's own
+//     title) deliberately does not group, so a table before the first section is
+//     honestly ungrouped rather than filed under the document title;
+//   * CELLS ARE TRIMMED, because the spaces around a markdown cell are syntax.
+//     This is the one place the reader is deliberately laxer than the CSV path,
+//     where a stray space stays visible as an unmapped token.
+// A line is only a table row when it starts with `|`, and a header is only a
+// header when the NEXT line is a delimiter row, so a stray pipe in prose is not
+// a table and cannot invent columns. `\|` inside a cell is a literal pipe.
+function isTableRow(line) {
+    const t = line.trim();
+    return t.length > 1 && t.startsWith("|");
+}
+
+function splitRow(line) {
+    let t = line.trim();
+    if (t.startsWith("|")) t = t.slice(1);
+    if (t.endsWith("|")) t = t.slice(0, -1);
+    const cells = [];
+    let sb = "";
+    for (let i = 0; i < t.length; i++) {
+        const c = t[i];
+        if (c === "\\" && t[i + 1] === "|") {
+            sb += "|";
+            i++;
+            continue;
+        }
+        if (c === "|") {
+            cells.push(sb.trim());
+            sb = "";
+            continue;
+        }
+        sb += c;
+    }
+    cells.push(sb.trim());
+    return cells;
+}
+
+function isDelimiterRow(line) {
+    if (!isTableRow(line)) return false;
+    const cells = splitRow(line);
+    return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c));
+}
+
+function parseMarkdown(text) {
+    const out = [];
+    const lines = text.split(/\r?\n/);
+    let group = "";
+    for (let i = 0; i < lines.length; i++) {
+        const h = /^(#{1,6})\s+(.*)$/.exec(lines[i]);
+        if (h) {
+            group = h[1].length >= 2 ? h[2].trim() : "";
+            continue;
+        }
+        if (!isTableRow(lines[i])) continue;
+        if (i + 1 >= lines.length || !isDelimiterRow(lines[i + 1])) continue;
+        out.push({ line: i + 1, fields: splitRow(lines[i]), header: true });
+        // A delimiter row can only ever follow a header, and the header branch
+        // just consumed this one, so a data row is never mistaken for a header.
+        for (i += 2; i < lines.length && isTableRow(lines[i]); i++)
+            out.push({ line: i + 1, fields: splitRow(lines[i]), group });
+        i--; // the outer loop advances past the line that ended the table
+    }
+    return out;
+}
+
+// Only a table that carries the mapped id column is a tracker: a markdown file
+// is full of other tables, and a column or arity finding about somebody's README
+// would drown the real ones. A file whose tables ALL lack the id column reports
+// one finding (see readTrackerFile) instead of one per table.
+function mdSegments(records, idName) {
+    const segs = [];
+    let cur = null;
+    for (const rec of records) {
+        if (rec.header) {
+            cur = idName.length && idName.some((n) => rec.fields.includes(n)) ? { header: rec.fields, rows: [] } : null;
+            if (cur) segs.push(cur);
+            continue;
+        }
+        if (cur) cur.rows.push(rec);
+    }
+    return segs;
+}
+
+// A CSV file is exactly one table whose first record is the header, so it always
+// yields one segment - the same shape the markdown path produces, which is why
+// every check below has a single implementation.
+function csvSegments(records) {
+    return [{ header: records[0].fields.map((s) => s.trim()), rows: records.slice(1) }];
+}
+
+// A mapped field may name more than one column. One markdown file can spell the
+// same field two ways in two of its tables - titi's tracker calls the title
+// column `Item` in its slice tables and `Check` in its reality-check table - and
+// without this the second table reads as a missing column. The first name that
+// the table's own header carries wins, and the order in the mapping is the
+// order of preference.
+function namesFor(cols, field) {
+    const v = cols[field];
+    if (v === undefined || v === null) return [];
+    return (Array.isArray(v) ? v : [v]).map(String).filter(Boolean);
+}
+
+// A status vocabulary that cannot be written as a finite map: titi spells its
+// open states with an argument (`blocked(Apple entitlement request)`,
+// `deferred(0.2)`, `done (unbuilt)`, `partial`), so an exact map alone would
+// report every one of those as unmapped and the real findings would drown in
+// noise. The patterns are declared BY THE REPO in its own mapping, ordered, tried
+// only after the exact map misses - so widening a vocabulary stays that repo's
+// decision instead of an assumption baked into every reader.
+function compileStatusPatterns(def, drift) {
+    const out = [];
+    for (const p of (def.status && def.status.patterns) || []) {
+        const match = p && p.match;
+        const status = p && p.status;
+        if (!match || typeof match !== "string") {
+            drift.push({
+                kind: "unmapped-status",
+                tracker: def.id,
+                ref: "(pattern)",
+                detail: "a status pattern has no 'match' regular expression",
+            });
+            continue;
+        }
+        if (!CANONICAL.includes(status)) {
+            drift.push({
+                kind: "unmapped-status",
+                tracker: def.id,
+                ref: match,
+                detail: `status pattern maps to '${status}', not a canonical status`,
+            });
+            continue;
+        }
+        try {
+            out.push({ re: new RegExp(match), status });
+        } catch (e) {
+            // An invalid regex is a finding, never a crash: the scan reads every
+            // repo on the machine, and one typo in one mapping would otherwise
+            // take the whole index down.
+            drift.push({
+                kind: "unmapped-status",
+                tracker: def.id,
+                ref: match,
+                detail: `status pattern '${match}' is not a valid regular expression: ${e.message}`,
+            });
+        }
+    }
+    return out;
+}
+
+// The ONE place a raw status cell becomes a canonical status, so an item's
+// status, the coverage report and the unmapped-token finding cannot disagree
+// about whether a token was mapped.
+function mapStatus(raw, statusMap, patterns) {
+    if (Object.prototype.hasOwnProperty.call(statusMap, raw)) return statusMap[raw];
+    for (const p of patterns) if (p.re.test(raw)) return p.status;
+    return undefined;
 }
 
 function loadRegistry(root) {
     const p = join(root, ".agentq", "trackers.json");
     if (!existsSync(p)) return { path: p, registry: null };
     return { path: p, registry: JSON.parse(stripBom(readFileSync(p, "utf8"))) };
+}
+
+// ONE definition of where the merged index lives, so the reader (`--all` wants
+// to know what is already indexed) and the writer (--scan) cannot disagree.
+function stateIndexPath() {
+    return join(process.env.AGENTQ_HOME || join(homedir(), ".codai", "coord"), "trackers", "index.json");
+}
+
+// `--all` means "every repo this machine already knows about, plus any sibling
+// that has since gained a mapping" - NOT "$HOME/gh". That guess was wrong on the
+// machine this was written for (the repos live on E:, and $HOME/gh did not
+// exist) and it failed in the dangerous direction: it scanned one unrelated
+// directory, printed "clean", and would have REPLACED a 39-repo index with a
+// 1-repo one. The index is the only record of where the repos are, so it is also
+// the right source for the list.
+//
+// A sibling is adopted only when it ALREADY carries a mapping: adopting every
+// git directory beside a repo would fill the index with cards for unrelated
+// folders, and naming a directory you know is what `--scan <dir>` is for.
+function allRoots() {
+    const indexPath = stateIndexPath();
+    const out = new Set();
+    const seenParents = new Set();
+    if (existsSync(indexPath)) {
+        try {
+            const prev = JSON.parse(stripBom(readFileSync(indexPath, "utf8")));
+            for (const r of prev.repos || []) {
+                // Every root the index has ever carried contributes its PARENT,
+                // even one we are about to drop: the directory was named once, so
+                // its neighbourhood stays in scope and a sibling that gains a
+                // mapping is adopted again instead of being forgotten along with
+                // its card.
+                if (r.root) seenParents.add(dirname(r.root));
+                // Carry forward the repos that actually PARTICIPATE - the ones
+                // with trackers. A card that exists only to explain a missing
+                // mapping is NOT inherited, because it would be reproduced
+                // forever: one audit that named ~/gh would leave 71 "no mapping"
+                // cards in the index and make `track status` exit non-zero for
+                // every consumer on the machine. Naming a directory with
+                // `--scan <dir>` is how you ask for that card.
+                if (r.root && (r.trackers || []).length > 0) out.add(r.root);
+            }
+        } catch {
+            // An unreadable index is not a reason to refuse to scan: fall
+            // through to the one directory we can still guess.
+        }
+    }
+    const parents = new Set([...[...out].map((p) => dirname(p)), ...seenParents]);
+    if (parents.size === 0) {
+        const gh = join(homedir(), "gh");
+        parents.add(existsSync(gh) ? gh : homedir());
+    }
+    for (const parent of parents) {
+        let children;
+        try {
+            children = readdirSync(parent, { withFileTypes: true });
+        } catch {
+            continue; // a parent we cannot read is not a reason to stop
+        }
+        for (const c of children) {
+            if (!c.isDirectory()) continue;
+            const dir = join(parent, c.name);
+            if (out.has(dir) || existsSync(join(dir, ".agentq", "trackers.json"))) out.add(dir);
+        }
+    }
+    return [...out];
 }
 
 // A UTF-8 BOM in the first cell makes the header read as `\ufeffid`, so the
@@ -184,7 +427,9 @@ function readTrackerFile(root, def) {
         };
     }
     const text = stripBom(readFileSync(full, "utf8"));
-    const records = parseCsv(text);
+    const isMarkdown =
+        String(def.format || "").toLowerCase() === "md" || String(def.format || "").toLowerCase() === "markdown";
+    const records = isMarkdown ? parseMarkdown(text) : parseCsv(text);
     const drift = [];
     if (records.length === 0)
         return {
@@ -193,51 +438,70 @@ function readTrackerFile(root, def) {
             coverage: emptyCoverage(),
         };
 
-    const header = records[0].fields.map((s) => s.trim());
-    const col = {};
-    header.forEach((name, idx) => {
-        if (!(name in col)) col[name] = idx;
-    });
-    const width = header.length;
-
     const cols = def.columns || {};
-    for (const f of REQUIRED) {
-        const physical = cols[f];
-        if (!physical || !(physical in col)) {
-            drift.push({
-                kind: "missing-column",
-                tracker: def.id,
-                ref: f,
-                detail: `field '${f}' maps to column '${physical ?? "(none)"}' which is not in the header [${header.join(", ")}]`,
-            });
-        }
-    }
-
     const statusMap = (def.status && def.status.map) || {};
+    const patterns = compileStatusPatterns(def, drift);
     const idSrcs = idPatternList(def);
     const idRes = idSrcs.map((s) => new RegExp(s));
     const groupRe = def.groupPattern ? new RegExp(def.groupPattern) : null;
+
+    // One table at a time, each with its own header, column lookup and width: a
+    // markdown file may hold several tables of different widths (titi's tracker
+    // does), and a per-FILE header is what silently mis-reads the second one. The
+    // rows are then flattened into one list, so every check below has a single
+    // implementation and cannot disagree about which header a row belongs to.
+    const idNames = namesFor(cols, "id");
+    const segments = (isMarkdown ? mdSegments : csvSegments)(records, idNames);
+    if (segments.length === 0)
+        drift.push({
+            kind: "missing-column",
+            tracker: def.id,
+            ref: "id",
+            detail: `no table in ${def.file} has a '${idNames.join(" | ") || "(none)"}' column`,
+        });
+    const rows = [];
+    for (const seg of segments) {
+        const col = {};
+        seg.header.forEach((name, idx) => {
+            if (!(name in col)) col[name] = idx;
+        });
+        for (const f of REQUIRED) {
+            const physical = namesFor(cols, f);
+            if (physical.length === 0 || !physical.some((n) => n in col)) {
+                drift.push({
+                    kind: "missing-column",
+                    tracker: def.id,
+                    ref: f,
+                    detail: `field '${f}' maps to column '${physical.join(" | ") || "(none)"}' which is not in the header [${seg.header.join(", ")}]`,
+                });
+            }
+        }
+        for (const rec of seg.rows) rows.push({ ...rec, col, width: seg.header.length });
+    }
+
     const seen = new Map();
     const items = [];
     // Coverage is tallied from the SAME raw cell the status lookup uses, in the
     // same loop, so the report cannot drift from what the mapping actually saw.
     const tokenRows = new Map(); // raw status token -> row count
+    const mappedTokens = new Set(); // raw status token -> the map or a pattern claimed it
     const firstIdForToken = new Map(); // raw status token -> id of its first row (the finding's ref)
 
-    for (let r = 1; r < records.length; r++) {
-        const rec = records[r];
+    for (const rec of rows) {
         const f = rec.fields;
         const get = (field) => {
-            const name = cols[field];
-            const idx = name !== undefined ? col[name] : undefined;
-            return idx !== undefined && idx < f.length ? f[idx] : "";
+            for (const name of namesFor(cols, field)) {
+                const idx = rec.col[name];
+                if (idx !== undefined && idx < f.length) return f[idx];
+            }
+            return "";
         };
-        if (f.length !== width) {
+        if (f.length !== rec.width) {
             drift.push({
                 kind: "arity",
                 tracker: def.id,
                 ref: `line ${rec.line}`,
-                detail: `row has ${f.length} columns, expected ${width} - a field is missing, quoted or pasted twice`,
+                detail: `row has ${f.length} columns, expected ${rec.width} - a field is missing, quoted or pasted twice`,
             });
         }
         const id = get("id");
@@ -261,7 +525,10 @@ function readTrackerFile(root, def) {
                 ref: id,
                 detail: `does not match ${idSrcs.join(" | ")}`,
             });
-        const group = get("group");
+        // A markdown row's group is its section heading (there is no group
+        // column there); a CSV row's is the mapped column. Both are checked
+        // against the same groupPattern.
+        const group = rec.group !== undefined ? rec.group : get("group");
         if (groupRe && group && !groupRe.test(group))
             drift.push({
                 kind: "bad-id-shape",
@@ -269,8 +536,9 @@ function readTrackerFile(root, def) {
                 ref: id,
                 detail: `group '${group}' does not match ${def.groupPattern}`,
             });
-        const status = statusMap[rawStatus];
+        const status = mapStatus(rawStatus, statusMap, patterns);
         tokenRows.set(rawStatus, (tokenRows.get(rawStatus) || 0) + 1);
+        if (status !== undefined) mappedTokens.add(rawStatus);
         if (!firstIdForToken.has(rawStatus)) firstIdForToken.set(rawStatus, id);
 
         const item = { id, title: get("title"), status: status ?? rawStatus };
@@ -279,6 +547,17 @@ function readTrackerFile(root, def) {
         if (evidence) item.evidence = evidence;
         const notes = get("notes");
         if (notes) item.notes = notes;
+        for (const key of Object.keys(cols)) {
+            if (HANDLED_FIELDS.has(key)) continue;
+            const value = get(key);
+            if (!value) continue;
+            item[key] = ARRAY_FIELDS.has(key)
+                ? value
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                : value;
+        }
         items.push(item);
     }
 
@@ -287,16 +566,16 @@ function readTrackerFile(root, def) {
     // hundred, and the row count keeps the size of that decision visible. ref is
     // the first row that carried the token, so the finding still points at a real
     // row.
-    for (const [token, rows] of tokenRows) {
-        if (Object.prototype.hasOwnProperty.call(statusMap, token)) continue;
+    for (const [token, count] of tokenRows) {
+        if (mappedTokens.has(token)) continue;
         drift.push({
             kind: "unmapped-status",
             tracker: def.id,
             ref: firstIdForToken.get(token),
             detail:
-                rows === 1
+                count === 1
                     ? `status '${token}' has no mapping; map it to one of ${CANONICAL.join(", ")}`
-                    : `status '${token}' has no mapping in ${rows} rows; map it to one of ${CANONICAL.join(", ")}`,
+                    : `status '${token}' has no mapping in ${count} rows; map it to one of ${CANONICAL.join(", ")}`,
         });
     }
 
@@ -329,8 +608,8 @@ function readTrackerFile(root, def) {
     }
 
     const byToken = {};
-    for (const [token, rows] of tokenRows) {
-        byToken[token] = { rows, mapped: Object.prototype.hasOwnProperty.call(statusMap, token) };
+    for (const [token, count] of tokenRows) {
+        byToken[token] = { rows: count, mapped: mappedTokens.has(token) };
     }
     const tokens = tokenRows.size;
     const mapped = Object.values(byToken).filter((t) => t.mapped).length;
@@ -436,17 +715,9 @@ export function main(argv) {
     // --scan: find repos and write one merged index.
     let dirs = args.dirs;
     if (args.all) {
-        const gh = join(homedir(), "gh");
-        const base = existsSync(gh) ? gh : homedir();
-        dirs = readdirSync(base)
-            .map((n) => join(base, n))
-            .filter((p) => {
-                try {
-                    return statSync(p).isDirectory();
-                } catch {
-                    return false;
-                }
-            });
+        // Additive: an explicit --scan <dir> alongside --all is honoured, not
+        // silently overridden.
+        dirs = [...new Set([...dirs, ...allRoots()])];
     }
     const repos = [];
     let findings = 0;
@@ -467,8 +738,7 @@ export function main(argv) {
             repos.push({ repo: basename(d), root: d, git: gitInfo(d), rootIssue: issue, trackers: [], drift: [] });
     }
     const index = { version: 1, generatedAt: new Date().toISOString(), repos };
-    const stateDir = process.env.AGENTQ_HOME || join(homedir(), ".codai", "coord");
-    const outPath = join(stateDir, "trackers", "index.json");
+    const outPath = stateIndexPath();
     try {
         // First scan on a machine has no index directory yet; the tool owns it.
         mkdirSync(dirname(outPath), { recursive: true });
