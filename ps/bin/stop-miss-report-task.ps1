@@ -44,6 +44,9 @@ function TextOf([object]$c) {
 }
 
 $total = 0; $nudged = 0; $blocked = 0; $missed = 0; $kinds = @{}
+# 2026-11-30 (user): endings that point him at a NEW CHAT without shipping the prompt.
+# "prompt" = it blocks for exactly that; "allowed" = the ending also claimed the goal done.
+$handoffNoPrompt = 0; $handoffCaught = 0; $handoffAllowed = 0; $promptAsPath = 0
 $missedRows = New-Object System.Collections.Generic.List[object]
 
 foreach ($f in $files) {
@@ -60,12 +63,17 @@ foreach ($f in $files) {
                     if (-not $kinds.ContainsKey($v.Kind)) { $kinds[$v.Kind] = 0 }
                     $kinds[$v.Kind]++
                     $isNudge = ($ut.Trim().Length -le 80) -and ($ut -match $nudgeRe)
+                    $sig = Get-StopSignals -Text $lastText
+                    if ($sig.HasHandoff -and -not $sig.HasPrompt) {
+                        $handoffNoPrompt++
+                        if ($v.Block) { $handoffCaught++ } else { $handoffAllowed++ }
+                        if ($sig.PromptAsPath) { $promptAsPath++ }
+                    }
                     if ($isNudge) {
                         $nudged++
                         if ($v.Block) { $blocked++ }
                         else {
                             $missed++
-                            $sig = Get-StopSignals -Text $lastText
                             $t = $sig.ProseTail
                             $missedRows.Add([pscustomobject]@{
                                 file = $f.Name.Substring(0, 8)
@@ -115,6 +123,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine("  MISSED (allowed anyway): **$missed**   <-- each line here is a turn the user had to push")
 [void]$sb.AppendLine("kinds: " + (($kinds.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '))
 [void]$sb.AppendLine("runaway-guard yields in the window: $($yields.Count)")
+[void]$sb.AppendLine("endings pointing at a NEW CHAT with no prompt: **$handoffNoPrompt** (blocked $handoffCaught / allowed-with-closure $handoffAllowed; of the blocked, $promptAsPath had the prompt only as a PATH)")
 [void]$sb.AppendLine()
 if ($missedRows.Count -gt 0) {
     [void]$sb.AppendLine('## Missed endings (the next fix lives here)')

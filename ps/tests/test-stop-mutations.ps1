@@ -102,6 +102,12 @@ $mutations = @(
     @{ Name = 'reflexive announcement cue removed'; Do = { param($s) $s -replace 'se \(landeaz\|public\|repar\|testeaz\|verific\|aplic\|scri\|adaug\|activeaz\|rul\|proceseaz\)', 'se (zzz)' } }
     @{ Name = 'results-will-resume-me cue removed'; Do = { param($s) $s -replace '\(results\|they\|it\|the jobs\?\) will \(resume\|wake\|come back to\|get back to\) me', '(zzz) will (resume) me' } }
     @{ Name = 'tracker-pointer cue removed'; Do = { param($s) $s -replace '\(urm[^)]*rirea\|tracker-ul\|trackerul\)', '(zzz)' } }
+    # 2026-11-30 (user): an ending that sends him to a new chat must ship the prompt or
+    # claim completion. Neutralising the cue, or ignoring the closure half, reopens it.
+    @{ Name = 'new-chat cue requirement removed'; Do = { param($s) $s -replace "(?s)\`$script:NewChatCue = @\(.*?\n\)", "`$script:NewChatCue = @()" } }
+    @{ Name = 'prompt-as-path not recognised'; Do = { param($s) $s -replace "(?m)^\`$script:PromptAsPath = '.*'", "`$script:PromptAsPath = '(?!)'" } }
+    @{ Name = 'new-scope framing ignored (closure phrasing blocks)'; Do = { param($s) $s -replace "(?m)^\`$script:NewScopeFraming = '.*'", "`$script:NewScopeFraming = '(?!)'" } }
+    @{ Name = 'closure ignored in the handoff branch'; Do = { param($s) $s -replace '-not \$closure -and -not \$hasPrompt', '-not $hasPrompt' } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed

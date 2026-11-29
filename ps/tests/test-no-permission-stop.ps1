@@ -171,7 +171,7 @@ Assert-Case 'real Vitals ending: Ce ramane deschis + new chat' @'
 - **S27-01, S27-02, S27-03, S27-05** - `todo`, datate: ultima folosire + revocare per conexiune.
 
 Obiectivul cerut la inceput **e incheiat si verificat pe fiecare platforma**. Ce a ramas in lista e munca noua. Pentru ele, un chat nou e locul potrivit.
-'@ $true -Kind 'handoff'
+'@ $true
 # The same ending with its diacritics restored must classify identically.
 Assert-Case 'accented twin of the same ending' @'
 ## Ce rămâne deschis
@@ -179,7 +179,7 @@ Assert-Case 'accented twin of the same ending' @'
 - **S27-01, S27-02, S27-03, S27-05** - `todo`, datate: ultima folosire + revocare per conexiune.
 
 Obiectivul cerut la început **e încheiat și verificat pe fiecare platformă**. Ce a rămas în listă e muncă nouă. Pentru ele, un chat nou e locul potrivit.
-'@ $true -Kind 'handoff'
+'@ $true
 # Shapes measured missing on 2026-11-29 (verbatim from the transcripts).
 Assert-Case 'RO Ramas dupa auth verde heading' '**Ramas dupa auth verde:** re-deploy hub/pay/web/docs (issuer codwen.com), verificare LIVE.' $true
 Assert-Case 'accented Rumas dupa auth verde heading' '**Rămas după auth verde:** re-deploy hub/pay/web/docs (issuer codwen.com), verificare LIVE.' $true
@@ -212,6 +212,35 @@ Assert-Case 'RO first-person next action (investighez)' 'Asteptarea a raportat S
 Assert-Case 'RO impersonal reflexive at the very end' 'Rebazat peste origin/main, conflict rezolvat pe docs/tracker.csv. Acum se landeaza.' $true
 Assert-Case 'EN the results will resume me' 'In flight: a 9-min poll for the file, a queued holder check and the detached watcher. Their results will resume me.' $true
 Assert-Case 'RO tracker pointer as the last line' 'Butoanele handoff in chat. Urmarirea de proiect este in `plan/agent-asks-sessions-prompts-CANONICAL.md`.' $true
+
+Write-Host "`n== new-chat cue without a prompt is not an ending (user 2026-11-30) ==" -ForegroundColor Cyan
+# Measured over the last 30 h: 12 endings mentioned a handoff/new chat, 11 shipped no
+# prompt, and only 2 of those claimed the goal was complete. The user's complaint was
+# exact: "sessions say to continue in a new chat but do not give me the prompt".
+Assert-Case 'RO cue + prompt only as a handoff PATH' 'Toate testele trec. Promptul gata de lipit e salvat verbatim in `/memories/repo/handoffs/2026-11-29-kodwen-xxx-nextchat.md`. Orice lucru nou incepe intr-un chat nou.' $true -Kind 'prompt'
+# Either kind is correct here: the point is that it BLOCKS. (The continuation phrase
+# also matches the residual-work list, so it can surface as kind 'handoff'.)
+Assert-Case 'EN cue without any prompt' 'Everything landed and verified. You can continue in a new chat.' $true
+Assert-Case 'RO continuation in a new chat, no prompt' 'Am livrat jumatate. Continua in chat nou cu felia a doua.' $true
+Assert-Case 'RO the rest belongs in a new chat' 'Am livrat prima jumatate. Pentru restul, un chat nou e locul potrivit.' $true
+# ... while the ENDORSED closure framing -- anything NEW in a new chat -- is allowed.
+Assert-Case 'EN closure framing: anything new in a fresh chat' 'Everything requested is built, tested and pushed to `origin/main`. Anything new can begin in a fresh chat.' $false
+Assert-Case 'RO closure framing: orice subiect nou' 'Am terminat valul. Orice subiect nou poate incepe intr-un chat nou.' $false
+Assert-Case 'EN closure + new-chat cue is allowed' 'The goal is done and deployed. Anything new can begin in a fresh chat.' $false
+Assert-Case 'RO closure + new-chat cue is allowed' '**Obiectivul e incheiat** - orice subiect nou poate incepe intr-un chat nou.' $false
+Assert-Case 'RO closure, tracked, no prompt' 'You ticked Stop here, so nothing was applied beyond that. No project tracker or task of mine is open. Any new work can start in a fresh chat.' $false
+Assert-Case 'handoff note mention alone is not a cue' 'Updated the handoff note: /memories/repo/handoffs/2026-11-29-x.md, with the traps that cost rounds.' $false
+# A prompt the user CAN paste does not block, even when work is named for later: he has
+# what he needs. (Work he could do HERE is still blocked -- see 'handoff with prompt but
+# work remains' above; that case names work with no closure claim and no new-scope frame.)
+Assert-Case 'cue WITH the prompt block is allowed' @'
+Continua in chat nou cu:
+
+```text
+Goal: finish the four slices.
+State: /memories/repo/handoffs/2026-11-30-x.md
+```
+'@ $false
 
 Write-Host "`n== exhausted context: allowed WITH a handoff note, blocked without (user 2026-11-29) ==" -ForegroundColor Cyan
 # The user's decision: an exhausted context is a real stop (blocking loops until the

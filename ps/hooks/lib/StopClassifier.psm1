@@ -401,7 +401,32 @@ $script:StillWorking = @(
 # ending and the next-chat prompt is OPTIONAL -- the user does not want the
 # prompt block pushed when the agent itself recommends that nothing more should
 # be started for the goal (2026-11-29).
-$script:ClosureJudgement = '(?i)\b(?:nimic (?:altceva|de f[ăa]cut)|nu mai (?:e|este|r[ăa]m[âa]ne) (?:nimic|de)|gata pe (?:asta|acest)|totul (?:e|este) (?:gata|f[ăa]cut|terminat)|goal (?:is )?(?:done|complete)|everything (?:is )?done|nothing (?:else|more|left)|all done|nimic [îi]n lucru)\b'
+$script:ClosureJudgement = '(?i)\b(?:nimic (?:altceva|de f[ăa]cut)|nu mai (?:e|este|r[ăa]m[âa]ne) (?:nimic|de)|gata pe (?:asta|acest)|totul (?:e|este) (?:gata|f[ăa]cut|terminat)|goal (?:is )?(?:done|complete)|everything (?:is )?done|nothing (?:else|more|left)|all done|nimic [îi]n lucru|obiectivul\b[^\n]{0,25}\b(?:e|este)\b[^\n]{0,15}\b(?:[îi]ncheiat|incheiat|complet|gata)|scopul\b[^\n]{0,25}\b(?:e|este)\b[^\n]{0,15}\b(?:[îi]ncheiat|incheiat|atins)|no project tracker or task(?: of mine)? is open|nothing remains)\b'
+
+# The NEW-CHAT CUE, on its own (user 2026-11-30: "sessions say to continue in a new
+# chat but do not give me the prompt"). The discriminator is NOT mentioning a new
+# chat -- it is telling the user to CONTINUE THE SAME WORK there:
+#   BLOCK: "You can continue in a new chat."            (continuation, no prompt)
+#   ALLOW: "Anything new can begin in a fresh chat."    (the closure he asked for)
+# The four shapes below all require a continuation verb or a "the rest" framing, and
+# $NewScopeFraming excludes the endorsed "anything new / orice subiect nou" phrasing.
+$script:NewChatCue = @(
+    '(?i)\b(continua|continui|continue|resume|reia|relua|relu[ăa]m|pick (this |it )?up|treci|move|du-te)\b[^\n]{0,60}\b(new|fresh|separate|next|alt[ăa]?|nou|nou[ăa])\b[^\n]{0,25}\b(chat|conversation|session|sesiune|conversa[țt]ie)\b',
+    # Romanian puts the adjective AFTER the noun: "Continua in chat nou cu felia a doua."
+    '(?i)\b(continua|continui|continue|resume|reia|relua|relu[ăa]m|pick (this |it )?up|treci|move)\b[^\n]{0,60}\b(chat|conversa[țt]ie|sesiune|conversation|session)\b[^\n]{0,15}\b(nou|nou[ăa]|new|fresh|alt[ăa]?|separate)\b',
+    '(?i)\b(new|fresh|nou|nou[ăa])\b[^\n]{0,25}\b(chat|conversation|session|sesiune|conversa[țt]ie)\b[^\n]{0,60}\b(continua|continue|continui|resume|reia|restul|r[ăa]m[âa]ne|ramane|remaining|pick (this |it )?up)\b',
+    '(?i)\b(chat|conversa[țt]ie|sesiune)\b[^\n]{0,15}\b(nou|nou[ăa])\b[^\n]{0,60}\b(continua|continue|continui|resume|reia|restul|r[ăa]m[âa]ne|ramane|remaining)\b',
+    '(?i)\bpentru (ele|restul|asta|astea|acestea)\b[^.\n]{0,40}\bchat nou\b',
+    '(?i)\b(restul|ce a r[ăa]mas|remaining|the rest)\b[^.\n]{0,40}\b(chat|conversa[țt]ie|sesiune)\b[^.\n]{0,15}\b(nou|new|fresh|alt)\b'
+)
+
+# Anything framed as NEW scope is the closure the user endorsed, never a handoff cue.
+$script:NewScopeFraming = '(?i)\b(anything new|any new (work|thing|subject|scope)|orice (subiect|lucru|idee|sarcin[ăa]|munc[ăa]) nou|subiect nou)\b'
+
+# A prompt that exists only as a PATH. The user cannot paste a path, so this is the
+# complaint in its purest form (measured: an ending that saved the ready-to-paste
+# prompt verbatim into /memories/repo/handoffs/<x>.md and sent him to a new chat).
+$script:PromptAsPath = '(?i)\b(prompt(ul)?|the prompt|textul gata de lipit)\b[^\n]{0,60}\b(e |este )?(in|at|salvat|saved|verbatim|scris|written)\b[^\n]{0,40}(/memories/|handoff|\.md\b)'
 
 # ---------------------------------------------------------------------------
 # The context is exhausted. User decision 2026-11-29: this IS a real stop -- the
@@ -509,12 +534,27 @@ function Test-TurnEndsBadly {
     }
 
     if ($handoffTail -match $script:HandoffMention) {
-        if ($outstanding) {
+        $closure = [bool]($tail -match $script:ClosureJudgement)
+        if ($outstanding -and -not $closure) {
             return [pscustomobject]@{ Block = $true; Kind = 'handoff'; Pattern = 'handoff + still working' }
         }
-        # Nothing outstanding: a closure is allowed to end here. Do NOT return --
-        # a closure that is waiting on a job, asking in prose, or parking work
-        # still has to face the checks below.
+        # The user's complaint (2026-11-30): an ending that SENDS HIM to a new chat must
+        # either ship the ready-to-paste prompt or state plainly that the goal is done.
+        # A handoff-note PATH is not the prompt -- measured: an ending that saved the
+        # prompt verbatim into /memories/repo/handoffs/<x>.md and said "anything new
+        # starts in a new chat" left the user with nothing to paste.
+        $hasPrompt = [bool]($Text -match $script:HandoffPrompt)
+        $isNewChatCue = (Test-AnyPattern -Text $handoffTail -Patterns $script:NewChatCue) -and
+            -not ($handoffTail -match $script:NewScopeFraming)
+        # NOTE: a closure claim does NOT exempt this. Measured on the user's own Vitals
+        # ending: it said "Obiectivul ... e incheiat si verificat" AND "Pentru ele, un chat
+        # nou e locul potrivit" -- i.e. it claimed the goal done while sending the REMAINDER
+        # to another chat. That is exactly the message he complained about, so the only
+        # exemption is the endorsed NEW-SCOPE framing ("anything new"), applied above.
+        if (-not $hasPrompt -and ($isNewChatCue -or ($handoffTail -match $script:PromptAsPath))) {
+            return [pscustomobject]@{ Block = $true; Kind = 'prompt'; Pattern = 'new-chat cue without a prompt' }
+        }
+        # Nothing outstanding, or a genuine closure: the ending may stop here.
     }
 
     # Asking PROPERLY (the askQuestions tool) is not a bail-out -- but it does
@@ -553,7 +593,18 @@ function Test-TurnEndsBadly {
 
 function Get-StopBlockReason {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context')][string]$Kind)
+    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt')][string]$Kind)
+
+    if ($Kind -eq 'prompt') {
+        return "You told the user to continue in a NEW chat, but you did not give them the prompt " +
+        "to paste and you did not say the goal is complete. Both halves are required from you: " +
+        "either (a) say plainly, in one sentence, that the goal is done and that anything NEW can " +
+        "begin in a fresh chat -- no prompt block is needed then; or (b) if continuation really " +
+        "belongs in a new chat, ship the ready-to-paste prompt inline, as ONE fenced ```text block " +
+        "containing the goal, where the state lives by exact path, what is verified vs open, the " +
+        "Done means, and the constraints that must survive the reset. A path to a handoff note is " +
+        "NOT the prompt: the user cannot paste a path."
+    }
 
     if ($Kind -eq 'context') {
         return "Your context is exhausted -- that IS a legitimate stop, but only with something to " +
@@ -583,6 +634,9 @@ function Get-StopBlockReason {
         "others) plus a free-form LAST question 'anything else to add, correct, or that I have " +
         "misunderstood?' -- then apply whatever is ticked and finish. A prose list of what is " +
         "left, or a next-chat prompt for work you could do here, is not a closure. " +
+        "If you still tell the user to continue in a new chat, ship the ready-to-paste prompt " +
+        "inline (one fenced ```text block); a handoff-note PATH is not the prompt - he cannot " +
+        "paste a path (2026-11-30). " +
         "Your closing message hands off work that is STILL OUTSTANDING (a handoff note, " +
         "session memory, or a fresh/new chat) while the message itself still names things to do. " +
         "Do that work HERE, in this turn, instead of handing it off. The next-chat prompt is " +
@@ -646,6 +700,8 @@ function Get-StopSignals {
                          (Test-AnyPattern -Text $proseTail -Patterns $script:WaitPendingWork))
         Closure       = [bool]($proseTail -match $script:ClosureJudgement)
         ContextLimit  = [bool]($proseTail -match $script:ContextLimit)
+        NewChatCue    = [bool]($handoffTail -match $script:NewChatCue)
+        PromptAsPath  = [bool]($handoffTail -match $script:PromptAsPath)
         ProseTail     = $proseTail
         PatternCount  = @($script:StillWorking).Count
     }
