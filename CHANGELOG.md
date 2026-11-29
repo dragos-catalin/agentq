@@ -6,6 +6,21 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- The tracker registry gained its **consumer and its walk**. `tools/validate-registry.mjs` validates
+  every `.agentq/trackers.json` against `spec/tracker.schema.json`, which until now had no reader at
+  all - a schema nobody validates against always "passes". Its first real run rejected **4 of 38**
+  registries: `trackerRegistry` set `additionalProperties: false` while four repos (vitals, brivio,
+  agentq, gta-nexus) already carried a `$schema` self-reference, so the schema was corrected rather
+  than the repos. `track scan` reads `spec/machine-roots.json` (also orphaned) and walks one level
+  into each declared parent, then hands the roots to `tracker-lint.mjs --scan` - one index writer,
+  no second implementation. The walk accepts only visible main clones: `E:\gh` holds 143 children,
+  and without that filter the scan offered 164 candidates instead of 110, the 71 extra being
+  `.wt`/`.clones`/`.r5clone` aliases each reported as `mapping-missing-at-root` for a repo that was
+  already indexed. The validator **fails closed** on a JSON-Schema keyword it does not implement
+  (`anyOf` was added when a sibling extended the schema mid-slice), and its suite runs under BOTH
+  runners - listed by name in `vitest.config.ts`, the same dual-runner shim `tracker-lint.test.mjs`
+  uses - proven non-vacuous by four arms that must fail: an unexpected property, a missing required
+  key, an unmapped status token, and an unimplemented keyword.
 - **New suite `text encoding`** - registered in `run-all.ps1`, `install.ps1` and `gateSuites.agentq`, so it runs in
   every land's pre-gate - decodes every source file in the tree strictly as UTF-8 and fails on a run of two or more
   consecutive non-ASCII characters that contains the CP437 render of a UTF-8 lead byte. That is the shape a

@@ -54,8 +54,55 @@ repos where the fleet actually lives on `E:` — always name the repos.
 Two spellings, and only one of them is a flag list:
 
 - `--root <repo>` — **repeat it**, one repo per occurrence. This is the form to use.
-- `--scan <dir> <dir> …` — the directories are **positional**, not repeated flags; it is
-  a directory walk, so it is what a discovery script uses, not what a human uses.
+- `--scan <dir> <dir> …` — the directories are **positional**, not repeated flags, and each
+  one is a **repo ROOT**, not a parent to walk: the linter calls `scanRepo(dir)` on every
+  argument it is handed. Handing it `E:\gh` scans one directory (which holds no registry)
+  and indexes nothing. Enumerating the children is the caller's job — which is what
+  `agentq trackers scan` does (below).
+
+## The machine roots, and why `--scan --all` is not the answer
+
+`spec/machine-roots.json` names the directories whose **children** are the repos
+(`{"version":1,"parents":["E:\\gh","E:\\gh\\frontiers"]}`). `track scan` reads it and walks
+one level down, so the walk is declared once instead of typed per invocation:
+
+```powershell
+node E:\gh\agentq\tools\track.mjs scan            # reads spec/machine-roots.json
+node E:\gh\agentq\tools\track.mjs scan --roots <other.json>
+agentq trackers scan                              # the same thing through the verb
+```
+
+It does **not** reimplement the scan — it enumerates and calls `tracker-lint.mjs --scan`,
+so there is one index writer. Two filters keep the walk honest, both measured 2026-11-28:
+
+- a **hidden** child is machine tooling, not a repo (`E:\gh` holds `.wt`, `.clones`,
+  `.r5clone`, `.land`, `.copilot-tmp` …), and
+- a **linked worktree** (`.git` is a file) is a view of a repo already indexed under its
+  own root.
+
+Without those two filters the walk offered **164** candidates instead of **110** — and the
+71 extra cards were all `mapping-missing-at-root` for repos that were already in the index.
+
+## Validating a registry against the schema
+
+`spec/tracker.schema.json` is the contract; `tools/validate-registry.mjs` is its only
+consumer. A schema nobody validates against always "passes":
+
+```powershell
+node E:\gh\agentq\tools\validate-registry.mjs --root E:\gh\myrepo
+node E:\gh\agentq\tools\validate-registry.mjs --all --roots spec\machine-roots.json
+```
+
+Exit code = number of invalid registries. Two things are worth knowing:
+
+- the schema's **root** `$ref` is `#/$defs/trackerItem`, so the schema as a whole validates
+  one ITEM; a registry is `#/$defs/trackerRegistry` (`--def` overrides). "The schema is
+  valid" and "the registries are valid" are two different, separately provable statements.
+- the validator **fails closed** on a JSON-Schema keyword it does not implement: an unknown
+  keyword is a non-zero exit naming it, never a silent pass. That is how the `$schema` field
+  four repos already carried was found to be illegal under `additionalProperties: false`
+  (the schema now allows it), and how the sibling `anyOf` extension was caught the moment it
+  landed. Adding a keyword to the schema means teaching the validator in the same change.
 
 `onboard-tracker.mjs` in the same directory is the **writer** (it emits the registry from a
 CSV); `tracker-lint.mjs` is the **judge**. Run the writer, then run the judge and quote its
