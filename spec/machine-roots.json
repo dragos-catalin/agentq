@@ -1,4 +1,5 @@
 {
   "version": 1,
-  "parents": ["E:\\gh", "E:\\gh\\frontiers"]
+  "parents": ["E:\\gh", "E:\\gh\\frontiers"],
+  "repos": ["E:\\GitHub\\cursuri"]
 }

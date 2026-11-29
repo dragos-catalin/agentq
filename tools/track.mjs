@@ -965,7 +965,16 @@ const DEFAULT_ROOTS = join(dirname(fileURLToPath(import.meta.url)), "..", "spec"
 function readRoots(file) {
     const doc = JSON.parse(readFileSync(file, "utf8"));
     if (!Array.isArray(doc.parents)) throw new Error(`${file}: 'parents' must be an array`);
-    return doc.parents.map((p) => resolve(p));
+    // `repos` names an EXACT root, for a repo that lives outside every declared
+    // parent. A parent cannot be used for it: declaring E:\GitHub would walk its
+    // 55 children and add 54 "mapping-missing-at-root" cards for repos that carry
+    // no tracker (measured 2026-11-29: only cursuri has a registry there).
+    if (doc.repos !== undefined && !Array.isArray(doc.repos))
+        throw new Error(`${file}: 'repos' must be an array when present`);
+    return {
+        parents: doc.parents.map((p) => resolve(p)),
+        repos: (doc.repos || []).map((r) => resolve(r)),
+    };
 }
 
 // A machine root holds the repos as VISIBLE children that are MAIN clones. Two kinds of
@@ -983,6 +992,17 @@ function isRepoRoot(dir) {
     }
 }
 
+// A scanned root must ALSO carry a registry. A repo with no `.agentq/trackers.json`
+// has nothing to read, and a card for it is a permanent, unactionable failure that
+// makes `track status` exit non-zero for every consumer on the machine (measured
+// 2026-11-29: 71 such repos under E:\gh, so `track scan` wrote 111 roots where 40
+// have a tracker). Which repos are UNMAPPED is an onboarding question, answered by
+// listing directories - not a drift finding. The validator skips a candidate with
+// no registry for the same reason, so the two tools now agree on what a repo is.
+function isScannableRoot(dir) {
+    return isRepoRoot(dir) && existsSync(join(dir, ".agentq", "trackers.json"));
+}
+
 // Regenerate the merged cross-repo index from the declared machine roots. It does
 // NOT reimplement the scan: it enumerates the children of each parent and hands
 // them to tracker-lint's own `--scan`, so the file `agentq trackers` reads is the
@@ -993,28 +1013,33 @@ function cmdScan(flags) {
         console.error(`track: no machine roots at ${file}`);
         return 2;
     }
-    let parents;
+    let parents, repos;
     try {
-        parents = readRoots(file);
+        ({ parents, repos } = readRoots(file));
     } catch (e) {
         console.error(`track: ${e.message}`);
         return 2;
     }
-    const dirs = [];
+    // A named root is taken as given - it is the caller saying "this repo, here" -
+    // exactly as `--scan <dir>` takes a directory. A parent, by contrast, is
+    // walked: only its scannable children are adopted.
+    const dirs = new Set(repos.filter(isScannableRoot));
     for (const parent of parents) {
         // A parent may BE a repo, or hold repos as children (E:\gh\frontiers).
-        if (isRepoRoot(parent)) dirs.push(parent);
+        if (isScannableRoot(parent)) dirs.add(parent);
         try {
             for (const e of readdirSync(parent, { withFileTypes: true })) {
                 if (!e.isDirectory()) continue;
                 const dir = resolve(join(parent, e.name));
-                if (isRepoRoot(dir)) dirs.push(dir);
+                if (isScannableRoot(dir)) dirs.add(dir);
             }
         } catch {
             console.error(`track scan: cannot read ${parent} (skipped)`);
         }
     }
-    console.error(`track scan: ${dirs.length} candidate root(s) from ${parents.length} parent(s) in ${file}`);
+    console.error(
+        `track scan: ${dirs.size} root(s) with a registry, from ${parents.length} parent(s) and ${repos.length} named root(s) in ${file}`,
+    );
     const argv = ["--scan", ...dirs];
     if (flags.json) argv.push("--json");
     return lintMain(argv);

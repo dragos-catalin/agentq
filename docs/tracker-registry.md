@@ -66,6 +66,16 @@ Two spellings, and only one of them is a flag list:
 (`{"version":1,"parents":["E:\\gh","E:\\gh\\frontiers"]}`). `track scan` reads it and walks
 one level down, so the walk is declared once instead of typed per invocation:
 
+A repo that lives outside every declared parent is named exactly, in `repos`
+(`{"repos":["E:\\GitHub\\cursuri"]}`). Do not widen `parents` for it: a parent says "the
+repos live here", and `E:\GitHub` is a scratch directory of 55 old clones where exactly
+one carries a registry — measured 2026-11-29. Naming the repo keeps the declaration true.
+
+A child is adopted only when it carries a registry. A repo with no `.agentq/trackers.json`
+has nothing to read, so a card for it is a permanent, unactionable failure that makes
+`track status` exit non-zero for every consumer — measured the same day, an earlier
+`track scan` wrote **111** roots where **40** have a tracker and `status` exited 71.
+
 ```powershell
 node E:\gh\agentq\tools\track.mjs scan            # reads spec/machine-roots.json
 node E:\gh\agentq\tools\track.mjs scan --roots <other.json>

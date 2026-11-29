@@ -58,7 +58,18 @@ const ASSERTIONS = new Set([
     "oneOf",
     "allOf",
 ]);
-const META = new Set(["$schema", "$id", "$comment", "title", "description", "default", "examples", "deprecated", "$defs", "definitions"]);
+const META = new Set([
+    "$schema",
+    "$id",
+    "$comment",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "deprecated",
+    "$defs",
+    "definitions",
+]);
 
 function typeOf(v) {
     if (v === null) return "null";
@@ -89,7 +100,8 @@ function resolveRef(root, ref) {
     let node = root;
     for (const rawTok of ref.slice(2).split("/")) {
         const tok = rawTok.replace(/~1/g, "/").replace(/~0/g, "~");
-        if (node === null || typeof node !== "object" || !(tok in node)) throw new Error(`$ref '${ref}' does not resolve`);
+        if (node === null || typeof node !== "object" || !(tok in node))
+            throw new Error(`$ref '${ref}' does not resolve`);
         node = node[tok];
     }
     return node;
@@ -107,7 +119,9 @@ function validate(root, schema, value, path, errors) {
     }
     for (const key of Object.keys(schema)) {
         if (!ASSERTIONS.has(key) && !META.has(key)) {
-            throw new Error(`validator does not implement keyword '${key}' (at ${path || "$"}); teach validate-registry.mjs before relying on this schema`);
+            throw new Error(
+                `validator does not implement keyword '${key}' (at ${path || "$"}); teach validate-registry.mjs before relying on this schema`,
+            );
         }
     }
 
@@ -153,7 +167,9 @@ function validate(root, schema, value, path, errors) {
         }
     }
     if ("const" in schema && value !== schema.const) {
-        errors.push(`${path || "$"}: expected the constant ${JSON.stringify(schema.const)}, got ${JSON.stringify(value)}`);
+        errors.push(
+            `${path || "$"}: expected the constant ${JSON.stringify(schema.const)}, got ${JSON.stringify(value)}`,
+        );
     }
     if ("enum" in schema && !schema.enum.some((e) => e === value)) {
         errors.push(`${path || "$"}: ${JSON.stringify(value)} is not one of ${JSON.stringify(schema.enum)}`);
@@ -163,14 +179,19 @@ function validate(root, schema, value, path, errors) {
         if (Number.isNaN(Date.parse(value))) errors.push(`${path || "$"}: '${value}' is not an ISO date-time`);
     }
     if (typeof value === "string") {
-        if ("minLength" in schema && value.length < schema.minLength) errors.push(`${path || "$"}: shorter than minLength ${schema.minLength}`);
-        if ("maxLength" in schema && value.length > schema.maxLength) errors.push(`${path || "$"}: longer than maxLength ${schema.maxLength}`);
-        if ("pattern" in schema && !new RegExp(schema.pattern).test(value)) errors.push(`${path || "$"}: '${value}' does not match /${schema.pattern}/`);
+        if ("minLength" in schema && value.length < schema.minLength)
+            errors.push(`${path || "$"}: shorter than minLength ${schema.minLength}`);
+        if ("maxLength" in schema && value.length > schema.maxLength)
+            errors.push(`${path || "$"}: longer than maxLength ${schema.maxLength}`);
+        if ("pattern" in schema && !new RegExp(schema.pattern).test(value))
+            errors.push(`${path || "$"}: '${value}' does not match /${schema.pattern}/`);
     }
 
     if (Array.isArray(value)) {
-        if ("minItems" in schema && value.length < schema.minItems) errors.push(`${path || "$"}: fewer than minItems ${schema.minItems}`);
-        if ("maxItems" in schema && value.length > schema.maxItems) errors.push(`${path || "$"}: more than maxItems ${schema.maxItems}`);
+        if ("minItems" in schema && value.length < schema.minItems)
+            errors.push(`${path || "$"}: fewer than minItems ${schema.minItems}`);
+        if ("maxItems" in schema && value.length > schema.maxItems)
+            errors.push(`${path || "$"}: more than maxItems ${schema.maxItems}`);
         if ("items" in schema) value.forEach((v, i) => validate(root, schema.items, v, `${path}[${i}]`, errors));
     }
 
@@ -192,7 +213,8 @@ function validate(root, schema, value, path, errors) {
         // additionalProperties as a SCHEMA applies to the props not named in `properties`.
         if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
             for (const k of Object.keys(value)) {
-                if (!(k in props)) validate(root, schema.additionalProperties, value[k], path ? `${path}.${k}` : k, errors);
+                if (!(k in props))
+                    validate(root, schema.additionalProperties, value[k], path ? `${path}.${k}` : k, errors);
             }
         }
     }
@@ -213,7 +235,15 @@ function childDirs(parent) {
 }
 
 function parseArgs(argv) {
-    const out = { root: process.cwd(), def: "trackerRegistry", json: false, all: false, dirs: [], rootsFile: null, schema: DEFAULT_SCHEMA };
+    const out = {
+        root: process.cwd(),
+        def: "trackerRegistry",
+        json: false,
+        all: false,
+        dirs: [],
+        rootsFile: null,
+        schema: DEFAULT_SCHEMA,
+    };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
         if (a === "--root") out.root = resolve(argv[++i]);
@@ -243,7 +273,10 @@ export function main(argv, io = console) {
         if (roots.length === 0) {
             const file = args.rootsFile || DEFAULT_ROOTS;
             const doc = JSON.parse(readFileSync(file, "utf8"));
-            roots = (doc.parents || []).map((p) => resolve(p));
+            // `repos` names exact roots outside every declared parent (a repo under
+            // E:\GitHub, where the other 54 children carry no registry); a parent
+            // cannot stand in for it without walking all of them.
+            roots = [...(doc.parents || []).map((p) => resolve(p)), ...(doc.repos || []).map((r) => resolve(r))];
         }
         for (const parent of roots) {
             // The parent may BE a repo, or hold repos as children (the usual case).
@@ -270,7 +303,13 @@ export function main(argv, io = console) {
 
     const bad = results.filter((r) => !r.ok);
     if (args.json) {
-        io.log(JSON.stringify({ schema: args.schema, def: args.def, checked: results.length, invalid: bad.length, results }, null, 2));
+        io.log(
+            JSON.stringify(
+                { schema: args.schema, def: args.def, checked: results.length, invalid: bad.length, results },
+                null,
+                2,
+            ),
+        );
     } else {
         io.log(`validate-registry: ${results.length} registry(ies) against #/$defs/${args.def}`);
         for (const r of results) {
@@ -278,7 +317,9 @@ export function main(argv, io = console) {
             io.log(`  INVALID ${r.repo}:`);
             for (const e of r.errors) io.log(`    ${e}`);
         }
-        io.log(bad.length === 0 ? `OK: every registry matches the schema` : `FAIL: ${bad.length} invalid registry(ies)`);
+        io.log(
+            bad.length === 0 ? `OK: every registry matches the schema` : `FAIL: ${bad.length} invalid registry(ies)`,
+        );
     }
     return Math.min(bad.length, 255);
 }

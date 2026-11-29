@@ -17,7 +17,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { tmpdir } from "node:os";
 
 const TOOL = join(dirname(import.meta.filename), "track.mjs");
@@ -347,5 +347,79 @@ test("drift exits non-zero on a stale index and 0 when the definition agrees", (
     } finally {
         rmSync(s, { recursive: true, force: true });
         rmSync(repo, { recursive: true, force: true });
+    }
+});
+
+// Non-vacuous proof for the `repos` key of spec/machine-roots.json: drop the
+// `new Set(repos)` seed from cmdScan and the named root is absent from the index,
+// so this fails with only the walked child present. Treat `repos` as parents
+// instead (walk their children) and the sibling appears, so the deepEqual fails
+// the other way - which is exactly the 54-card pollution naming a root avoids,
+// and why the sibling below carries a real registry: without one it is never
+// indexed however it is reached, so it could not tell the two apart.
+test("a named root outside every parent is scanned, and its siblings are not", () => {
+    const s = makeState();
+    const parentDir = makeState();
+    const elsewhere = makeState();
+    try {
+        const makeRepo = (dir) => {
+            // `.git` as a DIRECTORY: that is what makes a child eligible for the
+            // walk at all, so without it this test could not tell a walk from a
+            // named root.
+            mkdirSync(join(dir, ".git"), { recursive: true });
+            mkdirSync(join(dir, ".agentq"), { recursive: true });
+            writeFileSync(
+                join(dir, ".agentq", "trackers.json"),
+                JSON.stringify({
+                    version: 1,
+                    repo: "fx",
+                    trackers: [
+                        {
+                            id: "t",
+                            file: "t.csv",
+                            format: "csv",
+                            columns: { id: "id", title: "title", status: "status" },
+                            status: { map: { todo: "todo" } },
+                        },
+                    ],
+                }),
+                "utf8",
+            );
+            writeFileSync(join(dir, "t.csv"), "id,title,status\nA-1,one,todo\n", "utf8");
+            return dir;
+        };
+        makeRepo(join(parentDir, "inparent"));
+        const outside = makeRepo(join(elsewhere, "outside"));
+        // A sibling of the NAMED root, with a registry of its own. It must not be
+        // reached: naming a repo is not declaring its parent.
+        makeRepo(join(elsewhere, "noise"));
+        // A repo-root child with NO registry: nothing to read, so the walk must not
+        // adopt it. Its absence is what keeps `track status` exit 0 on this machine,
+        // where 71 repo roots under E:\gh have no mapping.
+        mkdirSync(join(parentDir, "nomapping", ".git"), { recursive: true });
+        const roots = join(s, "roots.json");
+        writeFileSync(roots, JSON.stringify({ version: 1, parents: [parentDir], repos: [outside] }), "utf8");
+
+        const r = run(s, "scan", "--roots", roots, "--json");
+        assert.equal(r.code, 0, r.stderr + r.stdout);
+        const names = JSON.parse(r.stdout)
+            .repos.map((x) => basename(x.root))
+            .sort();
+        assert.deepEqual(names, ["inparent", "outside"], `got ${names.join(", ")}`);
+
+        // The other direction, so the assertion above cannot pass by accident: a
+        // PARENT does adopt its children (declaring `elsewhere` pulls in both),
+        // which is exactly why `noise` has to be excluded by naming rather than
+        // by hoping it is not a repo.
+        const asParent = join(s, "roots-as-parent.json");
+        writeFileSync(asParent, JSON.stringify({ version: 1, parents: [parentDir, elsewhere], repos: [] }), "utf8");
+        const r2 = run(s, "scan", "--roots", asParent, "--json");
+        assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+        const walked = JSON.parse(r2.stdout)
+            .repos.map((x) => basename(x.root))
+            .sort();
+        assert.deepEqual(walked, ["inparent", "noise", "outside"], `got ${walked.join(", ")}`);
+    } finally {
+        for (const d of [s, parentDir, elsewhere]) rmSync(d, { recursive: true, force: true });
     }
 });
