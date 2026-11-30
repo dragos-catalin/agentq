@@ -1168,6 +1168,14 @@ function Get-SlotReuse([string]$repoName, [string]$role, [string]$slot) {
 function Test-SlotShareRefusal([string]$repoName, [string]$role, [switch]$PerRepo) {
   $fs = Get-FairShare
   if (-not (Get-Variable -Name SlotShareSaid -Scope Script -ErrorAction SilentlyContinue)) { $script:SlotShareSaid = $false }
+  # The land PRE-GATE is machinery, not a worker slot (2026-11-30). Fair share exists to stop ONE window
+  # taking the pool from the others; refusing the pre-gate does the opposite - it makes that window's land run
+  # its whole 5-40 min gate inside the cap-1 land lock, so EVERY other agent waits longer. It is bounded by
+  # construction (one slot per repo, released by Release-PregateSlot when the gate ends, and stamped with a
+  # deadline so a killed land cannot leak it - landPregateLeaseMin), so it is exempt from the session share.
+  # Measured 7 days: 39 of 349 `land-pregate-skipped` were exactly this refusal (lease exit 3, "my session is
+  # at its slot share").
+  if ($role -eq 'pregate') { return $null }
   # NOTE the $cap local: the literal call below is pinned by test-agentq-slotshare.ps1 (A9), that IS the shape.
   $cap = [int](Get-TaskSlotBudget).cap
   # D6: ONE read of the all-repos view for the chat-id derivation and the "mine" list below, each lease
