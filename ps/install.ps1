@@ -47,6 +47,9 @@ $map = [ordered]@{
   'hooks\deploy-clean.ps1' = 'hooks\deploy-clean.ps1'; 'hooks\run-build.ps1' = 'hooks\run-build.ps1'; 'hooks\guard-tooluse.ps1' = 'hooks\guard-tooluse.ps1'; 'hooks\guard-dev-vm.ps1' = 'hooks\guard-dev-vm.ps1'; 'tests\test-dev-vm-guard.ps1' = 'hooks\test-dev-vm-guard.ps1'
   'tests\test-agentq.ps1' = 'bin\test-agentq.ps1'; 'tests\test-agentq-v2.ps1' = 'bin\test-agentq-v2.ps1'; 'tests\test-agentq-v3.ps1' = 'bin\test-agentq-v3.ps1'
   'tests\test-worktree-v2.ps1' = 'hooks\test-worktree-v2.ps1'; 'tests\test-guard-v2.ps1' = 'hooks\test-guard-v2.ps1'
+  # 2026-11-29: deploy-clean + the release-slot lease's -Exclusive half, installed with worktree v2 (it
+  # reads ps\hooks\deploy-clean.ps1), so the INSTALLED gate can run what run-all.ps1 registers.
+  'tests\test-release-slot-exclusive.ps1' = 'hooks\test-release-slot-exclusive.ps1'
   # 2026-11-25: a formatter may never run with its own DEFAULT config over a repo that has no config
   'tests\test-guard-format.ps1' = 'hooks\test-guard-format.ps1'
   # 2026-11-26: registered in run-all.ps1 in the same slice - a suite that is mapped but unregistered (or the
@@ -155,6 +158,9 @@ $map = [ordered]@{
   # the run-all.ps1 entry in this same commit - 'install wiring' pins the two.
   'tests\test-agentq-orphan-broken-slot.ps1' = 'bin\test-agentq-orphan-broken-slot.ps1'
   'tests\test-agentq-admission.ps1' = 'bin\test-agentq-admission.ps1'; 'tests\test-status-readonly.ps1' = 'bin\test-status-readonly.ps1'
+  # 2026-11-30: session identity - a session key must never be a bare PID (paired with the run-all.ps1
+  # entry in the same change; 'install wiring' pins the two together).
+  'tests\test-session-key.ps1' = 'bin\test-session-key.ps1'
   # 2026-11-29: the journal-`ts` guard suite - paired with the run-all.ps1 entry in the same change
   # ('install wiring' pins the two: a suite the installed gate cannot run must be impossible).
   'tests\test-agentq-journal-ts.ps1' = 'bin\test-agentq-journal-ts.ps1'

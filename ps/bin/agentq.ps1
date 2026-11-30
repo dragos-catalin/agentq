@@ -156,6 +156,12 @@ $Capacity = 1; $TimeoutMin = 60; $StaleMin = 10; $Last = 30; $Hours = 12; $MinFr
 $MinFreeGBGiven = $false
 $All = $false; $NoPush = $false; $NoWait = $false; $Json = $false; $CapacityGiven = $false
 $StaleOnly = $false; $IdleHours = [double]0; $Reclaim = $false; $Track = $false
+# -Exclusive (2026-11-29): the caller must OWN the worktree it leases - no D5 reuse of a slot this
+# session already holds, and no take-over of a slot whose holder is still ALIVE (idle is not gone).
+# deploy-clean passes it: two deploy TARGETS of one repo carry separate tickets (deploy:auth, deploy:pay)
+# but lease the SAME release worktree, so a REUSED slot reset to the second deploy's sha killed the
+# first with `Deploy refused: checkout is not at <sha> (DEPLOY_SHA)`.
+$Exclusive = $false
 # timings: a flag this dispatcher does not type itself is forwarded verbatim to agentq-timings.ps1, so a
 # knob that module already supports (-LogDir, -Top, -AllSlots, -WorktreeRoot, -NoLastGreen) is reachable
 # from `agentq timings` without a second edit here. `-Root` is deliberately NOT one of them: that name is
@@ -281,6 +287,7 @@ while ($i -lt $argv.Count) {
     'stale-only' { $StaleOnly = $true }
     'idle-hours' { $IdleHours = [double](& $next) }
     'reclaim' { $Reclaim = $true }
+    'exclusive' { $Exclusive = $true }
     'track' { $Track = $true }
     'slot' { $Slot = & $next }
     'role' { $Role = & $next }
@@ -556,6 +563,10 @@ function ParseUtcOrNull($s) { $t = ParseUtc $s; if ($t.Year -eq 1 -and $t.Month 
 # Walk up to the first agent host; a plain terminal keeps the old answer (the interactive parent shell).
 $script:AgentHostNames = @('copilot', 'claude', 'codex', 'Code', 'Code - Insiders', 'cursor', 'windsurf', 'copilotapphost')
 $script:AgentHostPidCache = $null
+# Set when the ancestor walk found no agent host (see Get-AgentHostPid): journalled ONCE per process,
+# after the journal helper exists, so an unstable session is visible in the coordination record.
+$script:SessionUnstable = $false
+$script:SessionUnstableLogged = $false
 function Get-AgentHostPid {
   if ($null -ne $script:AgentHostPidCache) { return $script:AgentHostPidCache }
   $parent = 0
@@ -567,8 +578,26 @@ function Get-AgentHostPid {
       $p = $p.Parent
     }
   } catch {}
-  $script:AgentHostPidCache = $(if ($parent) { $parent } else { $PID })
+  # 2026-11-30 (identity program): NO recognised agent host in the ancestor chain -- the old fallback
+  # returned the DIRECT PARENT pid, i.e. a throw-away shell, so the session became `term-<that pid>` and
+  # EVERY call from such a process invented a NEW session. Measured live before this fix:
+  # coord/agents/term-184624.json had shellPid == its own session number, and a scheduled task minted
+  # term-137708. The cost is not cosmetic: a lease, its notices and its fair-share charge end up under an
+  # id nobody can find again, and `unlease`/`recover` refuse with "do not write into another session's
+  # slot". The key is now SELF-DESCRIBING and stable for the life of this process, and the first
+  # occurrence is journalled once (`session-unstable`, see the note below the journal helper) so the shape
+  # is visible instead of silently distinct.
+  $script:SessionUnstable = $true
+  $script:AgentHostPidCache = Get-UnstableSessionToken
   $script:AgentHostPidCache
+}
+# 'nostable-<pid>-<procStart>' -- grep for `nostable-` and every session of this kind is visible at once.
+# The process start time is what makes it STABLE across calls from one process (a bare pid is not enough:
+# pids are recycled, and the same process must keep one identity for its whole life).
+function Get-UnstableSessionToken {
+  $start = 0
+  try { $start = [int]([DateTimeOffset](Get-Process -Id $PID).StartTime).ToUnixTimeSeconds() } catch { $start = 0 }
+  "nostable-$PID-$start"
 }
 function Get-SessionId {
   # COPILOT_AGENT_SESSION_ID: the Copilot CLI/app session (stable across tool calls and CLI restarts).
@@ -3161,6 +3190,14 @@ function Register-Agent {
 }
 if (-not $script:ReadOnly -and $Verb.ToLowerInvariant() -notin 'since', 'help', 'prune', 'probe', 'slo', 'sweep', 'eval', 'feedback', 'who') { Register-Agent }
 
+# One journal line per process when the session key had to fall back to a process-scoped token
+# (identity program, 2026-11-30). It sits HERE, not inside the identity function: that runs before
+# Write-Journal is defined, and a coordination record that cannot be written is not a record.
+if ($script:SessionUnstable -and -not $script:SessionUnstableLogged) {
+  $script:SessionUnstableLogged = $true
+  Write-Journal @{ event = 'session-unstable'; resource = "session:$Session"; session = $Session; reason = 'no agent host found in the ancestor chain; this session key is process-scoped (nostable-<pid>-<start>) and must not be treated as a stable identity' }
+}
+
 # ---- help: ONE source of truth for discovery ------------------------------------------------
 # Every verb in the switch below MUST have an entry here (tests/test-agentq-help.ps1 asserts it by
 # parsing both from this file). `agentq help` is the index an agent reads in one step; `agentq help
@@ -3191,7 +3228,7 @@ $script:AqHelp = [ordered]@{
   'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry' }
   'mark' = @{ g = 'Marks'; u = 'mark -Resource R -State frozen|blocked|clear -Reason "..."'; d = 'freeze/block a resource: run and acquire refuse it and print the reason'; e = 'agentq mark -Resource deploy:codai:gateway -State frozen -Reason "incident: 500s since 08:12Z"' }
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)' }
-  'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
+  'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
   'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)' }
   'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force' }
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)' }

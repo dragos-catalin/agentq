@@ -47,6 +47,10 @@ $suites = [ordered]@{
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land changelog' = @('-File', (Join-Path $PSScriptRoot 'test-land-changelog.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'worktree v2'    = @('-File', (Join-Path $PSScriptRoot 'test-worktree-v2.ps1'), '-Bin', $bin, '-Hooks', $hooks)
+  # 2026-11-29: the release slot is ONE worktree shared by every deploy TARGET of a repo (their
+  # deploy:<repo>:<target> tickets do not exclude each other), so lease -Role release -Exclusive is what
+  # keeps a second deploy from reusing (and resetting) the slot its sibling is running in.
+  'release slot exclusive' = @('-File', (Join-Path $PSScriptRoot 'test-release-slot-exclusive.ps1'), '-Bin', $bin, '-Hooks', $hooks)
   'repo-migrate'   = @('-File', (Join-Path $PSScriptRoot 'test-repo-migrate.ps1'), '-Tool', (Join-Path $bin 'repo-migrate.ps1'))
   'guard'          = @('-File', (Join-Path $PSScriptRoot 'test-guard-v2.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
@@ -216,6 +220,10 @@ $suites = [ordered]@{
   'land install'   = @('-File', (Join-Path $PSScriptRoot 'test-land-install.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'admission'       = @('-File', (Join-Path $PSScriptRoot 'test-agentq-admission.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'status readonly' = @('-File', (Join-Path $PSScriptRoot 'test-status-readonly.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # Session identity (2026-11-30): a session key must never be a bare PID. Measured live before this:
+  # agents/term-184624.json had shellPid == session and a scheduled task minted term-137708, so every call
+  # from a host-less process invented a NEW session (lease, notices and fair-share charged to a ghost).
+  'session key'     = @('-File', (Join-Path $PSScriptRoot 'test-session-key.ps1'))
     # 2026-11-29: ONE malformed journal `ts` (a janitor stash stamp) made ParseUtc throw inside
     # Read-Journal and took `status`/`since`/`bump` down fleet-wide. The suite pins the reader guard
     # (skip a bad ts), the writer guard (non-ISO ts -> `stamp` + ISO `ts`) and the janitor field rename.
