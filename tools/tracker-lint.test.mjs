@@ -440,3 +440,94 @@ test("--all refreshes what is indexed, adopts a newly mapped sibling, and does n
         "a card that only explains a missing mapping must not be inherited by --all",
     );
 });
+
+// ---- ledgers (.agentq/ledgers.json) ---------------------------------------
+//
+// A repo may declare append-only ledgers beside (or instead of) a CSV/Markdown
+// tracker. The scan folds each `*.ledger.jsonl` into the index entry with the
+// SAME readLedger + fold engine the writer uses, so the index and a fresh fold
+// cannot disagree. Non-vacuous proof: make scanLedgers return [] unconditionally
+// and the three tests below fail (no ledgers array / wrong countsByStatus).
+
+// A real ULID shape (Crockford base32, no I/L/O/U): readLedger rejects a record
+// whose id is not one, and the fold sorts by it, so a fake id would test nothing.
+const ULID_A = "01JQ8Z3M5W7T0P2QD8N6R4VAHB";
+const ULID_B = "01JQ8Z3M5W7T0P2QD8N6R4VAHC";
+const ULID_C = "01JQ8Z3M5W7T0P2QD8N6R4VAHD";
+
+function rec(id, op, key, set) {
+    return JSON.stringify({ v: 1, id, ts: "2026-11-30T12:00:00.000Z", by: "test", op, key, ...(set ? { set } : {}) });
+}
+
+// Declare ONE ledger in `.agentq/ledgers.json` and write its records.
+function writeLedger(repo, def, lines) {
+    mkdirSync(join(repo, ".agentq"), { recursive: true });
+    writeFileSync(
+        join(repo, ".agentq", "ledgers.json"),
+        JSON.stringify({ version: 1, ledgers: [def] }, null, 2),
+        "utf8",
+    );
+    const file = join(repo, def.path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+    return repo;
+}
+
+test("folds a ledger into the repo index entry when there is no tracker mapping", () => {
+    const repo = makeRepo();
+    writeLedger(repo, { id: "lg", kind: "tracker", path: "docs/FX.ledger.jsonl" }, [
+        rec(ULID_A, "add", "FX-1", { title: "one", status: "todo", group: "G" }),
+        rec(ULID_B, "add", "FX-2", { title: "two", status: "todo" }),
+        rec(ULID_C, "close", "FX-1"),
+    ]);
+    const r = run("--root", repo, "--json");
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const entry = JSON.parse(r.stdout);
+    assert.equal(entry.trackers.length, 0, "there is no CSV tracker here");
+    assert.ok(Array.isArray(entry.ledgers), "the entry carries a ledgers array");
+    assert.equal(entry.ledgers.length, 1);
+    const led = entry.ledgers[0];
+    assert.equal(led.id, "lg");
+    assert.equal(led.kind, "tracker");
+    assert.equal(led.path, "docs/FX.ledger.jsonl");
+    assert.deepEqual(led.countsByStatus, { done: 1, todo: 1 });
+    const byKey = Object.fromEntries(led.items.map((i) => [i.key, i]));
+    assert.equal(byKey["FX-1"].status, "done", "the close record folds into the last state");
+    assert.equal(byKey["FX-2"].status, "todo");
+    assert.deepEqual(led.findings, [], "a clean ledger has no findings");
+});
+
+test("folds ledgers beside a CSV tracker and leaves the trackers array unchanged", () => {
+    const repo = writeRepo(makeRepo(), "id,title,status\nA-1,one,done\n", { done: "done" });
+    writeLedger(repo, { id: "lg", kind: "handoff", path: "handoff.jsonl" }, [
+        rec(ULID_A, "add", "H-1", { title: "hand off", status: "todo" }),
+    ]);
+    const r = run("--root", repo, "--json");
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const entry = JSON.parse(r.stdout);
+    // The CSV tracker is untouched: same single tracker, same single item.
+    assert.equal(entry.trackers.length, 1);
+    assert.equal(entry.trackers[0].items.length, 1);
+    assert.equal(entry.trackers[0].items[0].id, "A-1");
+    // The ledger rides beside it in the same entry.
+    assert.equal(entry.ledgers.length, 1);
+    assert.equal(entry.ledgers[0].kind, "handoff");
+    assert.deepEqual(entry.ledgers[0].countsByStatus, { todo: 1 });
+    assert.equal(entry.ledgers[0].items[0].key, "H-1");
+});
+
+test("a torn ledger line is a reported finding, never a silent drop", () => {
+    const repo = makeRepo();
+    writeLedger(repo, { id: "lg", kind: "memory", path: "m.jsonl" }, [
+        rec(ULID_A, "add", "M-1", { status: "todo" }),
+        "{ this is not a record }",
+    ]);
+    const r = run("--root", repo, "--json");
+    // A ledger finding does not leak into the tracker drift (which keeps its
+    // shape), so the exit code stays 0; the finding lives on the ledger entry.
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    const entry = JSON.parse(r.stdout);
+    assert.equal(entry.ledgers[0].items.length, 1, "the good line still folds");
+    assert.equal(entry.ledgers[0].findings.length, 1);
+    assert.equal(entry.ledgers[0].findings[0].kind, "malformed");
+});

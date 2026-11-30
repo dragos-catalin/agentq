@@ -49,6 +49,11 @@ import { homedir } from "node:os";
 // from here in turn - an intentional, benign cycle: both are function
 // declarations, so each binding is initialised before either module body runs.
 import { rootIssueFor } from "./track.mjs";
+// The ledger engine is reused, never re-implemented: the SAME readLedger + fold
+// the writer folds a `*.ledger.jsonl` with turn records into items here, so the
+// index cannot disagree with the fold. Resolved from the @codwen/standard
+// checkout beside this repo - the same hard path tools/ledger.mjs already uses.
+import { readLedger, fold, loadRegistry as loadLedgerRegistry, ledgerFile } from "../../standard/src/ledger.mjs";
 
 const CANONICAL = ["todo", "in-progress", "blocked", "review", "done", "dropped", "deferred"];
 const REQUIRED = ["id", "title", "status"];
@@ -658,16 +663,46 @@ function gitInfo(root) {
     }
 }
 
+// Fold every ledger a repo declares in `.agentq/ledgers.json` into items, using
+// the ONE engine the writer folds with (readLedger + fold), so a reader cannot
+// derive a different state. Read ALONGSIDE the CSV/Markdown trackers, never
+// instead of them: both arrays ride the same index entry. A repo with no ledger
+// registry yields an empty list - most repos still carry only a tracker file.
+function scanLedgers(root) {
+    const ledgers = [];
+    for (const def of loadLedgerRegistry(root).ledgers || []) {
+        const { records, findings: readFindings } = readLedger(ledgerFile(root, def));
+        const { items, findings: foldFindings } = fold(records);
+        const countsByStatus = {};
+        for (const it of items) countsByStatus[it.status] = (countsByStatus[it.status] || 0) + 1;
+        // A torn write or a hand edit is REPORTED here, never silently dropped
+        // (the engine's own contract). It stays on the ledger entry: `drift` is
+        // the CSV/Markdown tracker contract and keeps its shape.
+        ledgers.push({
+            id: def.id,
+            kind: def.kind,
+            path: def.path,
+            countsByStatus,
+            items,
+            findings: [...readFindings, ...foldFindings],
+        });
+    }
+    return ledgers;
+}
+
 // Exported so track.mjs can reuse the EXACT drift computation (not a fork of it)
 // to tell whether a repo's definition agrees with the index it wrote.
 export function scanRepo(root) {
     const { registry } = loadRegistry(root);
+    const ledgers = scanLedgers(root);
+    // A repo participates when it declares a tracker mapping OR a ledger: the
+    // ledger did not replace the CSV/Markdown path, so the two are read together.
+    if (!registry && ledgers.length === 0) return null;
     const repo = registry?.repo || basename(root);
-    if (!registry) return null;
     const allIds = new Set();
     const trackers = [];
     const drift = [];
-    for (const def of registry.trackers) {
+    for (const def of registry?.trackers || []) {
         const { items, drift: d, coverage } = readTrackerFile(root, def);
         items.forEach((it) => allIds.add(it.id));
         drift.push(...d);
@@ -675,11 +710,20 @@ export function scanRepo(root) {
         for (const it of items) countsByStatus[it.status] = (countsByStatus[it.status] || 0) + 1;
         trackers.push({ id: def.id, file: def.file, countsByStatus, coverage, items });
     }
-    drift.push(...narrativeDrift(root, registry, allIds));
+    if (registry) drift.push(...narrativeDrift(root, registry, allIds));
     // rootIssue is written here too, so every indexed entry carries the same
-    // health evidence a `track status` reads (always null here: a repo without a
-    // mapping never reaches this function).
-    return { repo, root, git: gitInfo(root), rootIssue: rootIssueFor(root), trackers, drift };
+    // health evidence a `track status` reads: a tracker registry means
+    // `.agentq/trackers.json` exists (no issue), and a repo indexed only by a
+    // ledger is not the "mapping missing at root" case.
+    return {
+        repo,
+        root,
+        git: gitInfo(root),
+        rootIssue: registry ? rootIssueFor(root) : null,
+        trackers,
+        ledgers,
+        drift,
+    };
 }
 
 // The CLI entrypoint, callable from a test or from another tool. It RETURNS the
@@ -691,7 +735,7 @@ export function main(argv) {
     if (!args.scan) {
         const entry = scanRepo(args.root);
         if (!entry) {
-            console.error(`no .agentq/trackers.json under ${args.root}`);
+            console.error(`no .agentq/trackers.json or .agentq/ledgers.json under ${args.root}`);
             return 2;
         }
         if (args.json) {
@@ -754,6 +798,8 @@ export function main(argv) {
             const total = r.trackers.reduce((n, t) => n + t.items.length, 0);
             const issue = r.rootIssue ? `  [${r.rootIssue}]` : "";
             console.log(`  ${r.repo}: ${total} item(s), ${r.drift.length} drift finding(s)${issue}`);
+            const ledgerItems = (r.ledgers || []).reduce((n, l) => n + l.items.length, 0);
+            if (ledgerItems) console.log(`    ledgers: ${ledgerItems} item(s) in ${r.ledgers.length} ledger(s)`);
             if (args.coverage && r.trackers.length) {
                 let rows = 0;
                 let tokens = 0;
