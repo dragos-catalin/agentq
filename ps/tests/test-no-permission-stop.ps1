@@ -19,7 +19,28 @@
 param([switch]$Quiet, [string]$HookRoot = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 
-Import-Module (Join-Path $HookRoot 'lib\StopClassifier.psm1') -Force
+# PARSE the module BEFORE importing it (2026-11-30).
+# LIVE INCIDENT: a dangling comma -- PowerShell has NO trailing comma in an array
+# literal, so a ',' before the list's ')' is a syntax error -- made
+# lib\StopClassifier.psm1 unparseable, and because the file had been edited in place
+# the installed Stop hook threw "ParserError: Missing expression after ','" on EVERY
+# turn of EVERY session. Import-Module would surface that as a raw parser error from
+# inside a module load; this check names the file, the line, the column and the
+# message, and it runs BEFORE the import so the verdict is readable. It is also what
+# kills the 'dangling comma' mutant in test-stop-mutations.ps1.
+$classifierPath = Join-Path $HookRoot 'lib\StopClassifier.psm1'
+$parseTokens = $null; $parseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($classifierPath, [ref]$parseTokens, [ref]$parseErrors)
+if (@($parseErrors).Count -gt 0) {
+    Write-Host "`nFAIL  $classifierPath does not parse - the Stop hook cannot load:" -ForegroundColor Red
+    foreach ($pe in @($parseErrors)) {
+        Write-Host ("      L{0}C{1}: {2}" -f $pe.Extent.StartLineNumber, $pe.Extent.StartColumnNumber, $pe.Message) -ForegroundColor DarkRed
+    }
+    Write-Host "      (PowerShell has NO trailing comma in an array literal: a ',' before ')' is a syntax error.)" -ForegroundColor DarkRed
+    exit 1
+}
+
+Import-Module $classifierPath -Force
 $hook = Join-Path $HookRoot 'no-permission-stop.ps1'
 
 # Sandbox the hook's block-streak state for the whole run.
@@ -241,6 +262,17 @@ Goal: finish the four slices.
 State: /memories/repo/handoffs/2026-11-30-x.md
 ```
 '@ $false
+# The exact edge where the two rules meet: a continuation VERB together with the
+# endorsed new-scope wording. Only $NewScopeFraming keeps this allowed -- without it
+# the cue fires and the turn is blocked. (Mutation 'new-scope framing ignored' pins it:
+# without this case that mutant is unreachable, because the endorsed phrasings he uses
+# in practice carry no continuation verb.)
+Assert-Case 'continuation verb + anything-new wording is a closure' 'You can continue with anything new in a fresh chat.' $false
+# ... and the mirror image, which only the prompt rule can catch: a completion CLAIM
+# plus an explicit instruction to continue the work elsewhere. No SoftStops cue is
+# present, so a closure exemption here would let it through (mutation 'closure suppresses
+# the new-chat rule' pins exactly that).
+Assert-Case 'closed goal BUT told to continue there is still blocked' '**Obiectivul e incheiat** - continua in chat nou cu felia a doua.' $true -Kind 'prompt'
 
 Write-Host "`n== exhausted context: allowed WITH a handoff note, blocked without (user 2026-11-29) ==" -ForegroundColor Cyan
 # The user's decision: an exhausted context is a real stop (blocking loops until the
@@ -370,6 +402,47 @@ $out = Invoke-Hook @{ hook_event_name = 'Stop'; stop_hook_active = $false
     assistant_response = 'Fixed the off-by-one. All 214 tests pass.' }
 if (-not "$out".Trim()) { $script:Pass++; Write-Host '  PASS  clean ending is not blocked' -ForegroundColor DarkGreen }
 else { $script:Fail++; Write-Host "  FAIL  blocked a clean ending (got: $out)" -ForegroundColor Red }
+# --- a broken classifier must NOT take the hook down (2026-11-30) ------------
+# The live incident again, asserted end to end: a module that does not parse must
+# leave the hook failing OPEN (no decision, exit 0) and must leave a marker behind.
+# The parse guard above cannot cover this route -- the module here is broken AFTER
+# the guard ran, exactly as a hand edit to the installed copy does. If the hook
+# instead errors, EVERY turn in every session dies, which is strictly worse than
+# letting one bail-out through.
+$brokenDir = Join-Path ([IO.Path]::GetTempPath()) "stopbroken-$PID"
+New-Item -ItemType Directory -Force -Path (Join-Path $brokenDir 'lib') | Out-Null
+Copy-Item $hook (Join-Path $brokenDir 'no-permission-stop.ps1') -Force
+Copy-Item $classifierPath (Join-Path $brokenDir 'lib\StopClassifier.psm1') -Force
+# The syntax error is built from pieces: a literal trailing comma in THIS file would
+# break the suite instead of the fixture.
+$nl2 = [char]10
+Add-Content -LiteralPath (Join-Path $brokenDir 'lib\StopClassifier.psm1') -Value ("`$script:Broken = @(" + $nl2 + "    'a'," + $nl2 + ")" + $nl2)
+$savedHook = $hook
+$savedState = $env:CODAI_STOP_STATE_DIR
+$markerDir = Join-Path $brokenDir 'state'
+New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
+$env:CODAI_STOP_STATE_DIR = $markerDir
+$hook = Join-Path $brokenDir 'no-permission-stop.ps1'
+$failOpen = $false
+try {
+    $o = Invoke-Hook @{ hook_event_name = 'Stop'; stop_hook_active = $false
+        assistant_response = 'Done. Want me to continue with the rest?' }
+    if (-not "$o".Trim()) { $failOpen = $true }
+}
+catch { $failOpen = $false }
+finally {
+    $hook = $savedHook
+    if ($savedState) { $env:CODAI_STOP_STATE_DIR = $savedState } else { Remove-Item Env:CODAI_STOP_STATE_DIR -EA SilentlyContinue }
+}
+$marker = Join-Path $markerDir 'classifier-load-error.txt'
+if ($failOpen -and (Test-Path -LiteralPath $marker)) {
+    $script:Pass++; Write-Host '  PASS  a broken classifier fails OPEN and leaves a marker' -ForegroundColor DarkGreen
+}
+else {
+    $script:Fail++
+    Write-Host "  FAIL  broken classifier: failOpen=$failOpen marker=$(Test-Path -LiteralPath $marker) - a broken module must not error on every turn" -ForegroundColor Red
+}
+Remove-Item -LiteralPath $brokenDir -Recurse -Force -EA SilentlyContinue
 
 # --- runaway guard, the disk-backed one -----------------------------------
 # stop_hook_active is ALWAYS false in VS Code (measured: 188 false, 0 true),

@@ -391,9 +391,13 @@ $script:StillWorking = @(
     # handoff note; continue in a new chat." both passed and both stalled).
     '(?i)\bpentru restul\b',
     '(?i)\brestul\b[^\n]{0,40}\b(chat|nou|urm[ăa]tor|de f[ăa]cut|r[ăa]mas)\b',
-    '(?i)\bthe rest\b[^\n]{0,40}\b(chat|new|next|remains?|left)\b',
-    '(?i)\b(continue|continua|continui|reia|resume)\b[^\n]{0,50}\b(new|fresh|nou|nou[ăa]|separate|other|alt)\b[^\n]{0,25}\b(chat|conversation|session|sesiune)\b',
-    '(?i)\b(chat|conversation|sesiune)\b[^\n]{0,15}\b(nou|nou[ăa]|new|fresh)\b[^\n]{0,50}\b(continue|continua|reia|resume|restul|urm[ăa]tor)\b'
+    '(?i)\bthe rest\b[^\n]{0,40}\b(chat|new|next|remains?|left)\b'
+    # NOTE (2026-11-30): the two "continue ... new chat" patterns used to live HERE, in
+    # the outstanding-work family. They belong to the CUE family ($NewChatCue) instead:
+    # while they sat here, no exemption could reach them, so "You can continue with
+    # anything new in a fresh chat" -- the phrasing the user endorsed -- was blocked as
+    # residual work. Moving them keeps one owner per rule, and the new-scope framing now
+    # applies to the decision that actually depends on it.
 )
 
 # A CLOSURE: the agent judged the goal complete and says anything further

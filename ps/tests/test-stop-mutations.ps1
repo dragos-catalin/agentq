@@ -114,6 +114,12 @@ $mutations = @(
     # that pins the new direction: re-introducing the closure exemption must go red on the
     # real Vitals ending, which claims completion and still hands the rest to a new chat.
     @{ Name = 'closure suppresses the new-chat rule (round-11 regression)'; Do = { param($s) $s -replace '-not \$hasPrompt -and \(\$isNewChatCue', '-not $hasPrompt -and -not $closure -and ($isNewChatCue' } }
+    # 2026-11-30: the defect that killed the LIVE hook for every session. PowerShell has
+    # NO trailing comma, so a ',' before a list's ')' makes the module unparseable and
+    # Import-Module throws. The suite's parse guard (top of test-no-permission-stop.ps1)
+    # is what kills this mutant -- before the guard existed the whole class was invisible
+    # to this harness, and the file reached the installed hook by a direct edit.
+    @{ Name = 'dangling comma before a list close (syntax error)'; Do = { param($s) $s.Replace("left)\b'`n", "left)\b',`n") } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed
@@ -135,6 +141,13 @@ $hookMutations = @(
         Do  = { param($s) $s -replace '\$openTodos\.Count -gt 0', '$false' } }
     @{ Name = 'open todo count not passed to classifier'
         Do  = { param($s) $s -replace '-OpenTodoCount \$openTodos\.Count', '' } }
+    # 2026-11-30: the hook must FAIL OPEN when the classifier cannot load. Mutating the
+    # sentinel's own exit code is the equivalent of losing the try/catch: the hook then
+    # errors on every turn instead of allowing it, and the suite's "a broken classifier
+    # fails OPEN and leaves a marker" case goes red (Invoke-Hook throws on a non-zero
+    # exit, which that case catches and reports as a failure).
+    @{ Name = 'classifier load failure fails CLOSED (every turn errors)'
+        Do  = { param($s) $s -replace '(?m)^(\s*# FAIL-OPEN SENTINEL[^\r\n]*\r?\n)(\s*)exit 0', ('${1}${2}exit 1') } }
 )
 
 # ONE loop over both files. An earlier version ran the hook mutations first

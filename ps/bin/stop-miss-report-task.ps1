@@ -27,6 +27,18 @@ Set-StrictMode -Off
 
 $lib = Join-Path $env:USERPROFILE '.copilot\hooks\lib\StopClassifier.psm1'
 if (-not (Test-Path $lib)) { throw "classifier not found: $lib" }
+# 2026-11-30: a module that does not PARSE cannot be measured at all, and a weekly
+# report that dies with a stack trace is worse than no report. Say it in one line,
+# leave an agentq note, and fail the scheduled task so it is visible outside the log.
+$parseT = $null; $parseE = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($lib, [ref]$parseT, [ref]$parseE)
+if (@($parseE).Count -gt 0) {
+    $errs = (@($parseE) | ForEach-Object { "L$($_.Extent.StartLineNumber)C$($_.Extent.StartColumnNumber) $($_.Message)" }) -join '; '
+    $msg = "stop-miss report: $lib DOES NOT PARSE ($(@($parseE).Count) error(s)) - the Stop hook is failing open: $errs"
+    Write-Host $msg -ForegroundColor Red
+    try { & pwsh -NoProfile -File "$env:USERPROFILE\.copilot\bin\agentq.ps1" note -Message $msg 2>&1 | Out-Null } catch { }
+    exit 1
+}
 Import-Module $lib -Force
 
 $base = "$env:APPDATA\Code - Insiders\User\workspaceStorage"
@@ -108,6 +120,18 @@ if (Test-Path $yf) {
         Where-Object { $_ -and $_.ts -and ([datetime]$_.ts).ToLocalTime() -gt $cutoff })
 }
 
+# 2026-11-30: did the hook FAIL OPEN during the window? The hook appends one line per
+# failed classifier load (a module that does not parse). A non-empty list here is an
+# OUTAGE, not a metric: while it is non-empty, every turn was allowed through with no
+# classification at all.
+$loadErrors = @()
+$loadErrFile = Join-Path $env:USERPROFILE '.codai\stop-state\classifier-load-error.txt'
+if (Test-Path $loadErrFile) {
+    $loadErrors = @(Get-Content $loadErrFile -EA SilentlyContinue | Where-Object {
+            $_.Trim() -and (($_.Split([char]9))[0]) -and ([datetime](($_.Split([char]9))[0]) -gt $cutoff)
+        })
+}
+
 $rate = if ($nudged -gt 0) { [Math]::Round(100.0 * $blocked / $nudged, 0) } else { $null }
 $stamp = Get-Date -Format 'yyyy-MM-dd'
 $dir = Join-Path $env:USERPROFILE '.codai\reports'
@@ -123,6 +147,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine("  MISSED (allowed anyway): **$missed**   <-- each line here is a turn the user had to push")
 [void]$sb.AppendLine("kinds: " + (($kinds.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '))
 [void]$sb.AppendLine("runaway-guard yields in the window: $($yields.Count)")
+[void]$sb.AppendLine("classifier LOAD FAILURES in the window: **$($loadErrors.Count)**" + $(if ($loadErrors.Count) { '   <-- the hook failed OPEN: the module was broken, every turn was allowed' } else { '' }))
 [void]$sb.AppendLine("endings pointing at a NEW CHAT with no prompt: **$handoffNoPrompt** (blocked $handoffCaught / allowed-with-closure $handoffAllowed; of the blocked, $promptAsPath had the prompt only as a PATH)")
 [void]$sb.AppendLine()
 if ($missedRows.Count -gt 0) {
@@ -130,6 +155,11 @@ if ($missedRows.Count -gt 0) {
     foreach ($r in ($missedRows | Select-Object -First 15)) {
         [void]$sb.AppendLine("- [$($r.kind)] user said '$($r.user)' :: ...$($r.tail)")
     }
+    [void]$sb.AppendLine()
+}
+if ($loadErrors.Count -gt 0) {
+    [void]$sb.AppendLine('## Classifier LOAD FAILURES (the hook failed open)')
+    foreach ($le in ($loadErrors | Select-Object -Last 8)) { [void]$sb.AppendLine("- $le") }
     [void]$sb.AppendLine()
 }
 if ($yields.Count -gt 0) {

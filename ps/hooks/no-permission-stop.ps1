@@ -41,7 +41,29 @@ finally { $inputReader.Dispose() }
 # parent's todos), adding p50 18 min / p90 2.75 h before each one returned.
 if ($payload.hook_event_name -eq 'SubagentStop') { exit 0 }
 
-Import-Module (Join-Path $PSScriptRoot 'lib\StopClassifier.psm1') -Force
+# 2026-11-30: loading the classifier must not be able to take the hook down.
+# LIVE INCIDENT: one dangling comma in lib\StopClassifier.psm1 (PowerShell has NO
+# trailing comma in an array literal) made Import-Module throw, so EVERY turn in
+# EVERY session ended with the hook erroring -- the user saw "stop hook error:
+# ParserError: Missing expression after ','" and the whole family was dead until the
+# file was fixed by hand. The suite now parses the module before anything else, but
+# the route that produced this was a DIRECT edit to the installed copy, which no test
+# can see. So the hook fails OPEN and leaves a durable marker: allowing one turn is
+# recoverable, breaking every turn is not. One file, appended per event, in the state
+# dir the weekly report reads.
+try { Import-Module (Join-Path $PSScriptRoot 'lib\StopClassifier.psm1') -Force }
+catch {
+    $loadError = "$($_.Exception.Message)"
+    try {
+        $errDir = if ($env:CODAI_STOP_STATE_DIR) { $env:CODAI_STOP_STATE_DIR } else { Join-Path $HOME '.codai\stop-state' }
+        New-Item -ItemType Directory -Force -Path $errDir | Out-Null
+        [IO.File]::AppendAllText((Join-Path $errDir 'classifier-load-error.txt'), ("{0}`tps{1}`t{2}`r`n" -f (Get-Date).ToString('s'), $PSVersionTable.PSVersion.ToString(), $loadError))
+    }
+    catch { }
+    [Console]::Error.WriteLine("stop-hook: StopClassifier.psm1 failed to load - failing open: $loadError")
+    # FAIL-OPEN SENTINEL: the mutation harness anchors here (allow the turn).
+    exit 0
+}
 
 # Without a transcript, honour the harness recursion flag. Local supplies a
 # transcript and sets this flag after the FIRST forced continuation; its
