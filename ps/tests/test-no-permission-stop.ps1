@@ -410,6 +410,35 @@ $out = Invoke-Hook @{ hook_event_name = 'Stop'; stop_hook_active = $false
     assistant_response = 'Fixed the off-by-one. All 214 tests pass.' }
 if (-not "$out".Trim()) { $script:Pass++; Write-Host '  PASS  clean ending is not blocked' -ForegroundColor DarkGreen }
 else { $script:Fail++; Write-Host "  FAIL  blocked a clean ending (got: $out)" -ForegroundColor Red }
+
+# --- the payload itself: empty or malformed must fail OPEN (2026-11-30) ----------------
+# The hook reads its payload with a try/catch and `exit 0`, but nothing pinned it: a change
+# that turned a parse failure into a crash would make EVERY turn in a session error, which is
+# exactly the shape of the incident this round exists for. A raw-payload runner is needed
+# because Invoke-Hook always sends valid JSON.
+function Invoke-HookRaw([string]$Raw) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $hookShell
+    $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $hook + '"'
+    $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+    $proc = [Diagnostics.Process]::new(); $proc.StartInfo = $start
+    try {
+        [void]$proc.Start()
+        $so = $proc.StandardOutput.ReadToEndAsync(); $se = $proc.StandardError.ReadToEndAsync()
+        if ($Raw) { $proc.StandardInput.Write($Raw) }
+        $proc.StandardInput.Close()
+        [void]$proc.WaitForExit(15000)
+        return [pscustomobject]@{ Code = $proc.ExitCode; Out = $so.GetAwaiter().GetResult() }
+    }
+    finally { $proc.Dispose() }
+}
+foreach ($raw in @('', '{ not json at all', '{"hook_event_name":"Stop"')) {
+    $r = Invoke-HookRaw $raw
+    $label = if ($raw) { $raw } else { '(empty stdin)' }
+    if ($r.Code -eq 0 -and -not "$($r.Out)".Trim()) { $script:Pass++; Write-Host "  PASS  malformed payload fails open: $label" -ForegroundColor DarkGreen }
+    else { $script:Fail++; Write-Host "  FAIL  malformed payload: '$label' -> exit $($r.Code) out [$($r.Out)]" -ForegroundColor Red }
+}
 # --- a broken classifier must NOT take the hook down (2026-11-30) ------------
 # The live incident again, asserted end to end: a module that does not parse must
 # leave the hook failing OPEN (no decision, exit 0) and must leave a marker behind.

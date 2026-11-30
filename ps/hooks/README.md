@@ -1,0 +1,72 @@
+# Crash-proof user hooks (`ps/hooks`, `ps/tests`, `ps/bin`)
+
+The hooks VS Code runs on **every turn** live in `~/.copilot/hooks` (+ `~/.copilot/bin`). This
+directory is their source in this repo, installed by `ps/install.ps1`. They are the safety net that
+keeps an agent from ending a turn with work outstanding, so a defect here is paid for by **every
+session at once** — that has happened twice, and this file records what was learned.
+
+## Round 15 — a dangling comma killed the hook for every session
+
+`lib/StopClassifier.psm1` had a **trailing comma** before the closing `)` of a pattern list.
+**PowerShell has NO trailing comma in an array literal** (measured: `@('a','b',)` = 1 parse error,
+`@('a','b')` = 0). `Import-Module` then threw, and every turn of every session ended with
+`stop-hook error: ParserError: Missing expression after ','`.
+
+Three defences were added, because "fixed once" is not a property:
+
+1. `test-no-permission-stop.ps1` **parses** the classifier before importing it and names file, line,
+   column and message. A syntax error is now a red suite, not a live outage.
+2. `no-permission-stop.ps1` loads the classifier in `try/catch` and **fails OPEN**: one line appended
+   to `<stateDir>\classifier-load-error.txt`, a stderr diagnostic, `exit 0`. Allowing one turn is
+   recoverable; erroring on every turn is not. The marker is the sentinel the mutation harness
+   anchors on.
+3. The weekly report (`bin/stop-miss-report-task.ps1`) counts those markers and fails the task if the
+   module does not parse.
+
+## Round 16 — `$PSScriptRoot` in a param DEFAULT is broken under PowerShell 5.1
+
+Measured on this machine: with `[CmdletBinding()]`, Windows PowerShell 5.1 — the shell
+`codai-hooks.json` registers (`"powershell"`) — leaves `$PSScriptRoot`/`$PSCommandPath` **EMPTY while
+evaluating a param default**. A plain reference binds `''` silently; a cmdlet call in the default
+(e.g. `[string]$X = (Join-Path $PSScriptRoot '..\x.ps1')`) **throws at bind time** and the script dies
+before its first line. Without `[CmdletBinding()]` both work.
+
+Found live: `session-start.ps1` never started its 12-hourly configuration audit, and
+`test-no-permission-stop.ps1` could not be run under 5.1 at all — the suite that proves the hook was
+never proved in the shell that runs it. **Rule: resolve it in the BODY.**
+
+```powershell
+if (-not $X) { $X = $PSScriptRoot }
+```
+
+`test-hook-hygiene.ps1` enforces the rule for `~/.copilot/hooks` **and** `~/.copilot/bin` (223
+scripts) and has a `-SelfTest` that mutation-checks its own detector: without that, a detector which
+silently stopped working would report `PASS 0 / 0` forever.
+
+## Round 18 — a suite must never discard its own verdict
+
+`test-no-permission-stop.ps1` had `if ($script:LastHookTimedOut) { return }` in its perf case. At
+script scope a `return` ends the script with **exit code 0**, so it threw away every `$script:Fail`
+recorded so far and skipped every case below. Measured: with `CODAI_HOOK_TEST_TIMEOUT_MS=1` the suite
+exited 0 while its own case had just failed — which is how the mutation harness reported a **false
+SURVIVED**, and how a real regression would hide on a loaded machine. The assertion is now skipped
+with `if (-not $script:LastHookTimedOut) { ... }` and the suite continues.
+
+## Invariants to keep
+
+- **Fail open, leave a marker.** A hook must never be able to break a session it cannot classify.
+- **Verdicts are sacred.** A suite ends with `exit $(if ($script:Fail) { 1 } else { 0 })` and nothing
+  may end it earlier with 0.
+- **Mutation-check the check.** A green suite proves nothing on its own; every rule here has a mutant
+  or a `-SelfTest` arm that goes red when the guard is removed.
+- **Run it under `powershell.exe` too.** `pwsh` 7 accepting a script says nothing about the shell VS
+  Code spawns; the config gate now runs the Stop suite under both.
+- **Never pipe a git blob through PowerShell** for a content proof (re-encoding makes it lie): use
+  `git hash-object --path <rel> -- <file>` against `git rev-parse origin/main:<rel>`.
+
+## Evidence (2026-11-30)
+
+- Stop suite: **PASS 147 FAIL 0** under pwsh 7 and under Windows PowerShell 5.1.
+- Mutation harness: **30/30 killed**, including the dangling comma and the fail-closed loader.
+- Hygiene gate: `PASS 0 wildcard deletes, 0 param-default quirks, detector mutation-checked`.
+- `session-start.ps1` starts its audit again (stub fixture marker + real audit lease).

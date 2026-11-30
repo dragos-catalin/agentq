@@ -132,6 +132,24 @@ if (Test-Path $loadErrFile) {
         })
 }
 
+# 2026-11-30: DRIFT live-vs-repo. When the installed hook tree is AHEAD of the copy versioned in
+# the repo, the next install silently REVERTS the fixes -- which is exactly the state after this
+# round (three rounds of fixes live, repo not yet synced). Compare with git's own hashing job, never
+# by piping a blob through PowerShell. Fail-open: no clone, no line.
+$driftRel = @('lib/StopClassifier.psm1', 'no-permission-stop.ps1', 'test-no-permission-stop.ps1', 'session-start.ps1', 'session-audit.ps1', 'test-hook-hygiene.ps1')
+$drift = @()
+$driftRepo = 'E:\gh\codai'
+if (Test-Path (Join-Path $driftRepo '.git')) {
+    foreach ($rel in $driftRel) {
+        $live = Join-Path $env:USERPROFILE ('.copilot/hooks/' + $rel)
+        if (-not (Test-Path -LiteralPath $live)) { continue }
+        $repoRel = 'scripts/ops/vscode-hooks/' + $rel
+        $h1 = (& git -C $driftRepo hash-object --path $repoRel -- $live 2>$null)
+        $h2 = (& git -C $driftRepo rev-parse "origin/main:$repoRel" 2>$null)
+        if ($h1 -and $h2 -and ($h1.Trim() -ne $h2.Trim())) { $drift += $rel }
+    }
+}
+
 $rate = if ($nudged -gt 0) { [Math]::Round(100.0 * $blocked / $nudged, 0) } else { $null }
 $stamp = Get-Date -Format 'yyyy-MM-dd'
 $dir = Join-Path $env:USERPROFILE '.codai\reports'
@@ -148,6 +166,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine("kinds: " + (($kinds.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '))
 [void]$sb.AppendLine("runaway-guard yields in the window: $($yields.Count)")
 [void]$sb.AppendLine("classifier LOAD FAILURES in the window: **$($loadErrors.Count)**" + $(if ($loadErrors.Count) { '   <-- the hook failed OPEN: the module was broken, every turn was allowed' } else { '' }))
+[void]$sb.AppendLine("hook DRIFT live-vs-repo: **$($drift.Count)**" + $(if ($drift.Count) { '   <-- the installed hooks are ahead of the repo copy; the next install REVERTS them: ' + ($drift -join ', ') } else { '' }))
 [void]$sb.AppendLine("endings pointing at a NEW CHAT with no prompt: **$handoffNoPrompt** (blocked $handoffCaught / allowed-with-closure $handoffAllowed; of the blocked, $promptAsPath had the prompt only as a PATH)")
 [void]$sb.AppendLine()
 if ($missedRows.Count -gt 0) {
