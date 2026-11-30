@@ -246,7 +246,7 @@ function Get-Tickets {
       $lanePrefix = if ($t.PSObject.Properties['lane'] -and $t.lane) { "[$($t.lane)] " } else { '' }
       $out.Add([ordered]@{
           id = (Clip "$($t.id)" 64); resource = (Clip "$($t.resource)" 160); seq = $seq; capacity = [math]::Min(64, [math]::Max(1, $cap))
-          pid = [int]$t.pid; session = (& $prop 'session' 200); purpose = (Clip ($lanePrefix + (& $prop 'purpose' 1900)) 2000); cmd = (& $prop 'cmd' 4000); repo = (& $prop 'repo' 300)
+          pid = [int]$t.pid; chat = (Clip (& $prop 'chat' 64) 64); session = (& $prop 'session' 200); purpose = (Clip ($lanePrefix + (& $prop 'purpose' 1900)) 2000); cmd = (& $prop 'cmd' 4000); repo = (& $prop 'repo' 300)
           created = (Iso (ParseUtc $t.created)); beat = (Iso $beat); alive = (Test-Alive $t)
         })
     }
@@ -280,7 +280,7 @@ function Get-Leases {
     $stale = ((-not $alive) -and $idle -gt 120) -or $idle -gt 1440
     $out.Add([ordered]@{
         repo = (Clip "$($l.repo)" 80); slot = (Clip "$($l.slot)" 60); role = $(if ("$($l.role)" -in 'task', 'release', 'land', 'pinned') { "$($l.role)" } else { 'task' }); path = (Clip "$($l.path)" 300)
-        branch = (Clip "$($l.branch)" 200); purpose = (Clip "$($l.purpose)" 2000); session = (Clip "$($l.session)" 120); pid = [int]$l.pid
+        branch = (Clip "$($l.branch)" 200); purpose = (Clip "$($l.purpose)" 2000); session = (Clip "$($l.session)" 120); chat = (Clip "$(if ($l.PSObject.Properties.Name -contains 'chat') { $l.chat } else { '' })" 64); pid = [int]$l.pid
         created = (Iso (ParseUtc $l.created)); beat = (Iso $beat); state = $(if ($stale) { 'stale' } else { 'leased' }); alive = [bool]$alive
       })
   }
@@ -414,9 +414,9 @@ function Invoke-Push {
   $j = Get-NewLines $state.offset
   # Clamp every schema-bounded field BEFORE the POST: one over-long value 400s the whole push and,
   # because the offset only advances on success, the same row would be re-sent forever (see Clamp-Payload).
-  $tickets = @(Get-Tickets);  Clamp-Payload -Rows $tickets  -Fields 'session','purpose','cmd','repo'
+  $tickets = @(Get-Tickets);  Clamp-Payload -Rows $tickets  -Fields 'session','chat','purpose','cmd','repo'
   $marks = @(Get-Marks);      Clamp-Payload -Rows $marks    -Fields 'reason','session'
-  $leases = @(Get-Leases);    Clamp-Payload -Rows $leases   -Fields 'path','branch','purpose','session'; Coerce-Ints -Rows $leases -Fields 'pid'
+  $leases = @(Get-Leases);    Clamp-Payload -Rows $leases   -Fields 'path','branch','purpose','session','chat'; Coerce-Ints -Rows $leases -Fields 'pid'
   $releases = @(Get-Releases); Clamp-Payload -Rows $releases -Fields 'sha','ref','follow','phase','supersedeSha','pendingSha','session'; Coerce-Ints -Rows $releases -Fields 'pid'
   $jobs = @(Get-Jobs);        Clamp-Payload -Rows $jobs     -Fields 'label','command','cwd','repo','log'; Coerce-Ints -Rows $jobs -Fields 'pid','exitCode','expectedMin'
   $daemons = @(Get-Daemons);  Clamp-Payload -Rows $daemons  -Lines 400; Coerce-Ints -Rows $daemons -Fields 'okCount','warnCount','failCount'
