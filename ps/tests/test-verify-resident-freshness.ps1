@@ -30,7 +30,12 @@ param(
 # nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
 # script dies before its first line. Measured live: this hook stopped starting its audit,
 # and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
-if (-not $Script) { $Script = $PSScriptRoot }
+# ...and the SUBJECT is not in this directory (2026-11-30). `$Script = $PSScriptRoot` is right for a suite
+# whose subject sits beside it; these two test `ps/hooks/resident/verify-resident.ps1`, so the generic body
+# fix above resolved $Script to the TESTS DIRECTORY and line ~52 (`Resolve-Path` then an existence check)
+# refused it: "FAIL 0 the script under test exists - C:\work\agentq\ps\tests", 0 pass in 0 s. Measured in the
+# cloud gate: this suite and test-resident-deadline.ps1 went 26/6 pass -> 0/0 and refused EVERY agentq land.
+if (-not $Script) { $Script = Join-Path $PSScriptRoot '..\hooks\resident\verify-resident.ps1' }
 
 $ErrorActionPreference = 'Continue'
 $pass = 0
