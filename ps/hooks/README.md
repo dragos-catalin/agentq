@@ -92,6 +92,11 @@ fewer than two options, no option that finishes and stops, ``allowFreeformInput:
 ``ps/tests/test-guard-ask-closing.ps1`` (13 cases + a mutant; PASS on pwsh 7 and Windows PowerShell 5.1)
 is the proof, and the config gate runs it.
 
+**The rule text is FIXED (2026-11-30)** — with the owner's ticket the two files now carry the closing
+checklist (see `~/.claude/rules/agent-behavior.md` §"Every round ends with the CLOSING CHECKLIST" and
+`~/.copilot/instructions/core.instructions.md`); the wrong "free-form question, always last / option-less
+question" wording is gone from both. The guard remains the enforcement layer.
+
 **Two gate findings from the same day are worth remembering** — both were REAL and the land gate was
 right to refuse the first attempt: a fail-open fixture that made its own ``%TEMP%`` root littered the
 machine and broke ``check-stop-suite-litter``'s pin of two roots (fixed by nesting the fixture in the
