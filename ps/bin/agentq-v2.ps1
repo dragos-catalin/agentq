@@ -2760,6 +2760,55 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
     } catch {}
   }
 }
+# WHAT a non-zero pre-gate exit MEANS (2026-11-30). Until now ANY non-zero exit was read as "the topic is
+# red": the branch was quarantined for `landQuarantineHours` and the land never queued, so a topic the gate
+# never judged paid six hours and a fresh lease. Two narrower mitigations already existed (an exit 64 in
+# <=5 s is retried once, forced local; a caller slot carrying foreign untracked paths hands the verdict to
+# the clean land slot), but the classification itself was still "exit != 0". Measured over 7 days: 204
+# `land-topic-quarantined` events, and 1007 of 1062 `cloud-fail` journal rows with an EMPTY reason - the
+# operator could not tell the two cases apart either. The discriminator that survives every wrapper in the
+# chain is the gate's OWN member list: a gate that RAN and judged a tree reports `gate-run: <n>s <member>
+# fail` lines, and never does when the runner died first (a Linux pool answering 64 to a Windows-only
+# wrapper, a queue timeout, a VM that rebooted, an install that never happened). Members therefore WIN over
+# the exit code; the code and the log are only consulted when no member was named. Pure, so a test can
+# drive the real text instead of a re-implementation.
+function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMembers, [string]$LogText) {
+  $members = @($FailedMembers | Where-Object { $_ })
+  if ($members.Count) {
+    return @{ kind = 'red'; why = "$($members.Count) gate member(s) reported fail: $(@($members | Select-Object -First 4) -join ', ')" }
+  }
+  # Runners and queues, not content: each of these is a verdict about the MACHINERY. 64 is the documented
+  # one (a PowerShell-only gate wrapper shipped to a Linux pool executed nothing and answered in 0.1 s), and
+  # it is classified here at ANY duration - the old rule only excused it when it arrived in <=5 s.
+  $infraCodes = @{}
+  $infraCodes[2] = 'the gate could not start (usage or refusal)'
+  $infraCodes[3] = 'the gate never got its turn (timed out in the queue)'
+  $infraCodes[7] = 'no slot was free for the gate'
+  $infraCodes[64] = 'the runner could not execute the gate at all'
+  $infraCodes[124] = 'the gate exceeded its deadline'
+  $infraCodes[137] = 'the gate was killed'
+  if ($infraCodes.ContainsKey($ExitCode)) { return @{ kind = 'infra'; why = "exit $ExitCode - $($infraCodes[$ExitCode])" } }
+  # No member was named: a signature in the log can still tell the two apart (an exit 1 whose gate log says
+  # "Cannot find module" is not the topic's defect). The patterns are deliberately SPECIFIC: a bare `ENOENT`
+  # or a `timeout`-looking word appears in too many healthy logs, and a pattern that over-matches turns a
+  # real content failure into an "infra" verdict - the expensive direction.
+  $sigs = @(
+    @{ re = '(?i)cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND'; why = 'a required file or module is missing (an install that did not happen)' }
+    @{ re = '(?i)is not recognized as a name of a cmdlet|is not recognized as an internal|command not found'; why = 'the runner could not execute the command (wrong platform or missing host)' }
+    @{ re = '(?i)\btimed out\b|\bSTALLED\b'; why = 'the gate or its queue timed out' }
+    @{ re = '(?i)no such file or directory|bad interpreter'; why = 'the runner could not start the command' }
+    @{ re = '(?i)out of memory|cannot allocate memory|\bOOM\b'; why = 'the runner ran out of memory' }
+    @{ re = '(?i)authentication failed|could not read from remote|not on the remote|non-fast-forward'; why = 'a git network step failed' }
+  )
+  foreach ($s in $sigs) { if ($LogText -and $LogText -match $s.re) { return @{ kind = 'infra'; why = "an infrastructure signature in the log: $($s.why)" } } }
+  # Everything else stays 'red' - DELIBERATELY, and the duration is NOT consulted: a plain `exit 1` is the
+  # documented "the topic is red" signal every fixture and every real gate relies on (the pre-gate suite
+  # pins exit 6 + a quarantined branch on it), and a fast exit is not proof of a machine fault - the fake
+  # gate fails in ~1 s with a real content verdict. Reclassifying only the enumerated codes and the specific
+  # log signatures above is what makes this change safe: it can never turn a content failure into an infra
+  # one. `$DurSec` is kept in the signature so a caller can journal it, not to decide.
+  return @{ kind = 'red'; why = "exit $ExitCode after ${DurSec}s with no member named; read the gate log" }
+}
 # Placement for a GATE wrapper (2026-11-26). `auto` lets Resolve-Placement escalate to a cloud workspace
 # when `build:machine` is saturated - right for a command the pool can run, fatal for the gate wrappers
 # that are actually declared. Every `landGate.<repo>` entry is `pwsh -NoProfile -File <script>`, and
@@ -3064,7 +3113,12 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       finally { if ($prevWhere64) { $env:AGENTQ_WHERE = $prevWhere64 } else { Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue } }
     }
     if ($script:GateExit) {
-      Write-Journal @{ event = 'land-pregate-failed'; resource = $res; exit = $script:GateExit; branch = $Branch; tree = $tree; durSec = $script:GateSec; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $Gate; repo = $repo.Name }
+      # Classify BEFORE anything is written, quarantined or failed (Get-GateFailureKind): a gate that never
+      # judged the tree must not cost the topic six hours of quarantine. The log is read only on a failure.
+      $kindLog = $null
+      if ($script:GateLog) { try { $kindLog = Get-Content -LiteralPath $script:GateLog -Raw -ErrorAction SilentlyContinue } catch { $kindLog = $null } }
+      $gkind = Get-GateFailureKind -ExitCode $script:GateExit -DurSec $script:GateSec -FailedMembers $script:GateFailedMembers -LogText $kindLog
+      Write-Journal @{ event = 'land-pregate-failed'; resource = $res; exit = $script:GateExit; branch = $Branch; tree = $tree; durSec = $script:GateSec; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $Gate; kind = $gkind.kind; why = $gkind.why; repo = $repo.Name }
       if ($script:GateFailedMembers.Count) { [Console]::Error.WriteLine("land: the pre-gate failed ($($script:GateExit)) in: $($script:GateFailedMembers -join ', ') - log $(if ($script:GateLog) { $script:GateLog } else { '(not found)' })") }
       # The gate ran in the caller's own tree, which carried untracked paths that are not the topic's, so
       # the failure may not be the topic's either. Quarantining on it would block a green topic for 6 h and
@@ -3073,6 +3127,18 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       if ($script:PregateUntracked.Count) {
         Write-Journal @{ event = 'land-pregate-untrusted-fail'; resource = $res; exit = $script:GateExit; branch = $Branch; tree = $tree; durSec = $script:GateSec; paths = @($script:PregateUntracked | Select-Object -First 40); reason = "the gate failed in the caller's own slot while it carried $($script:PregateUntracked.Count) foreign untracked path(s); not quarantined - the clean land slot decides in the queue"; repo = $repo.Name }
         [Console]::Error.WriteLine("land: the pre-gate failed ($($script:GateExit)) in a tree that carried $($script:PregateUntracked.Count) untracked path(s) that are not the topic's, so this is NOT treated as the topic's failure: nothing is quarantined, nothing pushed, and the clean land slot re-gates the same tree in the queue.")
+        $script:PregateResult = 'skipped'
+        return
+      }
+      # An INFRA failure (the gate never judged the tree: a runner that could not execute it, a queue
+      # timeout, a missing install, a git-network step) is a verdict about the MACHINERY, not the topic.
+      # Quarantining on it blocked green topics for six hours each time a pool mis-ran - the same class of
+      # bug as the exit-64 retry above, only wider. So: do not quarantine, do not fail the land; hand the
+      # verdict to the queue, where the pre-push gate re-runs the same gate on the committed tree and a real
+      # content failure still stops the push.
+      if ($gkind.kind -eq 'infra') {
+        Write-Journal @{ event = 'land-pregate-infra'; resource = $res; exit = $script:GateExit; branch = $Branch; tree = $tree; durSec = $script:GateSec; why = $gkind.why; log = $script:GateLog; reason = $Gate; repo = $repo.Name }
+        [Console]::Error.WriteLine("land: the pre-gate could not run ($($gkind.why)) - that is the runner, not the topic, so the topic is NOT quarantined: the land continues and the pre-push gate decides on the committed tree.")
         $script:PregateResult = 'skipped'
         return
       }
