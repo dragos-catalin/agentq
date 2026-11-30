@@ -109,6 +109,27 @@ Check 'C: the failure journal row carries the kind' ($v2txt -match "event = 'lan
 Check 'C: the cloud row sets a reason on a fail' ($cltxt -match "if \(\`$ev -eq 'cloud-fail'\) \{ \`$j\.reason = Get-CloudFailReason")
 Check 'C: the timeout row names the machine' ($cltxt -match "no result before the deadline.*the machine or the network, not the command")
 
+# ------------------------------------------- part D: the IN-QUEUE gate failure (the second decision site)
+Write-Host ''
+Write-Host '=== D) the in-queue gate failure is classified, and infra never quarantines ==='
+# The pre-gate is not the only place a gate verdict decides a topic's fate: the in-queue gate fails INSIDE
+# the cap-1 land lock, where a wrong quarantine is the most expensive. A mutation that drops the guard must
+# make this part go red.
+$dTxt = $v2txt
+if ($env:AQGK_MUTATE -eq 'nogueard') {
+  $mid = $dTxt -replace "if \(\`$gkind\.kind -eq 'infra'\) \{\r?\n", "if (`$false) {`n"
+  if ($mid -ne $dTxt) { $dTxt = $mid } else { Write-Host 'mutation nogueard did not apply' -ForegroundColor Red; exit 1 }
+}
+Check 'D: the in-queue failure also calls Get-GateFailureKind (on $gx)' ($dTxt -match 'Get-GateFailureKind -ExitCode \$gx')
+Check 'D: the land-gate-failed row carries the kind' ($dTxt -match "event = 'land-gate-failed'.*?kind = \`$gkind\.kind")
+Check 'D: an infra in-queue verdict journals land-gate-infra' ($dTxt -match "event = 'land-gate-infra'")
+Check 'D: an infra in-queue verdict does NOT quarantine (guards the branch that calls Set-LandQuarantine)' (
+  $dTxt -match "(?ms)if \(\`$gkind\.kind -eq 'infra'\) \{.*?\} elseif \(@\(\`$picked\)\.Count -eq 1\).*?Set-LandQuarantine")
+Check 'D: the quarantine branch is an ELSEIF of the infra guard (they are mutually exclusive)' (
+  $dTxt -match "\} elseif \(@\(\`$picked\)\.Count -eq 1\) \{")
+Check 'D: nothing is pushed on an infra verdict either (the same failExit = 6 path)' (
+  $dTxt -match "(?ms)kind -eq 'infra'\).*?failExit = 6; return")
+
 Write-Host ''
 if ($fail) { Write-Host "TEARDOWN: $fail FAILED" -ForegroundColor Red; exit 1 }
 Write-Host 'OK: all land/cloud failure-kind assertions passed'
