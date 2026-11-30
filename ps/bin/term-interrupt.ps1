@@ -30,7 +30,17 @@ param([int]$ShellPid, [int]$ChildPid, [double]$StepSec = 5, [switch]$KillShell, 
 # nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
 # script dies before its first line. Measured live: this hook stopped starting its audit,
 # and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
-if (-not $SignalTool) { $SignalTool = $PSScriptRoot }
+# The fallback must name the FILE, never the directory: `pwsh -File <dir>` dies with
+# "The argument '<dir>' is not recognized as the name of a script file" and then EVERY step that has to
+# signal the console (ctrl+c, ctrl+break, the "Terminate batch job (Y/N)?" answer) silently does nothing,
+# while the steps that kill processes still pass. Measured 2026-11-30 via test-term-interrupt.ps1: 3 FAILs
+# (`ctrl+c stops an interruptible command`, `a batch file stuck at Terminate batch job`, `-KillShell closes
+# an idle terminal by itself`) -- the tool's own fallback handed `ps\bin` to `pwsh -File`.
+if (-not $SignalTool) { $SignalTool = Join-Path $PSScriptRoot 'console-signal.ps1' }
+if (-not (Test-Path -LiteralPath $SignalTool -PathType Leaf)) {
+  [Console]::Error.WriteLine("term-interrupt: the signalling helper is not a file: '$SignalTool' (expected console-signal.ps1 next to this script)")
+  exit 2
+}
 $ErrorActionPreference = 'Stop'
 $shells = 'pwsh.exe', 'powershell.exe', 'cmd.exe', 'bash.exe'
 function Get-Procs { $m = @{}; foreach ($p in Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate) { $m[[int]$p.ProcessId] = $p }; $m }
