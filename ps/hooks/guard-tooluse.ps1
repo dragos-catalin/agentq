@@ -96,8 +96,14 @@ function Deny-Exit {
 function Flush-Stderr {
   $t = $script:DenyWriter.ToString(); if ($t) { $script:RealStderr.Write($t) }
   # Allow path only (Deny-Exit never calls this): surface a non-blocking advisory to the agent.
-  if ($script:SharedWarn -and $payload.PSObject.Properties.Name -contains 'hook_event_name') {
-    @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; additionalContext = $script:SharedWarn } } | ConvertTo-Json -Compress -Depth 4 | Write-Output
+  # ONE JSON object ALWAYS. The askQuestions closing-step advisory (2026-11-30) rides here beside the
+  # shared-clone one: both can fire on the same call, they are different complaints, and emitting two
+  # documents would make VS Code parse the first and drop the rest.
+  $notes = @()
+  if ($script:SharedWarn) { $notes += $script:SharedWarn }
+  if ($script:AskWarn) { $notes += $script:AskWarn }
+  if ($notes.Count -and $payload.PSObject.Properties.Name -contains 'hook_event_name') {
+    @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; additionalContext = ($notes -join "`n`n") } } | ConvertTo-Json -Compress -Depth 4 | Write-Output
   }
 }
 
@@ -156,6 +162,67 @@ foreach ($container in $payload.tool_input, $payload.toolInput) {
   }
 }
 if ($isEditTool) { $cmd = '' }
+
+# ---- the askQuestions CLOSING STEP (owner 2026-11-30) -----------------------------------------------
+# His words: "the format of the agents' askQuestions is not the right final question -- it should give me
+# the two options, whether I have anything to add, or finish the work and the ticked ideas and stop after
+# that turn, or let me write free text with what else I have".
+#
+# WHY IT WAS WRONG: the always-on rules prescribe the OPPOSITE shape and were never updated --
+#   agent-behavior.md : "a free-form question, always last (... type: 'text', or an option-less question
+#                        with allowFreeformInput: true)"
+# and so does core.instructions.md ("An askQuestions round ALWAYS ends with a free-form question"). A
+# fresh chat reads that, not the memory note, and produces a bare text box.
+#
+# The product contract is ALREADY right (packages/agent-core/spec/tools-v2.json, ask_user):
+#   "Every round ends with a short closing step the user ticks: 'nothing to add / continue' or
+#    'finish everything and stop after this turn', plus a free-text box."
+# This guard enforces that contract where it can actually be enforced: at the CALL, before the round is
+# shown, so the agent can fix it in the same turn.
+#
+# ADVISORY, never a deny: a badly shaped question still gets an answer, and blocking one would delay the
+# work the user is waiting for. Throttled per session because additionalContext is re-sent and billed on
+# every later model call.
+$script:AskWarn = $null
+if ($tool -match '(?i)ask(questions|user|_user)') {
+  $askIn = $payload.tool_input; if (-not $askIn) { $askIn = $payload.toolInput }
+  $askQs = @()
+  if ($askIn) {
+    $askQs = @($askIn.questions | Where-Object { $_ })
+    # A single-question call arrives flattened: `question` + `options` at the top level.
+    if (-not $askQs.Count -and $askIn.question) {
+      $askQs = @([pscustomobject]@{ question = "$($askIn.question)"; options = @($askIn.options); allowFreeformInput = $askIn.allowFreeformInput })
+    }
+  }
+  if ($askQs.Count) {
+    $askLast = $askQs[$askQs.Count - 1]
+    $askOpts = @($askLast.options)
+    $askLabels = ($askOpts | ForEach-Object { if ($_ -is [string]) { "$_" } else { "$($_.label)" } }) -join ' | '
+    # The discriminator is the STOP option: "nothing to add" alone is a round that can only continue.
+    $askHasStop = $askLabels -match '(?i)stop after (this|the) turn|opre[sș]te[- ]te dup[ăa] acest tur|finalizeaz[ăa] (tot|totul)|finish (everything|all)'
+    $askFree = -not (($askLast.PSObject.Properties.Name -contains 'allowFreeformInput') -and ($askLast.allowFreeformInput -eq $false))
+    $askBad = @()
+    if ($askOpts.Count -lt 2) { $askBad += "the closing step has $($askOpts.Count) option(s)" }
+    elseif (-not $askHasStop) { $askBad += "no option offers to finish everything and stop after this turn" }
+    if (-not $askFree) { $askBad += 'free text is switched off (allowFreeformInput: false)' }
+    if ($askBad.Count) {
+      # One reminder per session per 10 minutes (the shared-clone advisories are event-driven; this one
+      # would otherwise repeat on every round the agent opens).
+      $askSid = "$($payload.session_id)"; if (-not $askSid) { $askSid = 'nosession' }
+      $askStamp = Join-Path (Get-GuardTemp) ("askwarn-" + ($askSid -replace '[^A-Za-z0-9._-]', '_') + '.stamp')
+      $askQuiet = $false
+      try {
+        if (Test-Path -LiteralPath $askStamp) { $askQuiet = ((Get-Date) - (Get-Item -LiteralPath $askStamp).LastWriteTime).TotalMinutes -lt 10 }
+      }
+      catch { $askQuiet = $false }
+      if (-not $askQuiet) {
+        $script:AskWarn = "WARNING (askQuestions closing step): $($askBad -join '; '). Every round must END with a checklist the user TICKS, never a bare text box: option 'Nimic de adaugat - continua' (recommended) and option 'Termina tot ce e bifat si opreste-te dupa acest tur' (NEVER recommended), plus the free-text box he types what else he has into. An option-less or option-single closing question is the shape he complained about on 2026-11-30. Contract: packages/agent-core/spec/tools-v2.json (ask_user). Re-issue the round with that closing step."
+        [Console]::Error.WriteLine($script:AskWarn)
+        try { [IO.File]::WriteAllText($askStamp, (Get-Date).ToString('s')) } catch { }
+      }
+    }
+  }
+}
 
 # ---- slot leases: shared plumbing (ADR 0001) + chat keep-alive (ADR 0009 stage 0, OQ-001) -----------
 # Runs BEFORE every early exit of this script, on every tool call, in Windows PowerShell 5.1 (VS Code)

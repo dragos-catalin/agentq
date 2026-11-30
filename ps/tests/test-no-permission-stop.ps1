@@ -446,7 +446,12 @@ foreach ($raw in @('', '{ not json at all', '{"hook_event_name":"Stop"')) {
 # the guard ran, exactly as a hand edit to the installed copy does. If the hook
 # instead errors, EVERY turn in every session dies, which is strictly worse than
 # letting one bail-out through.
-$brokenDir = Join-Path ([IO.Path]::GetTempPath()) "stopbroken-$PID"
+# INSIDE the per-run state dir this suite already removes. The first version made its own
+# %TEMP%\stopbroken-<pid>, and that was a REAL defect the land gate caught (2026-11-30): the file runs
+# in every land and install gate, so it littered the machine, and check-stop-suite-litter.mjs pins the
+# suite's root count at two -- its mutation arm asserts that deleting the literal cleanup lines leaves
+# exactly two unremoved roots. A third root fails BOTH of its checks, correctly.
+$brokenDir = Join-Path $env:CODAI_STOP_STATE_DIR 'broken-fixture'
 New-Item -ItemType Directory -Force -Path (Join-Path $brokenDir 'lib') | Out-Null
 Copy-Item $hook (Join-Path $brokenDir 'no-permission-stop.ps1') -Force
 Copy-Item $classifierPath (Join-Path $brokenDir 'lib\StopClassifier.psm1') -Force
