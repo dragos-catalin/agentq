@@ -481,7 +481,7 @@ $script:DoctorExit = $null
 # promise. Session liveness is unaffected: line ~2674 renews the session for `since` explicitly.
 # `perf` belongs here too: reading a lane's history must not reap, renew or register anything. The ONE
 # writing form is `agentq perf -RefreshBaseline`, which deliberately clears the flag in its dispatch arm.
-$script:ReadOnly = $Verb.ToLowerInvariant() -in 'status', 'log', 'since', 'lessons', 'metrics', 'doctor', 'help', 'timings', 'perf', 'journal-fsck'
+$script:ReadOnly = $Verb.ToLowerInvariant() -in 'status', 'log', 'since', 'lessons', 'metrics', 'doctor', 'help', 'timings', 'perf', 'journal-fsck', 'identity'
 # $script:JrnlBad counts journal lines skipped for a malformed `ts`. It MUST be defined here, before any
 # verb runs: Read-Journal sets it, but it returns EARLY when there is no journal file, and under
 # StrictMode 3 a later `if ($script:JrnlBad)` in Show-Status/Show-Since then throws (broke 4a/4b of the
@@ -1563,6 +1563,12 @@ function New-Ticket([string]$res, [string]$purpose, [string]$cmd, [string]$repoT
     $t = [ordered]@{
       id = $id; seq = $seq; resource = $res; pid = $owner; procStart = (Iso (Get-ProcStart $owner))
       session = $Session; purpose = $purpose; cmd = $cmd; repo = $repoTop; host = [Environment]::MachineName; user = [Environment]::UserName
+      # Identity program, 2026-11-30: the session is the WINDOW and is shared by every chat of it, so a
+      # holder row that names only the session cannot say WHICH conversation is waiting in this lane. The
+      # chat id comes from the per-tool-call hook (chats/.last.json, written immediately before the call)
+      # or from AGENTQ_CHAT_ID. `subagent`/`parent` are recorded when the environment declares them (the
+      # harness does not set CODAI_SUBAGENT yet; agentq-v2.ps1:1174 already acts on it).
+      chat = "$(Get-CurrentChatId)"; subagent = ($env:CODAI_SUBAGENT -eq '1'); parent = "$($env:AGENTQ_SUBAGENT_PARENT)"
       created = (Iso (Now))
       # v3: priority scheduling. held flips true when the scheduler grants the slot; ready=false
       # while the same run is still blocked on another resource (backfill skips it).
@@ -3220,6 +3226,7 @@ $script:AqHelp = [ordered]@{
   'acquire' = @{ g = 'Queue & run'; u = 'acquire -Resource R [-Purpose p] [-Capacity n] [-NoWait]'; d = 'low-level: take one ticket and print its id (scripting; `run` does this for you)' }
   'release' = @{ g = 'Queue & run'; u = 'release -Resource R -Id <ticket> [-Reason "..."]'; d = 'low-level: give back a ticket taken with `acquire`' }
   'status' = @{ g = 'Queue & run'; u = 'status [<repo>] [-All] [-Json]'; d = 'who holds what, waiters, stale, marks, leases, releases, load'; e = 'agentq status --json | ConvertFrom-Json' }
+  'identity' = @{ g = 'Queue & run'; u = 'identity [-All] [-Json]'; d = 'MY identity tuple (session, chat, subagent) and everything my session holds: each slot with the CHAT bound to it, each lane with the chat waiting in it. Session = the WINDOW (shared by every terminal, chat and subagent), chat = the conversation. Read-only; -All prints every session so a foreign holder can be attributed'; e = 'agentq identity -All' }
   'log' = @{ g = 'Queue & run'; u = 'log [-Last 30] [-All] [-Json]'; d = 'recent journal: queued/start/done/fail/break/mark/note/commit' }
   'since' = @{ g = 'Queue & run'; u = 'since [-Hours 12] [-Json]'; d = 'what changed in this repo: journal + git log' }
   'journal-fsck' = @{ g = 'Queue & run'; u = 'journal-fsck [-Json]'; d = 'scan the whole coord journal for a line with a malformed `ts` (the 2026-11-29 crash class): groups the offenders by event/tool and prints the repair rule. Read-only; exits 1 when any line is malformed (a cron/gate can watch it)'; e = 'agentq journal-fsck -Json' }
@@ -3279,6 +3286,107 @@ $script:AqHelp = [ordered]@{
   'task' = @{ g = 'Tracking'; u = 'task -- add|claim|next|block|done|show|list [flags]'; d = 'a claimable task; claim is atomic across agents, next skips open dependencies'; e = 'agentq task -- list --json' }
   'help' = @{ g = 'Help'; u = 'help [<verb>]'; d = 'this index, or one verb''s usage and an example'; e = 'agentq help land' }
 }
+# Identity read-back (owner program, 2026-11-30): answer "which CHAT holds which LANE and which SLOT" in
+# one command. The SESSION key is the WINDOW (`term-<AgentHostPid>`): every terminal, every chat of that
+# window and every subagent of those chats reports the same session, so a session alone cannot say who is
+# holding a lane or a slot. What is unique per conversation is the CHAT id; it is recorded on the agent
+# registry (Register-Agent) and on every journal line (Write-Journal) and on every queue ticket
+# (New-Ticket), and a lease carries it in its `<lease>.json.chat` sidecar, written by the per-tool-call
+# guard hook. This verb only reads that back - it never queues, never reaps, never renews.
+# RESIDUAL, stated rather than hidden: the subagent column says what the ENVIRONMENT declares
+# (CODAI_SUBAGENT), and nothing in this harness sets it yet, so a fan-out of subagents is legible only as
+# "several chats of one session". Recording the parent on the hook side is an owner-ticket change.
+function Get-IdentityChats([string]$LeaseFile) {
+  $cf = "$LeaseFile.chat"
+  if (-not [IO.File]::Exists($cf)) { return @() }
+  try { return @(P ([IO.File]::ReadAllText($cf) | ConvertFrom-Json) 'chats' @() | ForEach-Object { "$_" } | Where-Object { $_ }) } catch { return @() }
+}
+function Get-LeaseIdentityRows {
+  $out = @()
+  $dir = Join-Path $Root 'leases'
+  if (-not (Test-Path -LiteralPath $dir)) { return $out }
+  foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
+    $l = $null
+    try { $l = [IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json } catch { continue }
+    $created = ParseUtcOrNull (P $l 'created' $null)
+    if (-not $created) { $created = $file.LastWriteTimeUtc }
+    $out += [pscustomobject]@{
+      session = "$(P $l 'session' '')"; chats = ((Get-IdentityChats $file.FullName) -join ',')
+      repo = "$(P $l 'repo' '')"; slot = "$(P $l 'slot' '')"; role = "$(P $l 'role' '')"
+      ageMin = [math]::Round(((Now) - $created).TotalMinutes, 1); purpose = "$(P $l 'purpose' '')"
+    }
+  }
+  @($out | Sort-Object ageMin)
+}
+function Get-TicketIdentityRows {
+  $out = @()
+  $dir = Join-Path $Root 'queues'
+  if (-not (Test-Path -LiteralPath $dir)) { return $out }
+  foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
+    $t = $null
+    try { $t = [IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json } catch {
+      $script:IdentitySkipped += "$(Split-Path (Split-Path $file.FullName -Parent) -Leaf)/$($file.Name) (unparsable)"
+      continue
+    }
+    # A ticket always carries both fields (New-Ticket). Anything else in a queue folder - the scheduler's
+    # `adaptive.json` capacity hint, a leftover `.tmp` - is NOT a lane row; it is counted and reported.
+    if (-not (($t.PSObject.Properties.Name -contains 'resource') -and ($t.PSObject.Properties.Name -contains 'held'))) {
+      $script:IdentitySkipped += "$(Split-Path (Split-Path $file.FullName -Parent) -Leaf)/$($file.Name)"
+      continue
+    }
+    $created = ParseUtcOrNull (P $t 'created' $null)
+    if (-not $created) { $created = $file.LastWriteTimeUtc }
+    $out += [pscustomobject]@{
+      resource = "$(P $t 'resource' '')"; state = $(if ([bool](P $t 'held' $false)) { 'holder' } else { 'waiter' })
+      lane = "$(P $t 'lane' '')"; session = "$(P $t 'session' '')"; chat = "$(P $t 'chat' '')"
+      ageMin = [math]::Round(((Now) - $created).TotalMinutes, 1); purpose = "$(P $t 'purpose' '')"
+    }
+  }
+  @($out | Sort-Object ageMin)
+}
+function Show-Identity {
+  $script:IdentitySkipped = @()
+  $meChat = "$(Get-CurrentChatId)"
+  $sub = ($env:CODAI_SUBAGENT -eq '1' -or $env:AGENTQ_FAIL_FAST -eq '1')
+  $myLeases = @(Get-LeaseIdentityRows | Where-Object { $_.session -eq "$Session" })
+  $myTickets = @(Get-TicketIdentityRows | Where-Object { $_.session -eq "$Session" })
+  if ($Json) {
+    [pscustomobject]@{
+      me = [pscustomobject]@{ session = "$Session"; chat = $meChat; subagent = $sub; cwd = "$(Get-Location)"; host = "$([Environment]::MachineName)"; user = "$([Environment]::UserName)" }
+      leases = $(if ($All) { Get-LeaseIdentityRows } else { $myLeases })
+      tickets = $(if ($All) { Get-TicketIdentityRows } else { $myTickets })
+      skipped = @($script:IdentitySkipped)
+    } | ConvertTo-Json -Depth 5
+    return
+  }
+  Write-Output '== me'
+  Write-Output ("  session   {0}   (the WINDOW key: every terminal, chat and subagent of that window)" -f $Session)
+  Write-Output ("  chat      {0}" -f $(if ($meChat) { $meChat } else { '(unknown - no hook wrote chats/.last.json in the last 30 s; set AGENTQ_CHAT_ID)' }))
+  Write-Output ("  subagent  {0}" -f $(if ($sub) { 'yes' } else { 'no' }))
+  Write-Output ("  cwd       {0}" -f (Get-Location))
+  Write-Output ("  host      {0}/{1}" -f [Environment]::MachineName, [Environment]::UserName)
+
+  $leases = if ($All) { Get-LeaseIdentityRows } else { $myLeases }
+  $tickets = if ($All) { Get-TicketIdentityRows } else { $myTickets }
+  Write-Output ''
+  Write-Output ("== slots {0}" -f $(if ($All) { '(every session)' } else { '(mine)' }))
+  if (-not $leases) { Write-Output '  (none)' }
+  else {
+    foreach ($l in $leases) {
+      Write-Output ("  {0,-22} {1,-11} {2,-9} {3,7}m  chat {4,-34} {5}" -f "$($l.session)", "$($l.repo)/$($l.slot)", "$($l.role)", $l.ageMin, $(if ($l.chats) { $l.chats } else { '-' }), $l.purpose)
+    }
+  }
+  Write-Output ''
+  Write-Output ("== lanes {0}" -f $(if ($All) { '(every session)' } else { '(mine)' }))
+  if (-not $tickets) { Write-Output '  (none)' }
+  else {
+    foreach ($t in $tickets) {
+      Write-Output ("  {0,-24} {1,-7} {2,-7} {3,7}m  chat {4,-34} {5}" -f $t.resource, $t.state, $t.lane, $t.ageMin, $(if ($t.chat) { $t.chat } else { '-' }), $t.purpose)
+    }
+  }
+  if (@($script:IdentitySkipped).Count) { Write-Output ("  (not a ticket, skipped: {0})" -f ((@($script:IdentitySkipped) | Select-Object -Unique) -join ', ')) }
+  if (-not $All) { Write-Output '' ; Write-Output '(-All prints every session, subagents included, so a foreign holder can be attributed)' }
+}
 function Show-AgentqHelp([string]$For) {
   if ($For) {
     if ($script:AqHelp.Contains($For)) {
@@ -3311,6 +3419,7 @@ switch ($Verb.ToLowerInvariant()) {
   'run' { Invoke-Run }
   'commit' { Invoke-Commit }
   'status' { Show-Status }
+  'identity' { Show-Identity }
   'log' { Show-Log }
   'since' { Show-Since }
   'journal-fsck' { Show-JournalFsck }

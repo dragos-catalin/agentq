@@ -160,6 +160,81 @@ if ($mutated -ne $mutSrc) {
     Check 'mutant KILLED (a journal line without the chat is what the check refuses)' ($mChat -ne $chatId) "mutant chat=[$mChat]"
 }
 
+# ---- the tuple on the ticket, and the read-back (identity program, slice 3) -----------------
+# `agentq acquire` is the one verb that leaves a REAL ticket on disk after it returns, so this drives the
+# shipped code path with no race and no sleeping: the ticket must name the chat (the conversation) next to
+# the session (the window) and the lane (the queue it is waiting in).
+Write-Output '== the ticket names the chat and the lane =='
+$home3 = Join-Path $tmp 'coord3'
+$qdir = Join-Path $home3 'queues\build_identtest'
+New-Item -ItemType Directory -Force -Path $qdir | Out-Null
+# The identity this block works under: the whole point is that the CHAT is stamped next to the SESSION, and
+# AGENTQ_HOME keeps every fixture (ticket, lease, queue) inside the sandbox - never the real coord store.
+$env:AGENTQ_HOME = $home3; $env:AGENTQ_SESSION = 'idsess'; $env:AGENTQ_CHAT_ID = 'idsess-chat'
+$env:AGENTQ_NO_ADMISSION = '1'; $env:AGENTQ_NO_SIGNAL = '1'; $env:AGENTQ_NO_REGISTRY = '1'
+function PropOf($o, [string]$n) {
+    if ($o -and ($o.PSObject.Properties.Name -contains $n)) { return "$($o.$n)" }
+    return '<absent>'
+}
+$tid = (& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $aq acquire -Resource 'build:identtest' -Purpose 'identity probe' 2>&1) -join ' '
+$tfile = Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'adaptive*' } | Select-Object -First 1
+Check 'acquire left a ticket on disk' ($null -ne $tfile) "id=$tid files=$((Get-ChildItem $qdir -File -ErrorAction SilentlyContinue).Count)"
+if ($tfile) {
+    $tk = [IO.File]::ReadAllText($tfile.FullName) | ConvertFrom-Json
+    $tChat = PropOf $tk 'chat'; $tLane = PropOf $tk 'lane'; $tSess = PropOf $tk 'session'
+    Check 'the ticket names the chat' ($tChat -eq 'idsess-chat') "chat=[$tChat]"
+    Check 'the ticket names the lane' ($tLane -ne '' -and $tLane -ne '<absent>') "lane=[$tLane]"
+    Check 'the ticket still names the session (the window key)' ($tSess -eq 'idsess') "session=[$tSess]"
+}
+
+# The read-back: a FOREIGN session's lease (with the chat the guard hook bound to it, in the .chat sidecar)
+# plus the scheduler's capacity hint in the same queue folder as a ticket.
+Write-Output '== identity reads the tuple back =='
+$ldir = Join-Path $home3 'leases\demo'
+New-Item -ItemType Directory -Force -Path $ldir | Out-Null
+$fixLease = [ordered]@{ leaseId = 'deadbeef'; repo = 'demo'; slot = 'slot-1'; role = 'task'; path = 'X:\demo'; branch = 'b'; purpose = 'fixture lease'; session = 'term-999'; pid = 4; created = ((Get-Date).ToUniversalTime().ToString('o')); host = 'H'; claims = @() }
+[IO.File]::WriteAllText((Join-Path $ldir 'slot-1.json'), ($fixLease | ConvertTo-Json -Compress))
+[IO.File]::WriteAllText((Join-Path $ldir 'slot-1.json.chat'), ((@{ leaseId = 'deadbeef'; chats = @('chat-foreign-1') }) | ConvertTo-Json -Compress))
+[IO.File]::WriteAllText((Join-Path $qdir 'adaptive.json'), '{"cap":2}')
+$out = (& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $aq identity -All 2>&1) -join "`n"
+Check 'identity prints my chat' ($out -match [regex]::Escape('e22e5edc') -or $out -match 'idsess-chat') "my chat missing"
+Check 'identity names a foreign session' ($out -match 'term-999')
+Check 'identity shows the chat bound to that lease' ($out -match 'chat-foreign-1')
+Check 'identity does not read the scheduler hint as a lane' ($out -match 'not a ticket, skipped')
+$json = (& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $aq identity -All -Json 2>&1) -join "`n"
+Check 'identity -Json parses' ($(try { [void]($json | ConvertFrom-Json); $true } catch { $false }))
+
+# Mutation A: without the stamp the ticket no longer names the chat.
+Write-Output '== the ticket chat can fail (mutation) =='
+$binCopy3 = Join-Path $tmp 'bin-mutant3'
+Copy-Item $bin $binCopy3 -Recurse -Force
+$mutAq3 = Join-Path $binCopy3 'agentq.ps1'
+$src3 = [IO.File]::ReadAllText($mutAq3)
+$mut3 = $src3.Replace('chat = "$(Get-CurrentChatId)"', 'chat = ""')
+Check 'the ticket-chat mutation applies (not a no-op)' ($mut3 -ne $src3)
+if ($mut3 -ne $src3) {
+    [IO.File]::WriteAllText($mutAq3, $mut3, (New-Object Text.UTF8Encoding($false)))
+    Remove-Item $qdir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $qdir | Out-Null
+    [void](& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $mutAq3 acquire -Resource 'build:identtest' -Purpose 'identity probe' 2>&1)
+    $mt = Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'adaptive*' } | Select-Object -First 1
+    $mChat = if ($mt) { PropOf ([IO.File]::ReadAllText($mt.FullName) | ConvertFrom-Json) 'chat' } else { '<no ticket>' }
+    Check 'mutant KILLED (a ticket without the chat is what the check refuses)' ($mChat -ne 'idsess-chat') "mutant chat=[$mChat]"
+}
+
+# Mutation B: drop the ticket predicate and the scheduler hint is read as a lane row again.
+Write-Output '== the non-ticket guard can fail (mutation) =='
+$mut3b = $src3.Replace('if (-not (($t.PSObject.Properties.Name -contains ''resource'') -and ($t.PSObject.Properties.Name -contains ''held''))) {', 'if ($false) {')
+Check 'the non-ticket mutation applies (not a no-op)' ($mut3b -ne $src3)
+if ($mut3b -ne $src3) {
+    $binCopy4 = Join-Path $tmp 'bin-mutant4'
+    Copy-Item $bin $binCopy4 -Recurse -Force
+    $mutAq4 = Join-Path $binCopy4 'agentq.ps1'
+    [IO.File]::WriteAllText($mutAq4, $mut3b, (New-Object Text.UTF8Encoding($false)))
+    $out4 = (& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $mutAq4 identity -All 2>&1) -join "`n"
+    Check 'mutant KILLED (a hint file read as a lane is what the check refuses)' ($out4 -notmatch 'not a ticket, skipped') "skipped-line present=$($out4 -match 'not a ticket, skipped')"
+}
+
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output ''
 if ($fail) { Write-Output "FAIL $fail"; exit 1 }
