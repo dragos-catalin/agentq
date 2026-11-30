@@ -3455,14 +3455,27 @@ function Invoke-LandSet([object[]]$set) {
         $gx = $script:GateExit
         if ($script:LandAcc) { $script:LandAcc.gateRuns = [int]$script:LandAcc.gateRuns + 1; $script:LandAcc.gateSec = [int]$script:LandAcc.gateSec + [int]$script:GateSec }
         if ($gx) {
-          Write-Journal @{ event = 'land-gate-failed'; resource = $res; exit = $gx; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $Gate; paths = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
+          # Classify the in-queue failure exactly as the pre-gate does (Get-GateFailureKind): this is the
+          # SECOND place a gate verdict decides a topic's fate, so it needs the same red-vs-infra read. A
+          # gate that never judged the tree must not quarantine the branch for 6 h - that was the whole
+          # point of the pre-gate change, and this path fires INSIDE the cap-1 land lock, where a wrong
+          # quarantine is the most expensive. The log is read only on a failure.
+          $kindLog = $null
+          if ($script:GateLog) { try { $kindLog = Get-Content -LiteralPath $script:GateLog -Raw -ErrorAction SilentlyContinue } catch { $kindLog = $null } }
+          $gkind = Get-GateFailureKind -ExitCode $gx -DurSec $script:GateSec -FailedMembers $script:GateFailedMembers -LogText $kindLog
+          Write-Journal @{ event = 'land-gate-failed'; resource = $res; exit = $gx; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $Gate; kind = $gkind.kind; why = $gkind.why; paths = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
           # 2026-11-29: when the pick is a SINGLE topic it is the culprit by construction (the batch was
           # already bisected down to it), so quarantine the branch. Without this a topic that fails the
           # LAND gate kept being re-absorbed into the next batch and re-failing under the cap-1 mutex:
           # measured today, one such loop held land:codai 165 min with 16 waiters, 3 land-gate-failed
           # events and nothing landed. The batch picker skips a quarantined topic, so the rest of the
           # queue proceeds; an explicit `agentq land -Branch <b>` still runs a fresh gate and clears it.
-          if (@($picked).Count -eq 1) {
+          if ($gkind.kind -eq 'infra') {
+            # An infra verdict: nothing pushed (we have no verdict on the tree, so pushing blind is not an
+            # option), but the topic is NOT blamed - no quarantine, so a retry re-runs the same gate.
+            Write-Journal @{ event = 'land-gate-infra'; resource = $res; exit = $gx; why = $gkind.why; paths = @($picked | ForEach-Object { $_.branch }); log = $script:GateLog; repo = $repo.Name }
+            [Console]::Error.WriteLine("land: the gate could not run ($($gkind.why)) - that is the runner, not the topic, so NOTHING is quarantined: fix the machinery and land again; the same gate will re-run.")
+          } elseif (@($picked).Count -eq 1) {
             $qTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
             $qWhy = "$Gate failed$(if (@($script:GateFailedMembers).Count) { " in $(@($script:GateFailedMembers) -join ', ')" }); the topic is quarantined so a batch will not absorb it"
             Set-LandQuarantine $repo.Name $picked[0].branch $qTree $qWhy
