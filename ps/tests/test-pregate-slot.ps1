@@ -121,6 +121,11 @@ Check 'B: pregate-1 is still the pre-gate''s' (Test-Path -LiteralPath ("$env:COD
 $v2t = [IO.File]::ReadAllText((Join-Path $bin 'agentq-v2.ps1'))
 Check 'B: the D5 reuse path is skipped for the pre-gate role' ($v2t.Contains("if (-not `$Wait -and `$Role -ne 'pregate')")) 'the reuse predicate does not exclude pregate'
 Check 'B: and is still taken for every other role (no regression for workers)' (($v2t.Contains('$script:ReuseRole')) -or $v2t.Contains('Get-SlotReuse')) 'the reuse machinery is gone'
+# The ORDER matters and is pinned here: the pre-gate must try its own family FIRST (that is what removes the
+# two measured refusals) and still fall back to scratch when the family is absent or busy, so a repo with
+# `pregateSlots: 0` - and every machine before this change - keeps the previous behaviour exactly.
+Check 'B: the pre-gate tries its own role before scratch' ($v2t.Contains("if ((Get-PregateSlotCount `$repo.Name) -gt 0) { `$roles += 'pregate' }") -and $v2t.Contains("`$roles += 'scratch'")) 'the role order is not pregate-then-scratch'
+Check 'B: the rental is a loop over those roles (so a busy family falls back)' ($v2t.Contains('foreach ($rl in $roles)')) 'the fallback loop is gone'
 
 Write-Host ''
 Write-Host '=== C) the family SIZE, in the real Get-PregateSlotCount text ==='
