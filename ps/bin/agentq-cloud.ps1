@@ -141,6 +141,21 @@ function Get-CloudBeatLine([string]$JobId, [double]$WaitMin, [int]$QuietSec, [do
   $kb = $PrintedKB.ToString('0.0', $ic)
   "[agentq-cloud] {0} still in flight (queued {1} min ago, remote log silent {2}s, {3} KB streamed, deadline {4:HH:mm:ss}Z)" -f $JobId, $wMin, $QuietSec, $kb, $DeadlineUtc
 }
+# WHY a cloud run failed, in one line (2026-11-30). A `cloud-fail` row carried `reason` only when the run
+# timed out OR the client threw; a run whose result.json DID arrive but whose command exited non-zero wrote
+# NO reason at all. Measured over 7 days: 1007 of 1062 `cloud-fail` rows were empty, so neither the
+# operator nor the land gate could tell a workspace that could not install from a command that genuinely
+# failed - the two need opposite responses (retry the machine vs fix the branch). The runner already
+# reports the phase timings, so the class is derivable: a run phase that never reached a positive duration
+# means the failure was the MACHINE, not the command. Pure, so the suite can drive it with the real shapes.
+function Get-CloudFailReason([int]$Exit, $Phases) {
+  $ph = { param($n) if ($Phases -and $Phases.PSObject -and $Phases.PSObject.Properties[$n]) { "$($Phases.$n)" } else { '' } }
+  $syn = & $ph 'sync'; $ins = & $ph 'install'; $run = & $ph 'run'
+  if ($run -match '^\d+$' -and [int]$run -gt 0) { return "the command ran and exited $Exit (sync $syn, install $ins, run ${run}s)" }
+  $parts = @(); if ($syn) { $parts += "sync $syn" }; if ($ins) { $parts += "install $ins" }; if ($run) { $parts += "run $run" }
+  $detail = if ($parts.Count) { " ($($parts -join ', '))" } else { '' }
+  "the command never reached the run phase$detail - the failure was the machine, not the command (exit $Exit)"
+}
 function Write-Journal([hashtable]$e) {
   # `ts` MUST be ISO-8601 UTC: ONE non-ISO value poisons every reader (2026-11-29). This writer stamps
   # its own time; a caller-supplied non-ISO `ts` is kept under `stamp`, never written as `ts`.
@@ -813,7 +828,7 @@ try {
   }
   $end = [DateTime]::UtcNow
   if (-not $result) {
-    Write-Journal @{ event = 'cloud-fail'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; reason = 'no result before deadline'; holdSec = [math]::Round(($end - $t0).TotalSeconds, 1); waitSec = 0 }
+    Write-Journal @{ event = 'cloud-fail'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; reason = 'no result before the deadline - the run never reported back, so this is the machine or the network, not the command'; holdSec = [math]::Round(($end - $t0).TotalSeconds, 1); waitSec = 0 }
     # A run with no result still owes the repo its evidence: whatever log had been streamed, so a wedged
     # run is a dated artefact rather than a story (exit 3 = timed out waiting after submit).
     try {
@@ -830,6 +845,9 @@ try {
     exit = [int]$result.exit; waitSec = $waitSec; submitSec = $submitSec; holdSec = [double]$result.durSec; durSec = [math]::Round(($end - $t0).TotalSeconds, 1)
     phases = $(if ($result.PSObject.Properties['phases']) { $result.phases } else { @{} }); host = $(if ($result.PSObject.Properties['host']) { $result.host } else { '' }); resumeFrom = $resumeFrom }
   if ($null -ne $resumeSec) { $j.resumeSec = $resumeSec }
+  # A failing run must NAME WHY (see Get-CloudFailReason): this path used to write no reason at all, which
+  # is where 1007 of the 1062 empty `cloud-fail` rows came from.
+  if ($ev -eq 'cloud-fail') { $j.reason = Get-CloudFailReason -Exit ([int]$result.exit) -Phases $result.phases }
   Write-Journal $j
   $ph = $result.PSObject.Properties['phases']; $ph = if ($ph) { $ph.Value } else { $null }
   $P = { param($n) if ($ph -and $ph.PSObject.Properties[$n]) { $ph.$n } else { '-' } }

@@ -160,6 +160,7 @@
       "install wiring",
       "land gate pool",
       "pregate slot",
+      "land failure kind",
       "stalled reap hook",
       "status readonly",
       "journal ts",

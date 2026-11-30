@@ -198,6 +198,10 @@ $suites = [ordered]@{
   # share). Measured: 191 of 349 `land-pregate-skipped` in 7 days were slot starvation, and a skipped
   # pre-gate runs the whole 5-40 min gate inside the cap-1 land lock (land:codai p90 1827 s).
   'pregate slot'   = @('-File', (Join-Path $PSScriptRoot 'test-pregate-slot.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-11-30: WHAT a failed gate/cloud run MEANS - 'red' (the topic) vs 'infra' (the machinery). A gate
+  # that never judged the tree used to quarantine the branch for six hours; 1007 of 1062 `cloud-fail` rows
+  # carried no reason. Both classifications are pure, so this suite drives the real text.
+  'land failure kind' = @('-File', (Join-Path $PSScriptRoot 'test-land-failure-kind.ps1'))
   # 2026-11-23: the waiter reaps a wedged land holder whose gate is green (land-autoreap) and puts its own
   # ticket back at the HEAD of the queue when its window expires instead of leaving (land-requeue).
   'land reap'      = @('-File', (Join-Path $PSScriptRoot 'test-land-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
