@@ -70,3 +70,30 @@ with `if (-not $script:LastHookTimedOut) { ... }` and the suite continues.
 - Mutation harness: **30/30 killed**, including the dangling comma and the fail-closed loader.
 - Hygiene gate: `PASS 0 wildcard deletes, 0 param-default quirks, detector mutation-checked`.
 - `session-start.ps1` starts its audit again (stub fixture marker + real audit lease).
+
+## Round 22 — the askQuestions CLOSING STEP is enforced at the call (owner, 2026-11-30)
+
+He reported the same thing twice: a round should end by offering him **the two options** — whether he
+has anything to add, or *finish the work and the ticked ideas and stop after this turn* — plus a box
+where he types what else he has.
+
+**Why it kept happening (measured):** the always-on rule files prescribe the opposite shape.
+``~/.claude/rules/agent-behavior.md:61`` says *"Never send a round without a free-form question, LAST
+... (``type: 'text'``, or an option-less question with ``allowFreeformInput: true``)"* and
+``~/.copilot/instructions/core.instructions.md:196`` says *"An askQuestions round ALWAYS ends with a
+free-form question"*. A fresh chat reads those, not the memory note that was already correct, so every
+agent produced the bare text box. The product contract was right all along
+(``packages/agent-core/spec/tools-v2.json``, ``ask_user``).
+
+**What this repo now enforces:** ``ps/hooks/guard-tooluse.ps1`` inspects the ``askQuestions`` payload on
+the call, before the round is shown, and advises when the LAST question is not that checklist —
+fewer than two options, no option that finishes and stops, ``allowFreeformInput: false``, or the ideas
+``multiSelect`` left last. Advisory, never a deny; throttled to one reminder per session per 10 minutes.
+``ps/tests/test-guard-ask-closing.ps1`` (13 cases + a mutant; PASS on pwsh 7 and Windows PowerShell 5.1)
+is the proof, and the config gate runs it.
+
+**Two gate findings from the same day are worth remembering** — both were REAL and the land gate was
+right to refuse the first attempt: a fail-open fixture that made its own ``%TEMP%`` root littered the
+machine and broke ``check-stop-suite-litter``'s pin of two roots (fixed by nesting the fixture in the
+per-run state dir), and the live ``session-start.ps1`` announced *"the Kodwen gateway"*, a legacy-brand
+string on a display surface.
