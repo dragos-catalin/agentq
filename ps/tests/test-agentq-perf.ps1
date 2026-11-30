@@ -294,6 +294,48 @@ try {
   Check 'a run over 2x its lane reference IS listed' ($script:LastOut -match '== slow runs')
   Run-Aq $Aq @('perf', '-Trend', '-Repo', (Split-Path -Leaf $repo))
   Check '`perf -Trend -Repo <name>` prints without error' ($script:LastExit -eq 0) "got $($script:LastExit)"
+
+  # ---- metric_sample + LOAD BAND (2026-11-30) ---------------------------------------------------
+  # A synthetic version of the EXISTING stores (no second store is built): 6 idle hooks near a low-load
+  # probe sample and 6 loaded hooks near a high-load one. The report must split them into two bands.
+  # MUTATION: raising the cap past every load merges the bands - so the split is proven load-driven.
+  $hdir = Join-Path $env:AGENTQ_HOME 'hooks'; $ldir = Join-Path $env:AGENTQ_HOME 'load'
+  New-Item -ItemType Directory -Force $hdir, $ldir | Out-Null
+  $now = [DateTime]::UtcNow; $hl = @(); $pl = @()
+  for ($i = 0; $i -lt 12; $i++) {
+    $ts = $now.AddMinutes(-$i - 1)
+    $ms = if ($i -lt 6) { 100 + $i * 10 } else { 900 + $i * 10 }
+    $hl += (@{ ts = $ts.ToString('o'); ms = $ms; startMs = $null; tool = 'run_in_terminal'; verb = ''; deny = $false; session = 's' } | ConvertTo-Json -Compress)
+    $pl += (@{ ts = $ts.ToString('o'); ms = 20.0; cpu = $(if ($i -lt 6) { 0.10 } else { 0.80 }); src = 'agentq'; idleSec = 5.0 } | ConvertTo-Json -Compress)
+  }
+  [IO.File]::WriteAllLines((Join-Path $hdir 'cost-20261130.jsonl'), $hl, [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllLines((Join-Path $ldir 'probe-20261130.jsonl'), $pl, [Text.UTF8Encoding]::new($false))
+  Run-Aq $Aq @('perf', '-Kind', 'hook', '-Tool', 'run_in_terminal', '-Since', '24h', '-Json')
+  Check '`perf -Kind hook -Tool ... -Json` exits 0' ($script:LastExit -eq 0) "got $($script:LastExit)"
+  $ms = Get-AqJson $script:LastOut
+  Check 'the metric report reads the EXISTING stores (kind=hook, load cap 0.35)' ($null -ne $ms -and $ms.loadCap -eq 0.35 -and @($ms.groups).Count -ge 1) "groups=$(@($ms.groups).Count)"
+  $g = @($ms.groups | Where-Object { "$($_.key)" -like '*hook*' })[0]
+  Check 'IDLE and LOADED bands split by the load (idleP50 low, loadedP50 high)' ($null -ne $g -and $g.idleP50 -lt 200 -and $g.loadedP50 -gt 800) "idle=$($g.idleP50) loaded=$($g.loadedP50)"
+  Check 'each band here is n<10, so NEITHER is judged' ($g.idleJudged -eq $false -and $g.loadedJudged -eq $false)
+  Run-Aq $Aq @('perf', '-Kind', 'hook', '-Since', '24h', '-Period', 'hour')
+  Check '`perf -Period hour` buckets by hour' ($script:LastExit -eq 0 -and $script:LastOut -match 'period=hour' -and $script:LastOut -match 'hook')
+  # unit: Get-MetricBand is the split; the MUTATION is the cap.
+  $src = Get-Content -LiteralPath $modPath -Raw
+  $pct = [regex]::Match($src, '(?s)function Get-Percentile\(.*?\r?\n\}').Value
+  $bandBlk = [regex]::Match($src, '(?s)function Get-MetricBand\(.*?\r?\n\}').Value
+  $script:MetricMinN = 10
+  Check 'the band helpers are in agentq-perf.ps1' ($pct.Length -gt 0 -and $bandBlk.Length -gt 0)
+  if ($pct -and $bandBlk) { Invoke-Expression ($pct + "`n" + $bandBlk) }
+  $idleRows = @(1..6 | ForEach-Object { [pscustomobject]@{ dur_ms = 100.0; load = 0.1 } })
+  $loadRows = @(1..6 | ForEach-Object { [pscustomobject]@{ dur_ms = 900.0; load = 0.8 } })
+  $bnd = Get-MetricBand (@($idleRows + $loadRows)) 0.35
+  Check 'Get-MetricBand splits at the cap (6 idle / 6 loaded)' ($bnd.idle.n -eq 6 -and $bnd.loaded.n -eq 6 -and $bnd.idle.p50 -eq 100 -and $bnd.loaded.p50 -eq 900)
+  Check 'a band with n<10 is not judged' ($bnd.idle.judged -eq $false -and $bnd.loaded.judged -eq $false)
+  $bnd10 = Get-MetricBand @(1..10 | ForEach-Object { [pscustomobject]@{ dur_ms = 50.0; load = 0.1 } }) 0.35
+  Check 'a band at n=10 IS judged' ($bnd10.idle.judged -eq $true)
+  $bndMut = Get-MetricBand (@($idleRows + $loadRows)) 2.0
+  Check 'MUTATION: a cap above every load merges the bands (the split is load-driven)' ($bndMut.idle.n -eq 12 -and $bndMut.loaded.n -eq 0)
+
 } finally {
   $env:AGENTQ_HOME = $homeOld
   if ($null -eq $perfOld) { Remove-Item Env:\AGENTQ_NO_PERF -ErrorAction SilentlyContinue } else { $env:AGENTQ_NO_PERF = $perfOld }

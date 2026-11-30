@@ -2626,7 +2626,11 @@ function Get-StalledHolderReason([object]$h, [string]$Res, [double]$StallMin) {
 function Invoke-StalledHolderReap([object[]]$Tickets) {
   # Priority preemption (2026-11-30) rides the SAME per-poll call Wait-All already makes for every waiter,
   # so it needs no second hook. It is a no-op unless config `preemptRunning` is on; it fails open.
-  try { if (Get-PreemptRunning) { $null = Invoke-PriorityPreempt $Tickets } } catch {}
+  try { if (Get-PreemptRunning) { $null = Invoke-PriorityPreempt $Tickets } } catch {
+    # fail open, but observable: a broken preemptor must never be a silent no-op (it would look like
+    # "preemption is on and nothing happens"). Once per poll is fine - the journal is the reader.
+    try { Write-Journal @{ event = 'priority-preempt-error'; error = "$($_.Exception.Message)" } } catch {}
+  }
   if ($script:ReadOnly) { return 0 }
   if ($env:AGENTQ_NO_LAND_WEDGE_REAP -eq '1') { return 0 }
   $n = 0
@@ -4509,6 +4513,10 @@ function New-Ticket([string]$res, [string]$purpose, [string]$cmd, [string]$repoT
   try {
     $cls = Resolve-PriorityClass $res (Get-TicketBranch $repoTop) "$script:PClass"
     Update-Ticket $t @{ pclass = $cls; preemptible = [bool]$script:Preemptible }
+    # The IN-MEMORY ticket the same process then waits on must carry the class too: Wait-All hands the very
+    # object New-Ticket returned to the preemptor, and a missing `pclass` there reads as `normal`.
+    $t | Add-Member -NotePropertyName pclass -NotePropertyValue $cls -Force
+    $t | Add-Member -NotePropertyName preemptible -NotePropertyValue ([bool]$script:Preemptible) -Force
   } catch {
     if ("$($_.Exception.Message)" -match 'unknown priority class') {
       [Console]::Error.WriteLine("agentq: $($_.Exception.Message)")
