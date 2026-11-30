@@ -6,11 +6,17 @@
     "codai": 2
   },
   "pinned": {
-    "codai": ["db-live"],
-    "brivio": ["qa-prod"]
+    "codai": [
+      "db-live"
+    ],
+    "brivio": [
+      "qa-prod"
+    ]
   },
   "autosync": {
-    "daemons": ["git-autosync"],
+    "daemons": [
+      "git-autosync"
+    ],
     "repos": [
       "E:\\gh\\codai",
       "E:\\gh\\brivio",
@@ -114,6 +120,9 @@
   "idleYieldMin": 5,
   "idleCpuSec": 10,
   "bumpMax": 50,
+  "starvationPromoteMin": 30,
+  "preemptRunning": false,
+  "preemptGraceMin": 10,
   "fairShare": {
     "enabled": true,
     "maxPerSession": 0
@@ -138,6 +147,7 @@
       "agentq v1",
       "agentq v2",
       "agentq v3",
+      "agentq priority",
       "shared commit",
       "publish",
       "lease liveness",
@@ -259,6 +269,8 @@
   "cloudWorkspaces": {
     "marcai": "codai",
     "codai": "codai",
+    "brivio": "brivio",
+    "caelia-android": "caelia-android",
     "caelia": "caelia",
     "agentq": "agentq",
     "vitals": "vitals-win",
@@ -317,5 +329,19 @@
       "zone": "europe-west4-a"
     }
   },
-  "cloudAutoMinSec": 240
+  "cloudAutoMinSec": 240,
+  "cloudDefaultWhere": "cloud",
+  "cloudStrict": false,
+  "cloudEligibleResources": [
+    "build",
+    "verify"
+  ],
+  "cloudPreferKinds": [
+    "typecheck",
+    "test",
+    "lint",
+    "build",
+    "next-build",
+    "gate-script"
+  ]
 }

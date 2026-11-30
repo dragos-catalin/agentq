@@ -72,6 +72,9 @@ $WakeFirstHealMin = 0.5
 # the bundle, exactly as before). ON (-AsyncResume or cloudAsyncResume:true) files the wake and lets the
 # delta build while the VM warms, with the only wait moved to the acceptance point (see Wait-VmWake).
 $AsyncResume = $false; $AsyncResumeWaitSec = 600
+# Rolling-24h budget guard (2026-11-30): the optional EUR cost a caller attributes to THIS run (default 0,
+# i.e. the tally counts submissions but adds nothing) and the idle-suspend switch.
+$CostEur = 0.0; $IdleSuspend = $false
 $argv = @($args); $Rest = @()
 $dd = [array]::IndexOf($argv, '--')
 if ($dd -ge 0) { $Rest = @($argv | Select-Object -Skip ($dd + 1)); $argv = @($argv | Select-Object -First $dd) }
@@ -86,6 +89,7 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
     'staleclaimmin' { $StaleClaimMin = [int](& $val) } 'noheal' { $NoHeal = $true }
     'wakefirsthealmin' { $WakeFirstHealMin = [double](& $val) }
     'asyncresume' { $AsyncResume = $true } 'asyncresumewaitsec' { $AsyncResumeWaitSec = [int](& $val) }
+    'costeur' { $CostEur = [double](& $val) } 'idlesuspend' { $IdleSuspend = $true }
     'project' { $Project = & $val } 'zone' { $Zone = & $val } 'ctlproject' { $CtlProject = & $val }
     default { [Console]::Error.WriteLine("agentq-cloud: unknown argument '$a' (put the command after --)"); exit 2 }
   }
@@ -126,6 +130,52 @@ $Root = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.coda
 $Journal = Join-Path $Root 'journal.jsonl'
 $Session = foreach ($v in $env:AGENTQ_SESSION, $env:COPILOT_SESSION_ID, $env:COPILOT_AGENT_SESSION_ID, $env:CLAUDE_SESSION_ID, $env:CODEX_SESSION_ID) { if ($v) { $v; break } }
 if (-not $Session) { $Session = "term-$(try { (Get-Process -Id $PID).Parent.Id } catch { 0 })" }
+
+# ---- rolling-24h budget guard (2026-11-30) ------------------------------------------------------
+# DEVCLOUD_PROJECT_BUDGET_EUR caps a project's rolling-24h cloud spend (EUR); the per-project form is
+# DEVCLOUD_PROJECT_BUDGETS ("project=eur;project=eur"). This is the CLIENT-side backstop the same key
+# governs in codai's devcloud-cost-watch job: agentq-cloud records what it submits (an optional -CostEur,
+# default 0) into a local rolling tally and REFUSES to submit more once the window is at the cap (exit 4
+# -> agentq falls back to local unless cloudStrict). It never touches a running job; only a new submit.
+function Get-CloudBudgetEur {
+  if ($env:DEVCLOUD_PROJECT_BUDGETS) {
+    foreach ($pair in ("$($env:DEVCLOUD_PROJECT_BUDGETS)" -split ';')) {
+      $kv = $pair -split '='
+      if ($kv.Count -eq 2 -and $kv[0].Trim() -eq $CtlProject) { $v = 0.0; if ([double]::TryParse($kv[1].Trim(), [ref]$v)) { return $v } }
+    }
+  }
+  if ($env:DEVCLOUD_PROJECT_BUDGET_EUR) { $v = 0.0; if ([double]::TryParse("$($env:DEVCLOUD_PROJECT_BUDGET_EUR)".Trim(), [ref]$v)) { return $v } }
+  0.0
+}
+function Get-CloudBudgetFile { Join-Path $Root 'cloud-budget.jsonl' }
+# Sum of attributed EUR over the last 24 h, from lines this client wrote. Unreadable lines are skipped.
+function Get-CloudSpend24h {
+  $f = Get-CloudBudgetFile
+  if (-not (Test-Path -LiteralPath $f)) { return 0.0 }
+  $cut = [DateTime]::UtcNow.AddHours(-24)
+  $sum = 0.0
+  foreach ($ln in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) {
+    if (-not $ln) { continue }
+    try { $o = $ln | ConvertFrom-Json; $at = [DateTime]::Parse("$($o.at)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime(); if ($at -ge $cut) { $sum += [double]$o.eur } } catch {}
+  }
+  $sum
+}
+function Add-CloudSpend([string]$ws, [double]$eur) {
+  try { [IO.File]::AppendAllText((Get-CloudBudgetFile), ((@{ at = ([DateTime]::UtcNow).ToString('o'); ws = $ws; eur = $eur } | ConvertTo-Json -Compress) + "`n"), [Text.UTF8Encoding]::new($false)) } catch {}
+}
+function Test-CloudBudgetExceeded {
+  $cap = Get-CloudBudgetEur
+  if ($cap -le 0) { return $false }
+  (Get-CloudSpend24h) -ge $cap
+}
+# Idle-SUSPEND: suspend a RUNNING workspace on demand (-IdleSuspend). The runner's own devcloud-idle-min
+# remains the primary mechanism (it suspends after 15 min idle); this is the explicit twin a pool
+# controller or a wrapping script calls once it has decided the workspace is idle.
+function Invoke-IdleSuspend([string]$state) {
+  if ("$state" -eq 'RUNNING') { Invoke-VmOp suspend; Out-Line "suspend requested for $Vm (idle)"; return $true }
+  Out-Line "no suspend: $Vm state=$state (not RUNNING)"
+  $false
+}
 
 function Out-Line([string]$s) { [Console]::Out.WriteLine($s) }
 
@@ -567,6 +617,7 @@ if ($Status) {
   exit 0
 }
 if ($Suspend) { Invoke-VmOp suspend; Out-Line "suspend requested for $Vm"; exit 0 }
+if ($IdleSuspend) { $null = Invoke-IdleSuspend "$(Get-VmStatus)"; exit 0 }
 if ($Prewake) {
   # Wake the workspace and RETURN. No job, no queue entry: the caller wanted a running VM, not a run.
   # The op is chosen by the pure Get-PrewakeAction; a transient state is polled (no op) until it settles.
@@ -714,11 +765,20 @@ try {
     timeoutSec = $TimeoutMin * 60; lane = $Lane; purpose = $Purpose; session = $Session; noInstall = $NoInstall
     submittedAt = [DateTime]::UtcNow.ToString('o'); client = $env:COMPUTERNAME }
   $sf = Join-Path $tmp 'spec.json'; [IO.File]::WriteAllText($sf, ($spec | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+  # Rolling-24h budget guard: refuse to submit once the window is at the cap. Nothing the workspace would
+  # ACT on has landed yet (the queue entry below is the acceptance point), so exit 4 = nothing submitted.
+  if (Test-CloudBudgetExceeded) {
+    $spent = [math]::Round((Get-CloudSpend24h), 2); $cap = [math]::Round((Get-CloudBudgetEur), 2)
+    [Console]::Error.WriteLine("agentq-cloud: rolling-24h budget for $CtlProject reached ($spent / $cap EUR, DEVCLOUD_PROJECT_BUDGET_EUR) - nothing submitted")
+    Write-Journal @{ event = 'cloud-budget-block'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; kind = 'cloud'; spentEur = $spent; capEur = $cap }
+    exit 4
+  }
   # The acceptance point: with an async wake in flight, confirm the VM can actually take the job before
   # the queue entry lands. $wake is $null when OFF (or a SUSPENDING VM), so the default path is untouched.
   if ($wake) { Wait-VmWake -wake $wake -TimeoutSec $AsyncResumeWaitSec }
   Write-Obj "ws/$Ws/queue/$id.json" $sf 'application/json'
   $submitted = $true
+  Add-CloudSpend $Ws $CostEur
   # The workspace is settled now, so the job record can say where this really ran. Only the record of
   # the job that owns this child is touched; a caller that did not come from job-start has no id here.
   if ($env:AGENTQ_JOB_ID) { Update-Job "$($env:AGENTQ_JOB_ID)" @{ placement = "cloud:$Ws" } }

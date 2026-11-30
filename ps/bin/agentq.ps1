@@ -198,6 +198,9 @@ $Lane = $null; $Priority = 0; $By = 0; $Minutes = 30; $TimeoutGiven = $false
 # class, which took down every `agentq run`). `-Top` is ALSO a knob of the `timings` module, so its parse
 # arm below is verb-aware; see the note there.
 $Since = $null; $Top = 0; $Slow = $false; $Trend = $false; $RefreshBaseline = $false; $FailOnRegression = $false
+# perf metric-sample filters (2026-11-30, unified store): -Kind/-Gate are ALSO nouns of other verbs
+# (feedback -Kind, land -Gate), so their parse arms are verb-aware (below); -Tool/-Verb/-Period are new.
+$PerfKind = $null; $PerfTool = $null; $PerfVerb = $null; $PerfGate = $null; $PerfPeriod = $null
 # devcloud F2: placement.
 $Where = $null; $Ws = $null
 # ADR 0005 (W4-2): advisory path claims.
@@ -293,12 +296,17 @@ while ($i -lt $argv.Count) {
     'role' { $Role = & $next }
     'hold' { $Hold = $true }
     'holdmin' { $Hold = $true; $HoldMin = & $next }
-    'kind' { $FbKind = & $next }
+    # `-Kind`/`-Gate` are nouns of TWO verbs: `feedback -Kind`, `land -Gate` keep their meaning, while
+    # `perf -Kind|-Gate` are the metric-sample filters (2026-11-30). Verb-aware, like `-Top` above.
+    'kind' { if ("$Verb".ToLowerInvariant() -eq 'perf') { $PerfKind = (& $next).ToLowerInvariant() } else { $FbKind = & $next } }
+    'tool' { $PerfTool = & $next }
+    'verb' { $PerfVerb = & $next }
+    'gate' { if ("$Verb".ToLowerInvariant() -eq 'perf') { $PerfGate = & $next } else { $Gate = & $next } }
+    'period' { $PerfPeriod = (& $next).ToLowerInvariant() }
     'sample' { $EvalSample = $true }
     'path' { $WtPath = & $next }
     'branch' { $Branch = & $next }
     'onto' { $Onto = & $next }
-    'gate' { $Gate = & $next }
     # (c) `land -WaitShare`: wait for the share to admit instead of refusing at once.
     'waitshare' { $WaitShare = $true }
     'waitsharemin' { $WaitShare = $true; $WaitShareMin = [double](& $next) }
@@ -2136,22 +2144,36 @@ function Resolve-WorkspaceForLane($cfg, [string]$repoName, $value, [string]$cmdL
   $list[$h % $list.Count]
 }
 function Resolve-Placement($repo, [string]$res, [string]$cmdLine) {
-  $want = if ($Where) { $Where } elseif ($env:AGENTQ_WHERE) { $env:AGENTQ_WHERE.ToLowerInvariant() } else { 'local' }
-  if ($want -notin 'local', 'cloud', 'auto') { throw "agentq: -Where must be local|cloud|auto (got '$want')" }
   $cfg = Get-Config
+  # The default target when the caller says nothing. `cloudDefaultWhere` (2026-11-30) lets a machine prefer
+  # cloud without touching every call site; absent -> 'local' = today's behaviour. A config default of
+  # 'cloud' is NOT the same as an explicit `-Where cloud`: with no workspace for the repo it falls back to
+  # local (below) instead of throwing, so an unmapped repo is never broken by the machine default.
+  $explicit = [bool]($Where -or $env:AGENTQ_WHERE)
+  $want = if ($Where) { $Where }
+    elseif ($env:AGENTQ_WHERE) { $env:AGENTQ_WHERE.ToLowerInvariant() }
+    else {
+      $def = if ($cfg.ContainsKey('cloudDefaultWhere') -and $cfg['cloudDefaultWhere']) { "$($cfg['cloudDefaultWhere'])".ToLowerInvariant() } else { 'local' }
+      if ($def -in 'local', 'cloud', 'auto') { $def } else { 'local' }
+    }
+  if ($want -notin 'local', 'cloud', 'auto') { throw "agentq: -Where must be local|cloud|auto (got '$want')" }
   $map = if ($cfg.ContainsKey('cloudWorkspaces') -and $cfg['cloudWorkspaces']) { $cfg['cloudWorkspaces'] } else { @{} }
   $ws = if ($Ws) { $Ws } elseif ($repo -and $map.ContainsKey($repo.Name)) { Resolve-WorkspaceForLane $cfg $repo.Name $map[$repo.Name] $cmdLine } else { $null }
   if ($want -eq 'local') { return @{ where = 'local'; ws = $ws; why = $(if ($Where) { '-Where local' } elseif ($env:AGENTQ_WHERE) { 'AGENTQ_WHERE=local' } else { 'default' }) } }
   if (-not $ws) {
-    if ($want -eq 'cloud') { throw "agentq: no cloud workspace for repo '$($repo.Name)' (config cloudWorkspaces or -Ws)" }
+    if ($want -eq 'cloud' -and $explicit) { throw "agentq: no cloud workspace for repo '$($repo.Name)' (config cloudWorkspaces or -Ws)" }
     return @{ where = 'local'; ws = $null; why = "auto: no workspace for $($repo.Name)" }
   }
   $down = Get-CloudDown $ws
-  if ($down -and $env:AGENTQ_CLOUD_STRICT -ne '1') { return @{ where = 'local'; ws = $ws; why = "cloud:$ws down until $($down.until) ($($down.reason))" } }
+  $strict = Test-CloudStrict $cfg
+  if ($down -and -not $strict) { return @{ where = 'local'; ws = $ws; why = "cloud:$ws down until $($down.until) ($($down.reason))" } }
   if ($want -eq 'cloud') { return @{ where = 'cloud'; ws = $ws; why = '-Where cloud' } }
-  # auto
+  # auto: which kinds/resources are cloud-eligible, from config (defaults = today's values)
   $kind = Get-CmdKind $cmdLine
-  if ($res -notlike 'build:*' -or $kind -notin 'typecheck', 'test', 'lint', 'build', 'next-build', 'gate-script') { return @{ where = 'local'; ws = $ws; why = "auto: kind $kind / $res stays local" } }
+  $kinds = if ($cfg.ContainsKey('cloudPreferKinds') -and $cfg['cloudPreferKinds']) { @($cfg['cloudPreferKinds'] | ForEach-Object { "$_" }) } else { @('typecheck', 'test', 'lint', 'build', 'next-build', 'gate-script') }
+  $resList = if ($cfg.ContainsKey('cloudEligibleResources') -and $cfg['cloudEligibleResources']) { @($cfg['cloudEligibleResources'] | ForEach-Object { "$_" }) } else { @('build') }
+  $resOk = @($resList | Where-Object { $res -like "${_}:*" }).Count -gt 0
+  if (-not $resOk -or $kind -notin $kinds) { return @{ where = 'local'; ws = $ws; why = "auto: kind $kind / $res stays local" } }
   $live = @(Get-Live 'build:machine' | Where-Object { (P $_ 'held' $false) -and -not (P $_ 'yielded' $false) })
   if ($live.Count -ge (Get-Capacity 'build:machine')) { return @{ where = 'cloud'; ws = $ws; why = "auto: build:machine full ($($live.Count) held)" } }
   if (-not (Test-FreeRam (Get-MinFreeGB))) { return @{ where = 'cloud'; ws = $ws; why = 'auto: local RAM/commit below the gate' } }
@@ -2171,6 +2193,15 @@ function Resolve-Placement($repo, [string]$res, [string]$cmdLine) {
     return @{ where = 'local'; ws = $ws; why = "auto: local $kind p50 ${p50}s < ${minSec}s, machine free" }
   }
   @{ where = 'local'; ws = $ws; why = 'auto: machine free, no history' }
+}
+
+# Cloud strictness (2026-11-30): when on, a cloud placement must NOT silently fall back to the local
+# machine - a down/dead workspace or an unsubmitted job is an error, not a quiet local run. Env wins over
+# config; absent everywhere = today's fallback behaviour.
+function Test-CloudStrict($cfg) {
+  if ($env:AGENTQ_CLOUD_STRICT -eq '1') { return $true }
+  if ($null -eq $cfg) { $cfg = Get-Config }
+  [bool]($cfg.ContainsKey('cloudStrict') -and $cfg['cloudStrict'])
 }
 
 # cloud-down/<ws>.json is written by agentq-cloud when a run could not even be submitted (VM gone,
@@ -2198,7 +2229,7 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   & $tool @all
   $rc = $LASTEXITCODE
   # 4 = nothing was submitted: run it here instead of failing the caller's hook/commit.
-  if ($rc -eq 4 -and $env:AGENTQ_CLOUD_STRICT -ne '1') {
+  if ($rc -eq 4 -and -not (Test-CloudStrict)) {
     [Console]::Error.WriteLine("agentq: cloud:$($placement.ws) unavailable, running locally")
     Write-Journal @{ event = 'placement'; resource = 'cloud-fallback'; repo = $(if ($repo) { $repo.Name } else { '' }); where = 'local'; ws = "$($placement.ws)"; reason = 'cloud unavailable (exit 4), fell back to local'; purpose = $Purpose }
     return
