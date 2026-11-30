@@ -509,16 +509,22 @@ if ($bigT) {
     # 2500 is the comfort line. CODAI_HOOK_PERF_STRICT=1 restores the strict
     # 2500 threshold for a quiet machine.
     $comfort = if ($env:CODAI_HOOK_PERF_STRICT -eq '1') { 2500 } else { 10000 }
-    # A killed process is already reported by Invoke-Hook; do not count it twice.
-    if ($script:LastHookTimedOut) { return }
-    if ($ms -lt 2500) {
-        $script:Pass++; Write-Host "  PASS  runs in ${ms}ms on a $([math]::Round($bigT.Length/1MB))MB transcript" -ForegroundColor DarkGreen
-    }
-    elseif ($ms -lt $comfort) {
-        $script:Pass++; Write-Host "  SLOW  ${ms}ms - under the registered 10s kill, above the 2.5s comfort line (machine load)" -ForegroundColor Yellow
-    }
-    else {
-        $script:Fail++; Write-Host "  FAIL  took ${ms}ms - at or past the registered 10s kill; the turn would freeze" -ForegroundColor Red
+    # A killed process is already reported by Invoke-Hook, so this assertion is SKIPPED --
+    # but the suite must not `return`. A top-level return ends the script with exit code 0,
+    # which discards every FAIL already recorded AND skips every case below (measured
+    # 2026-11-30: a forced hook timeout made the suite exit 0 while its own case had just
+    # failed, which is how the mutation harness reported a FALSE SURVIVED and how a real
+    # regression would hide on a loaded box). Skip the measurement, keep the verdict.
+    if (-not $script:LastHookTimedOut) {
+        if ($ms -lt 2500) {
+            $script:Pass++; Write-Host "  PASS  runs in ${ms}ms on a $([math]::Round($bigT.Length/1MB))MB transcript" -ForegroundColor DarkGreen
+        }
+        elseif ($ms -lt $comfort) {
+            $script:Pass++; Write-Host "  SLOW  ${ms}ms - under the registered 10s kill, above the 2.5s comfort line (machine load)" -ForegroundColor Yellow
+        }
+        else {
+            $script:Fail++; Write-Host "  FAIL  took ${ms}ms - at or past the registered 10s kill; the turn would freeze" -ForegroundColor Red
+        }
     }
 }
 
