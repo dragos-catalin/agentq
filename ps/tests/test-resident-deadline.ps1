@@ -39,7 +39,9 @@ param(
 # nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
 # script dies before its first line. Measured live: this hook stopped starting its audit,
 # and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
-if (-not $Script) { $Script = $PSScriptRoot }
+# ...and the SUBJECT is not in this directory (2026-11-30): see the note in test-verify-resident-freshness.ps1.
+# `$PSScriptRoot` here is the tests DIRECTORY, which the existence check below refuses as a script.
+if (-not $Script) { $Script = Join-Path $PSScriptRoot '..\hooks\resident\verify-resident.ps1' }
 
 $ErrorActionPreference = 'Continue'
 $pass = 0
