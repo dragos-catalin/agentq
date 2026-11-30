@@ -28,12 +28,18 @@
 # mutation on a copy in %TEMP%, so the suite proves itself without editing anything in the repo.
 [CmdletBinding()]
 param(
-    [string]$Script = (Join-Path $PSScriptRoot '..\hooks\resident\verify-resident.ps1'),
+    # NOT `= (Join-Path $PSScriptRoot ...)`: in a PARAM DEFAULT `$PSScriptRoot` is EMPTY when the suite is
+    # invoked by the gate runner, so the subject path resolved against the runner's cwd and the suite died
+    # in 0 s with "FAIL 0 the verifier under test exists - C:\work\agentq\ps\tests". Measured in the cloud
+    # gate on 2026-11-30: resident deadline/freshness went 26/6 pass -> 0 pass, which blocked EVERY agentq
+    # land (the fix-forward is the one commit f4fd4d3 names: resolve it in the BODY, where it is always set).
+    [string]$Script = '',
     [string]$ResidentDir = '',
     [string]$Pwsh = 'pwsh'
 )
 
 $ErrorActionPreference = 'Continue'
+if (-not $Script) { $Script = Join-Path $PSScriptRoot '..\hooks\resident\verify-resident.ps1' }
 $pass = 0
 $fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
