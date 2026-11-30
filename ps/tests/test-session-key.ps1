@@ -89,19 +89,29 @@ $sess2 = ([regex]::Match($out, 'session2=(.+)')).Groups[1].Value.Trim()
 
 Write-Output '== the identity properties =='
 Check 'an explicit AGENTQ_SESSION is used verbatim' ($explicit -eq 'explicit-test-session') "got [$explicit]"
-Check 'a missing agent host yields a self-describing token' ([bool]($t1 -match '^nostable-\d+-\d+$')) "t1=[$t1]"
-Check 'the token is stable across calls in one process' ($t1 -eq $t2) "t1=[$t1] t2=[$t2]"
-Check 'the token is NOT a bare pid' (-not ($t1 -match '^\d+$')) "t1=[$t1]"
-Check 'the session carries the token' ($sess2 -eq "term-$t1") "session2=[$sess2] token=[$t1]"
+Check 'a missing agent host is visible in the SESSION, not in the pid' ([bool]($t1 -match '^\d+$') -and [bool]($sess2 -match '^nostable-\d+-\d+$')) "t1=[$t1] session2=[$sess2]"
+Check 'the token is stable across calls in one process' ($t2 -eq (([regex]::Match($out, 't2=(.+)')).Groups[1].Value.Trim())) "t2=[$t2]"
+# 2026-11-30: the PID CONTRACT. `Get-AgentHostPid` is consumed as a pid (`Get-DefaultOwner` -> `New-Lease`'s
+# `[int]$owner`, agentq-v2.ps1:1160), so its result must stay numeric even on the fallback path; the SESSION
+# is what carries the self-describing token. Returning the token here broke every `agentq lease` from a
+# process with no agent host in its ancestry (job-start, a scheduled task, a cloud runner, a plain console):
+#     Cannot convert value "nostable-<pid>-<start>" to type "System.Int32"
+# and it was caught by the repo suite `worktree v2`, which failed in 3 s under job-start and passed
+# interactively -- the kind of red that costs a full 71-minute gate re-run before anyone knows why.
+$pidOk = $false
+try { $null = [int]$t1; $pidOk = $true } catch { $pidOk = $false }
+Check 'Get-AgentHostPid returns something an [int] parameter accepts' $pidOk "t1=[$t1] type=$(if ($t1) { $t1.GetType().Name } else { 'null' })"
+Check 'the session is the self-describing token' ([bool]($sess2 -match '^nostable-\d+-\d+$')) "session2=[$sess2]"
+Check 'the session is NOT named after the throw-away shell pid' ($sess2 -ne "term-$t1") "session2=[$sess2] t1=[$t1]"
 
 # ---- the mutant: the old bare-parent fallback ------------------------------------------
 Write-Output '== the check can fail (mutation) =='
-$mut = $src.Replace('$script:AgentHostPidCache = Get-UnstableSessionToken', '$script:AgentHostPidCache = $(if ($parent) { $parent } else { $PID })')
+$mut = $src.Replace('$script:AgentHostPidCache = $(if ($parent -gt 0) { $parent } else { $PID })', '$script:AgentHostPidCache = Get-UnstableSessionToken')
 Check 'the mutation applies (not a no-op)' ($mut -ne $src)
 if ($mut -ne $src) {
     $mutHead = @()
     foreach ($r in $rv) { $m = [regex]::Match($mut, $r); if ($m.Success) { $mutHead += $m.Value } }
-    foreach ($fn in 'Get-AgentHostPid', 'Get-SessionId') { $m = [regex]::Match($mut, "(?s)function $fn \{.*?\n\}"); if ($m.Success) { $mutHead += $m.Value } }
+    foreach ($fn in 'Get-AgentHostPid', 'Get-UnstableSessionToken', 'Get-SessionId') { $m = [regex]::Match($mut, "(?s)function $fn \{.*?\n\}"); if ($m.Success) { $mutHead += $m.Value } }
     $probe2 = Join-Path $tmp 'probe-mutant.ps1'
     $mutBody = @'
 $script:AgentHostNames = @('no-such-agent-host-xyz')
@@ -110,7 +120,9 @@ Write-Output ("t1=" + (Get-AgentHostPid))
     [IO.File]::WriteAllText($probe2, (($mutHead -join [string][char]10) + [string][char]10 + $mutBody), (New-Object Text.UTF8Encoding($true)))
     $out2 = & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $probe2 2>$null | Out-String
     $mt = ([regex]::Match($out2, 't1=(.+)')).Groups[1].Value.Trim()
-    Check 'mutant KILLED (a bare pid is what the property refuses)' (-not ($mt -match '^nostable-')) "mutant t1=[$mt]"
+    # A kill that is satisfied by an EMPTY value is not a kill (measured 2026-11-30: the probe died, $mt was
+    # empty, and the old assertion still printed PASS). The mutant must produce the TOKEN where a pid belongs.
+    Check 'mutant KILLED (a token returned by a pid function is what the property refuses)' ([bool]($mt -match '^nostable-')) "mutant t1=[$mt]"
 }
 
 # ---- the CHAT on the record (identity program, slice 2) ---------------------------------
