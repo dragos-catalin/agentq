@@ -62,7 +62,11 @@ Check 'higher priority waiter goes first' ($o.Count -eq 2 -and $o[0] -eq 'heavy'
 
 # 2. no repo hold while waiting for the machine: a run in repo A waiting for build:machine must not hold build:repo.
 Remove-Item $order -ErrorAction SilentlyContinue
-$h = Start-Run $repo2 'machine-holder' 'gate' 'Start-Sleep -Seconds 45'
+# The holder releases ONLY when this case says so (sentinel, the idiom of case 1). With a fixed 45 s sleep the
+# suite paid the remaining ~43 s in WaitForExit, and under load the sleep can expire before the waiter is even
+# queued - the case then measures a FREE machine, which is the opposite of what it asserts.
+$release2 = Join-Path $tmp 'release2'
+$h = Start-Run $repo2 'machine-holder' 'gate' "while (-not (Test-Path '$release2')) { Start-Sleep -Milliseconds 250 }"
 Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'machine-holder' -and $_.held }).Count -ge 1 } | Out-Null
 $w = Start-Run $repo 'repo-waiter' 'gate' 'exit 0'
 Wait-For { Get-ChildItem (Join-Path $env:AGENTQ_HOME 'queues\build_repo') -Filter '*.json' -ErrorAction SilentlyContinue } | Out-Null; Start-Sleep 2
@@ -72,7 +76,8 @@ Check 'waiter holds nothing while machine busy' (($wt.Count -ge 1) -and -not ($w
 # status shows wait with ~ (not ready) on the repo ticket
 $st = (& pwsh -NoProfile -File $aq status -Repo $repo) -join "`n"
 Check 'status shows lane column' ($st -match 'lane') ''
-$h.WaitForExit(60000) | Out-Null; $w.WaitForExit(60000) | Out-Null
+New-Item -ItemType File -Path $release2 -Force | Out-Null
+$h.WaitForExit(20000) | Out-Null; $w.WaitForExit(20000) | Out-Null
 
 # 3. quick burst: with machineCap 1 held by a gate, a quick lane run starts immediately.
 # Judged on the scheduler's own `waitSec` (ticket created -> granted) from the journal, not wall
@@ -83,20 +88,27 @@ $h.WaitForExit(60000) | Out-Null; $w.WaitForExit(60000) | Out-Null
 # because the slot was FREE and `holderAlive` came out False - a vacuous pass/fail (measured 2026-11-23,
 # suite red with exit=1 pass=20 fail=1). A run that had to wait shows waitSec >= ~20; admitted beside it ~0-2.
 function WaitSecOf([string]$purpose) { $e = @(Journal | Where-Object { $_.event -eq 'acquired' -and $_.purpose -eq $purpose }) | Select-Object -Last 1; if ($e) { [double]$e.waitSec } else { -1 } }
-$h = Start-Run $repo2 'gate-holder' 'gate' 'Start-Sleep -Seconds 60'
+# Sentinel again: `$holderAlive` below is then guaranteed by construction (only this case releases the holder),
+# instead of depending on 60 s of wall clock surviving the machine's load.
+$release3 = Join-Path $tmp 'release3'
+$h = Start-Run $repo2 'gate-holder' 'gate' "while (-not (Test-Path '$release3')) { Start-Sleep -Milliseconds 250 }"
 Wait-For { @(Journal | Where-Object { $_.event -eq 'acquired' -and $_.purpose -eq 'gate-holder' }).Count } 60 | Out-Null
 & pwsh -NoProfile -File $aq run -Resource build -Purpose 'lint' -Lane quick -MinFreeGB 0 -TimeoutMin 1 -Repo $repo -- pwsh -NoProfile -Command 'exit 0' 2>$null
 $rc = $LASTEXITCODE; $ws = WaitSecOf 'lint'; $holderAlive = -not $h.HasExited
 Check 'quick lane uses burst slot (no wait)' ($rc -eq 0 -and $ws -ge 0 -and $ws -lt 10 -and $holderAlive) "exit $rc waitSec=$ws holderAlive=$holderAlive"
-$h.WaitForExit(90000) | Out-Null
+New-Item -ItemType File -Path $release3 -Force | Out-Null
+$h.WaitForExit(20000) | Out-Null
 
 # 4. non-batch beside batch: batch holder does not block a gate run.
-$h = Start-Run $repo2 'batch-holder' 'batch' 'Start-Sleep -Seconds 25'
-Wait-For { Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue } | Out-Null; Start-Sleep 1
+$release4 = Join-Path $tmp 'release4'
+$h = Start-Run $repo2 'batch-holder' 'batch' "while (-not (Test-Path '$release4')) { Start-Sleep -Milliseconds 250 }"
+# wait for THIS holder to be the one holding the machine, not merely for "some ticket exists" plus a 1 s sleep
+Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'batch-holder' -and $_.held }).Count -ge 1 } 60 | Out-Null
 & pwsh -NoProfile -File $aq run -Resource build -Purpose 'gate-beside-batch' -Lane gate -MinFreeGB 0 -TimeoutMin 1 -Repo $repo -- pwsh -NoProfile -Command 'exit 0' 2>$null
 $rc = $LASTEXITCODE; $ws = WaitSecOf 'gate-beside-batch'; $holderAlive = -not $h.HasExited
 Check 'gate runs beside batch holder' ($rc -eq 0 -and $ws -ge 0 -and $ws -lt 10 -and $holderAlive) "exit $rc waitSec=$ws holderAlive=$holderAlive"
-$h.WaitForExit(60000) | Out-Null
+New-Item -ItemType File -Path $release4 -Force | Out-Null
+$h.WaitForExit(20000) | Out-Null
 
 # 5. yielded holder does not count: a fake live machine holder marked yielded leaves the slot free.
 New-Item -ItemType Directory -Force $mq | Out-Null
@@ -115,8 +127,10 @@ Check 'burst accepted with reason' ($LASTEXITCODE -eq 0) "exit $LASTEXITCODE"
 $cap = [int](Get-Content (Join-Path $mq 'capacity') -Raw)
 $st = (& pwsh -NoProfile -File $aq status -All) -join "`n"
 Check 'burst raises effective capacity and shows in status' ($st -match 'BURST build:machine \+1') $st
-$h = Start-Run $repo2 'hold-for-bump' 'gate' 'Start-Sleep -Seconds 10'
-Start-Sleep 2
+$release6 = Join-Path $tmp 'release6'
+$h = Start-Run $repo2 'hold-for-bump' 'gate' "while (-not (Test-Path '$release6')) { Start-Sleep -Milliseconds 250 }"
+# the bursts below need the holder GRANTED, and the journal says when that happened - no guess, no sleep
+Wait-For { @(Journal | Where-Object { $_.event -eq 'acquired' -and $_.purpose -eq 'hold-for-bump' }).Count } 60 | Out-Null
 $env:AGENTQ_SESSION = 'bumper'
 $w = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'install', '-Purpose', 'wait-install', '--', 'pwsh', '-NoProfile', '-Command', 'exit 0') -WorkingDirectory $repo -PassThru -WindowStyle Hidden
 $env:AGENTQ_SESSION = 'v3test'
@@ -124,7 +138,8 @@ $env:AGENTQ_SESSION = 'v3test'
 & pwsh -NoProfile -File $aq burst -Resource build:machine -MinFreeGB 0 -Reason 'third burst in budget' 2>$null | Out-Null
 & pwsh -NoProfile -File $aq burst -Resource build:machine -MinFreeGB 0 -Reason 'fourth burst over budget' 2>$null | Out-Null
 Check 'override budget enforced (exit 3)' ($LASTEXITCODE -eq 3) "exit $LASTEXITCODE"
-$h.WaitForExit(60000) | Out-Null; $w.WaitForExit(60000) | Out-Null
+New-Item -ItemType File -Path $release6 -Force | Out-Null
+$h.WaitForExit(20000) | Out-Null; $w.WaitForExit(20000) | Out-Null
 $ev = Journal
 Check 'burst journaled with reason' (@($ev | Where-Object { $_.event -eq 'burst' -and $_.reason -eq 'unit test burst window' }).Count -eq 1)
 
