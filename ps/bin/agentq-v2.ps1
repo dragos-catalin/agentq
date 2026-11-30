@@ -58,6 +58,11 @@ function Get-Config {
     # slow (codai gate:platform 145-182 s per member), so this is a safety net against a wedged
     # transport, not a performance bound. Keep it an order of magnitude above gitNetTimeoutSec.
     gitPushTimeoutSec = 1800
+    # priority classes (2026-11-30): `starvationPromoteMin` promotes a waiter one class per N minutes
+    # waited (so age -> critical and seq decides - no starvation); `preemptRunning` (default FALSE) makes
+    # a critical waiter able to break/signal a stoppable holder; `preemptGraceMin` bounds a checkpoint
+    # signal to a running land. With preemptRunning=false the change is pure re-ordering (zero risk).
+    starvationPromoteMin = 30; preemptRunning = $false; preemptGraceMin = 10
   }
   $f = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $PSScriptRoot 'agentq-config.json' }
   if (Test-Path -LiteralPath $f) {
@@ -1339,6 +1344,12 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         $st = Get-ProcStart $owner
         $l = [ordered]@{
           leaseId = [guid]::NewGuid().ToString('N').Substring(0, 8); repo = $repoName; slot = $s; role = $role; path = $p
+          # Identity program (2026-11-30): the CHAT that RENTED this slot. `session` below is the WINDOW
+          # (term-<AgentHostPid>), shared by every chat and every subagent of that window, so a lease that
+          # names only the session cannot answer "which conversation asked for this slot" - and a sibling
+          # chat that reads `status` sees its own session on somebody else's lease. The hook records the
+          # chats that WORK in the slot separately, in <lease>.json.chat; the two are different facts.
+          chat = "$(Get-CurrentChatId)"
           branch = "$branch"; purpose = $purpose; session = $Session; pid = $owner; procStart = $(if ($st) { Iso $st } else { $null }); created = (Iso (Now)); host = $env:COMPUTERNAME
           claims = @($(if ($role -in 'task', 'pinned') { $Claims } else { @() }))
         }
@@ -2613,6 +2624,13 @@ function Get-StalledHolderReason([object]$h, [string]$Res, [double]$StallMin) {
 # own path), and Get-StalledHolderReason re-checks liveness, the step-event whitelist and the whole-tree
 # CPU - an unreadable ticket, an empty repo, an unmeasurable tree or any CPU use all return ''.
 function Invoke-StalledHolderReap([object[]]$Tickets) {
+  # Priority preemption (2026-11-30) rides the SAME per-poll call Wait-All already makes for every waiter,
+  # so it needs no second hook. It is a no-op unless config `preemptRunning` is on; it fails open.
+  try { if (Get-PreemptRunning) { $null = Invoke-PriorityPreempt $Tickets } } catch {
+    # fail open, but observable: a broken preemptor must never be a silent no-op (it would look like
+    # "preemption is on and nothing happens"). Once per poll is fine - the journal is the reader.
+    try { Write-Journal @{ event = 'priority-preempt-error'; error = "$($_.Exception.Message)" } } catch {}
+  }
   if ($script:ReadOnly) { return 0 }
   if ($env:AGENTQ_NO_LAND_WEDGE_REAP -eq '1') { return 0 }
   $n = 0
@@ -3951,6 +3969,15 @@ function Invoke-Land {
     try { Wait-Turn $t (Get-LandWaitMin) $null } finally { $script:WaitPoll = $null }
     $script:WaitAbort = $null
     $landAcquiredAt = Now
+      # Priority preemption checkpoint (2026-11-30): a critical waiter SIGNALS a running land (never kills
+      # it). Here, before the merge/push, the holder yields: it records `preempt-yield` and leaves with exit
+      # 3; the topic and the pre-gate tree are preserved, so the caller re-runs and the cap-1 lock is free.
+      # No-op unless config `preemptRunning` is on.
+      if (Test-PreemptYield $t) {
+        Write-Journal @{ event = 'preempt-yield'; resource = $res; ticket = $t.id; branch = $Branch; repo = $repo.Name; reason = 'a critical waiter signalled this land; yielding at the checkpoint before the merge' }
+        [Console]::Error.WriteLine("land: yielding $Branch -> $Onto to a critical waiter (preemptRunning) - nothing was merged or pushed; re-run the land (the pre-gate is preserved)")
+        $script:LandExit = 3; return
+      }
     if ($script:WaitAborted -or (Test-Path -LiteralPath $myResult)) {
       # Absorbed into another holder's batch (W2-5): its result is ours.
       $r = Read-JsonFile $myResult
@@ -4341,7 +4368,9 @@ function Format-V2Status($v) {
     Write-Output '== SLOTS (leases)'
     # chatMin = minutes since the last tool call of a chat bound to the slot (OQ-001); '-' = no chat bound.
     # 'chat' state = the owner shell is gone and a live chat is what keeps the lease.
-    $v.leases | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, role, @{n = 'state'; e = { if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne $_.chatIdleMin -and $_.chatIdleMin -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' } } }, idleMin, @{n = 'chatMin'; e = { if ($null -ne $_.chatIdleMin) { $_.chatIdleMin } else { '-' } } }, branch, session, purpose, leaseId -AutoSize | Out-String -Width 230 | Write-Output
+    # `chat` = the chat that RENTED the slot (lease.chat); `chatMin` = minutes since a chat bound to it last
+    # made a tool call. Without the first column, 18 leases under one `term-<pid>` are indistinguishable rows.
+    $v.leases | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, role, @{n = 'state'; e = { if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne $_.chatIdleMin -and $_.chatIdleMin -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' } } }, idleMin, @{n = 'chat'; e = { $c = "$(P $_ 'chat' '')"; if ($c) { ($c -split '-')[0] } else { '' } } }, @{n = 'chatMin'; e = { if ($null -ne $_.chatIdleMin) { $_.chatIdleMin } else { '-' } } }, branch, session, purpose, leaseId -AutoSize | Out-String -Width 230 | Write-Output
   }
 }
 function ConvertTo-V2Json($v) {
@@ -4351,9 +4380,253 @@ function ConvertTo-V2Json($v) {
         leaseId = $_.leaseId; repo = $_.repo; slot = $_.slot; role = $_.role
         # state mirrors Format-V2Status' == SLOTS column (the table and the JSON must agree).
         state = $(if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne $_.chatIdleMin -and $_.chatIdleMin -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' })
-        idleMin = $_.idleMin; chatIdleMin = $_.chatIdleMin; branch = $_.branch; session = $_.session; purpose = $_.purpose
+        idleMin = $_.idleMin; chatIdleMin = $_.chatIdleMin; chat = $_.chat; branch = $_.branch; session = $_.session; purpose = $_.purpose
         path = $_.path; pid = $_.pid; created = $_.created; beat = (Iso $_.beat); alive = $_.alive; stale = $_.stale } })
     releases = @($v.releases | ForEach-Object { $_ | Select-Object * -ExcludeProperty file })
     slotBudget = (Get-TaskSlotBudget)
   }
+}
+
+# ================================================================================================
+# PRIORITY CLASSES (2026-11-30)
+# ------------------------------------------------------------------------------------------------
+# agentq's queue is ALREADY non-FIFO (ADR 0002): a waiter is ranked by lane base + -Priority + bump +
+# aging, and `seq` survives only as the tie-break. This adds a CLASS layer ON TOP of that, so an
+# incident fix can outrank routine work on any lane with any bump, WITHOUT starving a normal waiter.
+#
+# WHERE: this file, not agentq.ps1. agentq.ps1 dot-sources agentq-v2.ps1 into its own script scope at
+# the bottom, so a function defined HERE replaces the same-named one it defined earlier (Get-EffPrio)
+# for every call made during the run dispatch - the class layer therefore lands without touching
+# agentq.ps1. New-Ticket is WRAPPED (the original is captured first), never copied, so it cannot drift.
+#
+# BACKWARD COMPATIBILITY: a ticket with no `pclass` is `normal` (offset 0) and contributes NOTHING to
+# Get-EffPrio, so every in-flight and legacy ticket ranks EXACTLY as before; only cross-class order
+# changes, and only for a ticket that declared a class.
+#
+# THE FLAG: `-PriorityClass`/`-Critical` cannot be added here - agentq.ps1's argument parser refuses an
+# unknown flag BEFORE this file is loaded, and phase 1 is not allowed to edit that parser. A class is
+# therefore derived from the environment (`AGENTQ_PRIORITY_CLASS`), a hotfix/incident branch name, or an
+# `incident` mark on the resource; $script:PClass exists as the extension point a future parser arm sets.
+# ================================================================================================
+$script:PriorityClassOrder = @('low', 'normal', 'high', 'critical')
+$script:PriorityClassBase = [ordered]@{ critical = 1000; high = 200; normal = 0; low = -100 }
+# Set by a parser arm / hook; read by Resolve-PriorityClass. A class offset dominates any lane (max 100)
+# and any bump (bumpMax 50), so a `critical` outranks every non-critical waiter on every lane - that IS
+# the "jump ahead" guarantee, and it is additive, so a `normal` ticket is unchanged.
+$script:PClass = $null
+$script:Critical = $false
+$script:Preemptible = $false
+$script:__CwdBranch = $null
+
+# The class offsets, overridable by config `priorityClasses` (a partial map keeps the other defaults).
+function Get-PriorityClassBase {
+  $c = Get-Config
+  if (-not ($c.ContainsKey('priorityClasses') -and $c['priorityClasses'] -is [Collections.IDictionary])) { return $script:PriorityClassBase }
+  $pc = $c['priorityClasses']
+  $o = [ordered]@{}
+  foreach ($k in @('critical', 'high', 'normal', 'low')) {
+    $o[$k] = if ($pc.Contains($k) -and $null -ne $pc[$k]) { [int]$pc[$k] } else { $script:PriorityClassBase[$k] }
+  }
+  $o
+}
+
+# A waiter is PROMOTED one class for every `starvationPromoteMin` minutes it has waited, capped at
+# `critical`. Age -> infinity therefore reaches `critical`, where the `seq` tie-break (older first)
+# decides - so a normal waiter is only ever overtaken by YOUNGER criticals: a bounded wait, no
+# starvation. 0 disables promotion (the legacy ordering). Default 30.
+function Get-StarvationPromoteMin {
+  $c = Get-Config
+  if ($c.ContainsKey('starvationPromoteMin') -and $null -ne $c['starvationPromoteMin']) { return [double]$c['starvationPromoteMin'] }
+  30.0
+}
+
+# Normalise a class token, case-insensitively. An unknown non-empty token THROWS: a typo must never
+# silently become `normal` (that would look like working priority that never fires).
+function ConvertTo-PriorityClass([string]$v) {
+  if (-not $v) { return 'normal' }
+  $x = "$v".Trim().ToLowerInvariant()
+  if ($script:PriorityClassOrder -contains $x) { return $x }
+  if ($x -in 'crit', 'p1') { return 'critical' }
+  if ($x -in 'med', 'medium') { return 'normal' }
+  throw "unknown priority class '$v' (one of $($script:PriorityClassOrder -join '|'))"
+}
+
+# The class a NEW ticket carries, in order: the -Critical shorthand, the flag var, AGENTQ_PRIORITY_CLASS,
+# a hotfix/incident branch, an `incident` mark on the resource, else `normal`.
+function Resolve-PriorityClass([string]$res, [string]$branch, [string]$explicit) {
+  if ($script:Critical) { return 'critical' }
+  if ($explicit) { return (ConvertTo-PriorityClass $explicit) }
+  if ($env:AGENTQ_PRIORITY_CLASS) { return (ConvertTo-PriorityClass $env:AGENTQ_PRIORITY_CLASS) }
+  if ($branch -match '(?i)^(hotfix|incident|p1)/') { return 'critical' }
+  if ($res) {
+    try { $m = Get-Mark $res; if ($m -and "$(P $m 'state' '')" -match '(?i)incident') { return 'critical' } } catch {}
+  }
+  'normal'
+}
+
+# The EFFECTIVE class of a waiting ticket: its stored class plus age-based promotion.
+function Get-EffClass($t) {
+  $base = "$(P $t 'pclass' 'normal')"
+  if ($script:PriorityClassOrder -notcontains $base) { $base = 'normal' }
+  $idx = [array]::IndexOf($script:PriorityClassOrder, $base)
+  $promote = Get-StarvationPromoteMin
+  if ($promote -gt 0) {
+    $waited = 0.0
+    try { $waited = ((Now) - (ParseUtc $t.created)).TotalMinutes } catch { $waited = 0.0 }
+    if ($waited -gt 0) { $idx = [math]::Min($script:PriorityClassOrder.Count - 1, $idx + [int][math]::Floor($waited / $promote)) }
+  }
+  $script:PriorityClassOrder[$idx]
+}
+
+# OVERRIDE of agentq.ps1's Get-EffPrio: class base + lane base + -Priority + bump + aging. With a missing
+# class (offset 0) this number equals the old one exactly, so no legacy ordering moves.
+function Get-EffPrio($t) {
+  $lane = "$(P $t 'lane' 'gate')"
+  $base = if ($LaneBase.Contains($lane)) { $LaneBase[$lane] } else { 50 }
+  $aging = [int](Get-Config).agingMin
+  $waited = ((Now) - (ParseUtc $t.created)).TotalMinutes
+  $age = if ($aging -gt 0) { 5 * [math]::Floor($waited / $aging) } else { 0 }
+  (Get-PriorityClassBase)[(Get-EffClass $t)] + $base + [int](P $t 'prio' 0) + [int](P $t 'bump' 0) + $age
+}
+
+# The branch a ticket belongs to: the -Branch flag (land), else the repo/cwd HEAD branch, resolved once
+# and cached. Any failure (not a repo, git absent) is `normal`-inducing, never fatal.
+function Get-TicketBranch([string]$repoTop) {
+  if ($script:Branch) { return "$script:Branch" }
+  if ($null -ne $script:__CwdBranch) { return $script:__CwdBranch }
+  $dir = if ($repoTop -and (Test-Path -LiteralPath $repoTop)) { $repoTop } else { (Get-Location).Path }
+  $b = ''
+  try { $b = "$(& git -C $dir rev-parse --abbrev-ref HEAD 2>$null)".Trim() } catch { $b = '' }
+  if ($b -eq 'HEAD') { $b = '' }
+  $script:__CwdBranch = $b
+  $b
+}
+
+# WRAPPER of New-Ticket: run the ORIGINAL (captured before this definition replaces it), then persist the
+# class and the preemptible marker. There is a sub-millisecond window between the original's atomic
+# publish and this update during which the ticket ranks as `normal` - which is exactly the legacy default,
+# and the next 1.5 s admission poll sees the class. A bad class token exits 2 (a typo is refused, not
+# silently downgraded); any other failure leaves the ticket ranking as `normal` and never aborts creation.
+$script:__AgentqNewTicket = ${function:New-Ticket}
+function New-Ticket([string]$res, [string]$purpose, [string]$cmd, [string]$repoTop) {
+  $t = & $script:__AgentqNewTicket $res $purpose $cmd $repoTop
+  try {
+    $cls = Resolve-PriorityClass $res (Get-TicketBranch $repoTop) "$script:PClass"
+    Update-Ticket $t @{ pclass = $cls; preemptible = [bool]$script:Preemptible }
+    # The IN-MEMORY ticket the same process then waits on must carry the class too: Wait-All hands the very
+    # object New-Ticket returned to the preemptor, and a missing `pclass` there reads as `normal`.
+    $t | Add-Member -NotePropertyName pclass -NotePropertyValue $cls -Force
+    $t | Add-Member -NotePropertyName preemptible -NotePropertyValue ([bool]$script:Preemptible) -Force
+  } catch {
+    if ("$($_.Exception.Message)" -match 'unknown priority class') {
+      [Console]::Error.WriteLine("agentq: $($_.Exception.Message)")
+      exit 2
+    }
+  }
+  $t
+}
+
+# ================================================================================================
+# PREEMPTION (2026-11-30) - behind config `preemptRunning` (default FALSE)
+# ------------------------------------------------------------------------------------------------
+# A `critical` waiter may, ONLY when `preemptRunning` is on, take a slot from a STOPPABLE holder. It
+# reuses the EXISTING preemption verdict (PREEMPT-OK | WAIT | NEVER) that `agentq eval` already computes
+# - agentq.ps1's `Invoke-Eval` is the queue-authority for "can this holder be stopped?". Because phase 1/2
+# may not edit agentq.ps1, the same predicate set is expressed once here as `Get-PreemptVerdict`, and the
+# suite's agreement check pins it to `agentq eval` for the SAME holder (so the two can never drift).
+#
+# NEVER covers a deploy/release/land/pulumi/terraform/gcloud holder. A `land` holder is NEVER killed: it
+# is checkpoint-SIGNALLED (a `<ticket>.preempt.json` file its process reads at a safe boundary). A
+# WAIT/unreachable holder is left alone. With the flag off this section does nothing at all.
+# ================================================================================================
+function Get-PreemptRunning {
+  $c = Get-Config
+  [bool]($c.ContainsKey('preemptRunning') -and $c['preemptRunning'])
+}
+function Get-PreemptGraceMin {
+  $c = Get-Config
+  if ($c.ContainsKey('preemptGraceMin') -and $null -ne $c['preemptGraceMin'] -and [double]$c['preemptGraceMin'] -ge 0) { [double]$c['preemptGraceMin'] } else { 10.0 }
+}
+
+# The LIVENESS half of the verdict, @{ verdict; why }: gone pid / wedged (no child + ~no CPU) / stale
+# heartbeat -> PREEMPT-OK, else WAIT. This is the half a `land` is SIGNALLED on (a land is signalled,
+# never killed), so a healthy land stays WAIT and an unhealthy one is checkpoint-signalled.
+function Get-PreemptLiveness($h) {
+  $pid0 = [int](P $h 'pid' 0)
+  if (-not (Test-Alive $h)) { return @{ verdict = 'PREEMPT-OK'; why = 'holder pid is GONE (crashed)' } }
+  $beat = [double](P $h 'beatAgeMin' 999)
+  $kids = 0; $cpu = $null
+  if ($pid0 -gt 0) {
+    try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$pid0" -ErrorAction SilentlyContinue).Count } catch {}
+    try { $cpu = (Get-Process -Id $pid0 -ErrorAction SilentlyContinue).CPU } catch {}
+  }
+  if ($kids -eq 0 -and ($null -eq $cpu -or $cpu -lt 0.5) -and $beat -gt 5) { return @{ verdict = 'PREEMPT-OK'; why = "no child processes and ~no CPU for $([math]::Round($beat)) min: the holder looks wedged" } }
+  if ($beat -gt (2 * $StaleMin)) { return @{ verdict = 'PREEMPT-OK'; why = "heartbeat stale $([math]::Round($beat)) min (> 2x stale $StaleMin) though the pid lives" } }
+  @{ verdict = 'WAIT'; why = "holder is alive and working (children=$kids, cpu=${cpu}s): let it finish" }
+}
+
+# The FULL verdict = liveness, overridden to NEVER by the deploy/release/land/pulumi/terraform/gcloud
+# command class. Mirrors agentq.ps1's Invoke-Eval verdicts; the suite's agreement check pins the two
+# to the same answer for the same holder.
+function Get-PreemptVerdict($h, [string]$res) {
+  $cmd = "$(P $h 'cmd' '') `"$(P $h 'purpose' '')`""
+  if ($cmd -match '(?i)deploy|release|land|pulumi|terraform apply|gcloud run (replace|update)|vercel') { return @{ verdict = 'NEVER'; why = 'deploy/release/land holder: stopping it mid-flight can leave a half-shipped result' } }
+  Get-PreemptLiveness $h
+}
+
+# What to DO with a stoppable holder: a `land:*` holder is SIGNALLED (never killed); every other resource
+# is BROKEN; a non-stoppable holder is SKIPPED. Pure, so the suite pins every branch.
+function Get-PreemptAction([string]$res, [bool]$stoppable) {
+  if (-not $stoppable) { return 'skip' }
+  if ("$res" -like 'land:*') { return 'signal-land' }
+  'break'
+}
+
+# The preemptor. Called once per admission poll from Invoke-StalledHolderReap (which Wait-All already runs
+# for every waiter). Returns the count of holders acted on and never writes to stdout.
+function Invoke-PriorityPreempt([object[]]$Tickets) {
+  if (-not (Get-PreemptRunning)) { return 0 }
+  if ($script:ReadOnly) { return 0 }
+  $mine = @($Tickets | ForEach-Object { $_.id })
+  if (-not @($Tickets | Where-Object { (Get-EffClass $_) -eq 'critical' }).Count) { return 0 }
+  $n = 0
+  $res = @($Tickets | ForEach-Object { "$($_.resource)" } | Where-Object { $_ } | Sort-Object -Unique)
+  foreach ($r in $res) {
+    $live = @(Get-Live $r); if (-not $live) { continue }
+    $cap = Get-Capacity $r
+    foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
+      if ($h.id -in $mine) { continue }                                   # never touch my own run
+      if ("$r" -like 'land:*') {
+        # a land holder is SIGNALLED, never killed: it yields at its own checkpoint (preemptGraceMin bound).
+        # It is signalled on the LIVENESS verdict (a healthy land is WAIT; a wedged/stale one is signal-eligible).
+        $lv = Get-PreemptLiveness $h
+        if ((Get-PreemptAction $r ($lv.verdict -eq 'PREEMPT-OK')) -ne 'signal-land') { continue }
+        $pf = "$($h.file).preempt.json"
+        if (-not (Test-Path -LiteralPath $pf)) {
+          try { [IO.File]::WriteAllText($pf, (@{ by = "$Session"; at = (Iso (Now)); reason = $lv.why } | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false)) } catch { continue }
+          Write-Journal @{ event = 'priority-preempt-signal'; resource = $r; ticket = $h.id; holderSession = "$(P $h 'session' '')"; reason = $lv.why }
+          [Console]::Error.WriteLine("agentq: priority-preempt - SIGNALLED land holder $($h.id) on ${r} to yield at its next checkpoint (never killed)")
+          $n++
+        }
+        continue
+      }
+      $v = Get-PreemptVerdict $h $r
+      if ((Get-PreemptAction $r ($v.verdict -eq 'PREEMPT-OK')) -ne 'break') { continue }   # WAIT / NEVER are final
+      Write-Journal @{ event = 'priority-preempt'; resource = $r; ticket = $h.id; holderSession = "$(P $h 'session' '')"; reason = $v.why }
+      Remove-Ticket $h "priority-preempt: $($v.why)" 'break'
+      [Console]::Error.WriteLine("agentq: priority-preempt - broke STOPPABLE holder $($h.id) on ${r} to admit a critical waiter ($($v.why))")
+      $n++
+    }
+  }
+  return $n
+}
+
+# A land holder's checkpoint: if a preempt signal is present, yield gracefully and re-queue NOTHING (the
+# caller re-runs). Returns $true when the holder should stop. Bounded by preemptGraceMin in the journal.
+function Test-PreemptYield([object]$t) {
+  if (-not (Get-PreemptRunning) -or -not $t) { return $false }
+  $f = "$(P $t 'file')"; if (-not $f) { return $false }
+  $pf = "$f.preempt.json"
+  if (-not (Test-Path -LiteralPath $pf)) { return $false }
+  return $true
 }

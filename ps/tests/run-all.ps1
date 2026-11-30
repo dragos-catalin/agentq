@@ -45,6 +45,10 @@ $suites = [ordered]@{
   'agentq v1'      = @('-File', (Join-Path $stage 'test-agentq.ps1'))
   'agentq v3'      = @('-File', (Join-Path $stage 'test-agentq-v3.ps1'))
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-11-30 (priority classes): the class layer over the already non-FIFO rank (ADR 0002). The class
+  # offsets live in bin\agentq-v2.ps1, so the suite drives the LIVE agentq.ps1. Registered here AND in
+  # gateSuites.agentq in this same slice; 'install wiring' pins it to the install.ps1 map.
+  'agentq priority' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-priority.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land changelog' = @('-File', (Join-Path $PSScriptRoot 'test-land-changelog.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'worktree v2'    = @('-File', (Join-Path $PSScriptRoot 'test-worktree-v2.ps1'), '-Bin', $bin, '-Hooks', $hooks)
   # 2026-11-29: the release slot is ONE worktree shared by every deploy TARGET of a repo (their

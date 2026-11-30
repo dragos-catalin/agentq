@@ -370,7 +370,13 @@ function Update-PerfBaseline {
   $lanes = [ordered]@{}
   foreach ($k in @($groups.Keys)) {
     $s = Get-PerfStats $groups[$k]
-    $lanes[$k] = [ordered]@{ n = $s.n; p50 = $s.h50; p90 = $s.h90; mean = $s.hMean; max = $s.hMax; fail = $s.fail }
+    # LOAD BAND (2026-11-30): the SAME runs split by the load each carried, so a loaded gate is judged
+    # against the loaded band and an idle regression (169 -> 400 s) still shows against the idle band.
+    $bandRows = @($groups[$k] | ForEach-Object { $ts = [long]$_.ts * 1000; New-MetricSample 'queue' $ts ([double]$_.h * 1000) @{} (Get-MetricLoadAt $ts) })
+    $band = Get-MetricBand $bandRows $script:MetricLoadCap
+    $lanes[$k] = [ordered]@{ n = $s.n; p50 = $s.h50; p90 = $s.h90; mean = $s.hMean; max = $s.hMax; fail = $s.fail
+      idleN = $band.idle.n; idleP50 = $band.idle.p50; idleP90 = $band.idle.p90
+      loadedN = $band.loaded.n; loadedP50 = $band.loaded.p50; loadedP90 = $band.loaded.p90 }
   }
   $obj = [ordered]@{ v = 1; at = (Iso (Now)); src = 'all retained history'; runs = $rows.Count; lanes = $lanes }
   $f = Get-PerfBaselineFile
@@ -408,9 +414,175 @@ function Format-PerfAt([string]$iso) {
 # Read-only unless -RefreshBaseline (agentq.ps1 keeps `perf` in $script:ReadOnly except for that flag).
 # Exit 0, or 2 with -FailOnRegression when a lane regressed (p90 > 1.5 x baseline p90 and n >= 10).
 # ------------------------------------------------------------------------------------------------
+
+# ------------------------------------------------------------------------------------------------
+# metric_sample - ONE envelope over the EXISTING sources (2026-11-30). No second store is created: the
+# reader ingests ~/.codai/coord/hooks/cost-*.jsonl (kind=hook) and ~/.codai/coord/perf/<repo>.jsonl
+# (kind=queue), and the load probe ~/.codai/coord/load/probe-*.jsonl supplies the per-run load that the
+# LOAD BAND needs. Envelope: { v; ts(epoch ms); kind; dur_ms; load; dims{...} }.
+#   dur_ms is milliseconds (float); the perf store's h/w are SECONDS, so they are x1000 on ingest so one
+#   unit lives on disk. load is the busy fraction sampled nearest the run (null when the probe has none).
+# ------------------------------------------------------------------------------------------------
+$script:MetricLoadCap = 0.35          # CONTENDED_LOAD: at/above this a run is judged against the LOADED band
+$script:MetricMinN = 10               # a band with n < 10 is never judged (a 1.5x move below it is noise)
+$script:MetricLoadIndex = $null
+
+function Get-MetricLoadIndex {
+  if ($null -ne $script:MetricLoadIndex) { return $script:MetricLoadIndex }
+  $idx = [Collections.Generic.List[object]]::new()
+  $dir = Join-Path $Root 'load'
+  if (Test-Path -LiteralPath $dir) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'probe-*.jsonl' -File -ErrorAction SilentlyContinue)) {
+      try {
+        foreach ($ln in [IO.File]::ReadLines($f.FullName)) {
+          if (-not $ln -or $ln[0] -ne '{') { continue }
+          $o = $ln | ConvertFrom-Json -DateKind String
+          $cpu = if ($o.PSObject.Properties['cpu'] -and $null -ne $o.cpu) { [double]$o.cpu } else { $null }
+          if ($null -eq $cpu) { continue }
+          $t = [DateTime]::Parse("$($o.ts)", $script:PerfInv, [Globalization.DateTimeStyles]::AdjustToUniversal)
+          $idx.Add([pscustomobject]@{ t = $t; cpu = $cpu })
+        }
+      } catch {}
+    }
+  }
+  $script:MetricLoadIndex = @($idx | Sort-Object t)
+  $script:MetricLoadIndex
+}
+# The busy fraction nearest a run's UTC time, within +-10 min; $null when the probe has no sample for it.
+function Get-MetricLoadAt([long]$tsMs) {
+  # `@(...)` around the CALL: a function that returns an empty array emits nothing, so an un-wrapped read
+  # is $null and `$null.Count` throws under StrictMode (found live 2026-11-30 on a store with no load/ dir).
+  $idx = @(Get-MetricLoadIndex)
+  if ($idx.Count -eq 0) { return $null }
+  $t = [DateTimeOffset]::FromUnixTimeMilliseconds($tsMs).UtcDateTime
+  $best = $null; $bestD = 1e9
+  foreach ($s in $idx) {
+    $d = [math]::Abs(($s.t - $t).TotalSeconds)
+    if ($d -lt $bestD) { $bestD = $d; $best = $s.cpu }
+    if ($s.t -gt $t.AddMinutes(30)) { break }
+  }
+  if ($bestD -le 600) { return $best }
+  $null
+}
+function New-MetricSample([string]$kind, [long]$tsMs, $durMs, $dims, $load) {
+  [pscustomobject]@{ v = 1; ts = $tsMs; kind = $kind; dur_ms = $durMs; load = $load; dims = $dims }
+}
+# Read + filter envelopes from the existing stores into their common shape, splitting idle vs loaded by the
+# nearby load. Returns @{ samples; noLoad } - noLoad counts samples with no usable load reading.
+function Read-MetricSamples([string]$Kind, [string]$Tool, [string]$Verb, [string]$Gate, [string]$RepoKey, [double]$SinceSec) {
+  $cut = if ($SinceSec -gt 0) { ([DateTimeOffset](Now)).ToUnixTimeMilliseconds() - [long]($SinceSec * 1000) } else { [long]0 }
+  $out = [Collections.Generic.List[object]]::new(); $noLoad = 0
+  $wantKind = if ($Kind) { $Kind.ToLowerInvariant() } else { '' }
+  # (a) hooks/cost-*.jsonl -> kind=hook; dur_ms = run ms + the measured spawn ms (0 when unmeasured)
+  if (-not $wantKind -or $wantKind -eq 'hook') {
+    $hdir = Join-Path $Root 'hooks'
+    if (Test-Path -LiteralPath $hdir) {
+      foreach ($f in @(Get-ChildItem -LiteralPath $hdir -Filter 'cost-*.jsonl' -File -ErrorAction SilentlyContinue)) {
+        try {
+          foreach ($ln in [IO.File]::ReadLines($f.FullName)) {
+            if (-not $ln -or $ln[0] -ne '{') { continue }
+            $o = $ln | ConvertFrom-Json -DateKind String
+            $ms = [double](P $o 'ms' 0)
+            $sm = if ($o.PSObject.Properties['startMs'] -and $null -ne $o.startMs) { [double]$o.startMs } else { 0.0 }
+            $t = [DateTime]::Parse("$($o.ts)", $script:PerfInv, [Globalization.DateTimeStyles]::AdjustToUniversal)
+            $ts = ([DateTimeOffset]$t).ToUnixTimeMilliseconds()
+            if ($ts -lt $cut) { continue }
+            $tool = "$(P $o 'tool' '')"; $verb = "$(P $o 'verb' '')"
+            if ($Tool -and $tool -ne $Tool) { continue }
+            if ($Verb -and $verb -ne $Verb) { continue }
+            $ld = Get-MetricLoadAt $ts; if ($null -eq $ld) { $noLoad++ }
+            $out.Add((New-MetricSample 'hook' $ts ($ms + $sm) @{ tool = $tool; verb = $verb; session = "$(P $o 'session' '')"; repo = 'other'; deny = [bool](P $o 'deny' $false) } $ld))
+          }
+        } catch {}
+      }
+    }
+  }
+  # (b) perf/<repo>.jsonl -> kind=queue; dur_ms = hold seconds x1000
+  if (-not $wantKind -or $wantKind -eq 'queue') {
+    $dir = Get-PerfDir
+    if (Test-Path -LiteralPath $dir) {
+      $want = if ($RepoKey) { Get-PerfFileName $RepoKey } else { '' }
+      foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | Where-Object { -not $want -or $_.Name -eq $want })) {
+        try {
+          foreach ($ln in [IO.File]::ReadLines($f.FullName)) {
+            if (-not $ln -or $ln.Length -lt 20 -or $ln[0] -ne '{') { continue }
+            $r = ConvertFrom-PerfRunLine $ln
+            if (-not $r) { continue }
+            $ts = [long]$r.ts * 1000
+            if ($ts -lt $cut) { continue }
+            $ld = Get-MetricLoadAt $ts; if ($null -eq $ld) { $noLoad++ }
+            $out.Add((New-MetricSample 'queue' $ts ([double]$r.h * 1000) @{ repo = "$($r.rp)"; resource = "$($r.rc)"; lane = "$($r.ln)"; outcome = "$($r.oc)"; ok = [bool]$r.ok } $ld))
+          }
+        } catch {}
+      }
+    }
+  }
+  [pscustomobject]@{ samples = @($out); noLoad = $noLoad }
+}
+# TWO p50/p90 sets per group: idle (load < cap) and loaded (load >= cap). n < MetricMinN is never judged -
+# a gate measured while the box is loaded is judged against the LOADED band, an idle 169->400 s still fails.
+function Get-MetricBand([object[]]$rows, [double]$cap) {
+  $all = @($rows)
+  $idle = @($all | Where-Object { $null -ne $_.load -and [double]$_.load -lt $cap } | ForEach-Object { [double]$_.dur_ms } | Sort-Object)
+  $loaded = @($all | Where-Object { $null -ne $_.load -and [double]$_.load -ge $cap } | ForEach-Object { [double]$_.dur_ms } | Sort-Object)
+  [pscustomobject]@{
+    cap = $cap
+    idle = [pscustomobject]@{ n = $idle.Count; p50 = Get-Percentile $idle 0.5; p90 = Get-Percentile $idle 0.9; judged = ($idle.Count -ge $script:MetricMinN) }
+    loaded = [pscustomobject]@{ n = $loaded.Count; p50 = Get-Percentile $loaded 0.5; p90 = Get-Percentile $loaded 0.9; judged = ($loaded.Count -ge $script:MetricMinN) }
+  }
+}
+# The metric-sample report: `agentq perf -Kind -Tool -Verb -Gate -Repo -Since -Period`. Reads the existing
+# stores; never writes. `-Period hour|day` buckets by time, else one row per (kind,tool,verb,resource,lane).
+function Show-MetricSamples([double]$SinceSec) {
+  $repoFilter = Get-PerfRepoFilter $Repo
+  $res = Read-MetricSamples $PerfKind $PerfTool $PerfVerb $PerfGate $repoFilter $SinceSec
+  $rows = @($res.samples)
+  if ($PerfKind) { $rows = @($rows | Where-Object { $_.kind -eq $PerfKind.ToLowerInvariant() }) }
+  if ($PerfGate) { $rows = @($rows | Where-Object { "$(P $_.dims 'resource' '')" -like "*$PerfGate*" -or "$(P $_.dims 'lane' '')" -eq $PerfGate }) }
+  $period = if ($PerfPeriod) { $PerfPeriod } else { 'window' }
+  $cap = $script:MetricLoadCap
+  $keys = [ordered]@{}
+  foreach ($r in $rows) {
+    $d = $r.dims
+    $key = switch ($period) {
+      'hour' { ([DateTimeOffset]::FromUnixTimeMilliseconds([long]$r.ts).UtcDateTime.ToString('yyyy-MM-ddTHH:00Z', $script:PerfInv)) + " $($r.kind)" }
+      'day' { ([DateTimeOffset]::FromUnixTimeMilliseconds([long]$r.ts).UtcDateTime.ToString('yyyy-MM-dd', $script:PerfInv)) + " $($r.kind)" }
+      default { "kind=$($r.kind) tool=$(P $d 'tool' '') verb=$(P $d 'verb' '') resource=$(P $d 'resource' '') lane=$(P $d 'lane' '')" }
+    }
+    if (-not $keys.Contains($key)) { $keys[$key] = [Collections.Generic.List[object]]::new() }
+    $keys[$key].Add($r)
+  }
+  if ($Json) {
+    $arr = foreach ($k in @($keys.Keys)) {
+      $b = Get-MetricBand $keys[$k] $cap
+      [ordered]@{ key = $k; n = $keys[$k].Count
+        idleN = $b.idle.n; idleP50 = $b.idle.p50; idleP90 = $b.idle.p90; idleJudged = [bool]$b.idle.judged
+        loadedN = $b.loaded.n; loadedP50 = $b.loaded.p50; loadedP90 = $b.loaded.p90; loadedJudged = [bool]$b.loaded.judged }
+    }
+    [ordered]@{ ok = $true; sinceSec = $SinceSec; samples = $rows.Count; noLoad = $res.noLoad; loadCap = $cap; minN = $script:MetricMinN; period = $period; groups = @($arr) } | ConvertTo-Json -Depth 6
+    return
+  }
+  Write-Output "agentq perf (metric_sample) - $(Format-PerfWindow $SinceSec) window, $($rows.Count) samples, period=$period"
+  Write-Output "  sources: hooks/cost-*.jsonl + perf/*.jsonl (the EXISTING stores, no second store). load cap=$cap."
+  if ($res.noLoad) { Write-Output "  $($res.noLoad) sample(s) had no nearby load probe sample - counted in NEITHER band." }
+  if (-not $rows.Count) { Write-Output '  no sample in this filter/window.'; return }
+  Write-Output ''
+  Write-Output (('  {0,-44} {1,6} {2,7} {3,9} {4,7} {5,9}') -f 'group', 'n', 'idleN', 'idleP50', 'loadN', 'loadP90')
+  foreach ($k in @($keys.Keys | Sort-Object)) {
+    $b = Get-MetricBand $keys[$k] $cap
+    $hint = if ($b.idle.judged -or $b.loaded.judged) { '' } else { ' (n<10, hint)' }
+    Write-Output (('  {0,-44} {1,6} {2,7} {3,9} {4,7} {5,9}{6}') -f $k.Substring(0, [math]::Min(44, $k.Length)), [string]$keys[$k].Count, [string]$b.idle.n, (Format-PerfNum ([double]$b.idle.p50) '0.#'), [string]$b.loaded.n, (Format-PerfNum ([double]$b.loaded.p90) '0.#'), $hint)
+  }
+  Write-Output ''
+  Write-Output '  ms. A run carried load >= the cap is judged against the LOADED band, never the idle one.'
+}
+
 function Show-Perf {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   $sinceSec = Get-PerfWindowSec $Since
+  # metric-sample path (2026-11-30): when any unified-store filter is present, the report is the sample
+  # table over the existing stores, not the lane table. Same reads, same -Since; no second store is built.
+  if ($PerfKind -or $PerfTool -or $PerfVerb -or $PerfGate -or $PerfPeriod) { Show-MetricSamples $sinceSec; return }
   $repoFilter = Get-PerfRepoFilter $Repo
   if ($RefreshBaseline) { Update-PerfBaseline }
   $rows = @(Get-PerfRuns $repoFilter $sinceSec)
