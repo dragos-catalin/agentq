@@ -771,6 +771,16 @@ function Append-JournalLine([string]$path, [string]$line) {
 }
 function Write-Journal([hashtable]$e) {
   $e.ts = Iso (Now); if (-not $e.ContainsKey('session')) { $e.session = $Session }
+  # Identity program 2026-11-30: stamp the CHAT on EVERY line, not only on takeover/expire. Two chats of
+  # one VS Code window share `session`, so without this the record answers "which window" and never "which
+  # chat" -- exactly the confusion the owner reported (a sibling chat's lease or lane attributed to nobody
+  # in particular). Absent when no chat is known (a scheduled task, the CLI, a test without AGENTQ_CHAT_ID):
+  # never a guess, because a WRONG chat is worse than no chat.
+  if (-not $e.ContainsKey('chat')) {
+    $chatStamp = $null
+    if (Get-Command Get-CurrentChatId -ErrorAction SilentlyContinue) { try { $chatStamp = Get-CurrentChatId } catch { $chatStamp = $null } }
+    if ($chatStamp) { $e.chat = $chatStamp }
+  }
   $line = ($e | ConvertTo-Json -Compress -Depth 6)
   $m = $null
   try { $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })") } catch {}
@@ -3174,6 +3184,9 @@ function Register-Agent {
     if (-not $client -and $app) { $client = switch -regex ($app.ProcessName) { '^codai' { 'codai' } '^copilot' { 'copilot-cli' } '^(claude|Claude)$' { 'claude-code' } '^codex$' { 'codex' } '^Code' { 'vscode' } default { $null } } }
     $rec = [ordered]@{
       v = 1; session = $Session; client = $client
+      # The chat is the identity a human can act on (two chats of one window share `session`). Additive:
+      # $null when unknown, and every reader that ignores it is unaffected.
+      chat = $(if (Get-Command Get-CurrentChatId -ErrorAction SilentlyContinue) { try { Get-CurrentChatId } catch { $null } } else { $null })
       app = $(if ($app) { $app.ProcessName } else { $null }); appPid = $(if ($app) { $app.Id } else { $null })
       appStart = $(if ($app) { Iso $app.StartTime } else { $null })
       shellPid = $(if ($shell) { $shell.Id } else { $null }); shellStart = $(if ($shell) { Iso $shell.StartTime } else { $null })

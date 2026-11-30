@@ -113,6 +113,53 @@ Write-Output ("t1=" + (Get-AgentHostPid))
     Check 'mutant KILLED (a bare pid is what the property refuses)' (-not ($mt -match '^nostable-')) "mutant t1=[$mt]"
 }
 
+# ---- the CHAT on the record (identity program, slice 2) ---------------------------------
+# A journal line that names only the session cannot say WHICH CHAT of a window did the work, and two chats
+# of one window share `session` (measured: leases from three chats all read "term-46052"). The chat is
+# stamped on every journal line and on the agent record; this drives the REAL agentq.ps1 in a temp home.
+Write-Output '== the chat is on the record =='
+$home2 = Join-Path $tmp 'coord'
+New-Item -ItemType Directory -Force -Path $home2 | Out-Null
+$chatId = 'chat-abc-123'
+function Run-Aq([string]$AqPath) {
+    $env:AGENTQ_HOME = $home2
+    $env:AGENTQ_SESSION = 'idsess'
+    $env:AGENTQ_CHAT_ID = $chatId
+    $env:AGENTQ_NO_ADMISSION = '1'; $env:AGENTQ_NO_SIGNAL = '1'; $env:AGENTQ_NO_REGISTRY = '0'
+    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $AqPath note -Message 'identity probe' 2>$null | Out-Null
+    foreach ($v in 'AGENTQ_HOME', 'AGENTQ_SESSION', 'AGENTQ_CHAT_ID', 'AGENTQ_NO_ADMISSION', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+}
+function LastJournalChat([string]$Coord) {
+    $f = Get-ChildItem $Coord -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch 'notice|cost' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $f) { return $null }
+    $last = Get-Content -LiteralPath $f.FullName | Where-Object { $_.Trim() } | Select-Object -Last 1
+    try { return ("$((($last | ConvertFrom-Json).chat))") } catch { return $null }
+}
+Run-Aq $aq
+$jChat = LastJournalChat $home2
+$agentFile = Join-Path (Join-Path $home2 'agents') 'idsess.json'
+$aChat = if (Test-Path $agentFile) { "$(((Get-Content $agentFile -Raw | ConvertFrom-Json).chat))" } else { $null }
+Check 'the journal line names the chat' ($jChat -eq $chatId) "journal chat=[$jChat]"
+Check 'the agent record names the chat' ($aChat -eq $chatId) "agent chat=[$aChat]"
+
+# Mutation: strip the stamping from a COPY of bin\ and require the journal assertion to go red.
+Write-Output '== the chat stamp can fail (mutation) =='
+$binCopy = Join-Path $tmp 'bin-mutant'
+Copy-Item $bin $binCopy -Recurse -Force
+$mutAq = Join-Path $binCopy 'agentq.ps1'
+$mutSrc = [IO.File]::ReadAllText($mutAq)
+$mutated = $mutSrc.Replace('    if ($chatStamp) { $e.chat = $chatStamp }', '    if ($false -and $chatStamp) { $e.chat = $chatStamp }')
+Check 'the chat mutation applies (not a no-op)' ($mutated -ne $mutSrc)
+if ($mutated -ne $mutSrc) {
+    [IO.File]::WriteAllText($mutAq, $mutated, (New-Object Text.UTF8Encoding($true)))
+    Remove-Item $home2 -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $home2 | Out-Null
+    Run-Aq $mutAq
+    $mChat = LastJournalChat $home2
+    Check 'mutant KILLED (a journal line without the chat is what the check refuses)' ($mChat -ne $chatId) "mutant chat=[$mChat]"
+}
+
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output ''
 if ($fail) { Write-Output "FAIL $fail"; exit 1 }
