@@ -135,6 +135,8 @@ $map = [ordered]@{
   # 2026-11-23: land-autoreap (a wedged holder whose gate is green) + land-requeue (put the ticket back at
   # the HEAD on window expiry, bounded by landRequeueMax). Paired with the run-all.ps1 entry.
   'tests\test-land-reap.ps1' = 'bin\test-land-reap.ps1'
+  # 2026-11-30: the pre-gate's reserved slot family. Paired with the run-all.ps1 and gateSuites entries.
+  'tests\test-pregate-slot.ps1' = 'bin\test-pregate-slot.ps1'
   # 2026-11-24: reap the auto-generated `publish/*` source branch after a successful land. Paired with the
   # run-all.ps1 entry - 'install wiring' pins the two.
   'tests\test-land-reap-branch.ps1' = 'bin\test-land-reap-branch.ps1'
