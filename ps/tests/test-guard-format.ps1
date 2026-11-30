@@ -27,7 +27,7 @@ param(
   # '..\hooks\' resolves in BOTH layouts: the repo runs it as ps\tests\..\hooks\guard-tooluse.ps1, the
   # install maps it to hooks\test-guard-format.ps1 next to the guard itself. The bare default (PSScriptRoot)
   # only worked once installed, so a hand-run in the repo died with "Cannot find path ...ps\tests\guard-tooluse.ps1".
-  [string]$Guard = (Join-Path $PSScriptRoot '..\hooks\guard-tooluse.ps1'),
+  [string]$Guard,
   # The hooks run under powershell.exe 5.1 (that is what VS Code spawns), so the suite must be
   # runnable with it too: pwsh 7 accepting a script says nothing about the shell that runs it.
   [string]$Exe = 'pwsh',
@@ -44,6 +44,14 @@ param(
   [switch]$List,
   [switch]$KeepWork
 )
+
+# 2026-11-30: Windows PowerShell 5.1 -- the shell VS Code runs hooks with -- leaves
+# $PSScriptRoot / $PSCommandPath EMPTY while evaluating a param DEFAULT in a script that
+# also declares [CmdletBinding()]. A plain reference binds '' silently (the hook then does
+# nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
+# script dies before its first line. Measured live: this hook stopped starting its audit,
+# and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
+if (-not $Guard) { $Guard = $PSScriptRoot }
 $ErrorActionPreference = 'Stop'
 $Guard = (Resolve-Path $Guard).Path
 $script:Exe = $Exe

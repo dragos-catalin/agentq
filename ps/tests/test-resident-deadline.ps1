@@ -28,10 +28,18 @@
 # mutation on a copy in %TEMP%, so the suite proves itself without editing anything in the repo.
 [CmdletBinding()]
 param(
-    [string]$Script = (Join-Path $PSScriptRoot '..\hooks\resident\verify-resident.ps1'),
+    [string]$Script,
     [string]$ResidentDir = '',
     [string]$Pwsh = 'pwsh'
 )
+
+# 2026-11-30: Windows PowerShell 5.1 -- the shell VS Code runs hooks with -- leaves
+# $PSScriptRoot / $PSCommandPath EMPTY while evaluating a param DEFAULT in a script that
+# also declares [CmdletBinding()]. A plain reference binds '' silently (the hook then does
+# nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
+# script dies before its first line. Measured live: this hook stopped starting its audit,
+# and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
+if (-not $Script) { $Script = $PSScriptRoot }
 
 $ErrorActionPreference = 'Continue'
 $pass = 0

@@ -5,7 +5,15 @@
 # Modeled on test-deploy-guard.ps1. Approval path is overridden with $env:CODAI_DEV_VM_APPROVAL so the
 # real machine file is never read.
 [CmdletBinding()]
-param([string]$Guard = (Join-Path $PSScriptRoot '..\hooks\guard-dev-vm.ps1'))
+param([string]$Guard)
+
+# 2026-11-30: Windows PowerShell 5.1 -- the shell VS Code runs hooks with -- leaves
+# $PSScriptRoot / $PSCommandPath EMPTY while evaluating a param DEFAULT in a script that
+# also declares [CmdletBinding()]. A plain reference binds '' silently (the hook then does
+# nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
+# script dies before its first line. Measured live: this hook stopped starting its audit,
+# and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
+if (-not $Guard) { $Guard = $PSScriptRoot }
 $ErrorActionPreference = 'Stop'
 $Guard = (Resolve-Path $Guard).Path
 $pass = 0; $fail = 0

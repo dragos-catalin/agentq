@@ -22,7 +22,15 @@ Prints each step and the result; EXIT 0 = nothing left running under the shell, 
 #>
 [CmdletBinding()]
 param([int]$ShellPid, [int]$ChildPid, [double]$StepSec = 5, [switch]$KillShell, [switch]$WhatIf, [switch]$Json,
-  [string]$SignalTool = (Join-Path $PSScriptRoot 'console-signal.ps1'))
+  [string]$SignalTool)
+
+# 2026-11-30: Windows PowerShell 5.1 -- the shell VS Code runs hooks with -- leaves
+# $PSScriptRoot / $PSCommandPath EMPTY while evaluating a param DEFAULT in a script that
+# also declares [CmdletBinding()]. A plain reference binds '' silently (the hook then does
+# nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
+# script dies before its first line. Measured live: this hook stopped starting its audit,
+# and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
+if (-not $SignalTool) { $SignalTool = $PSScriptRoot }
 $ErrorActionPreference = 'Stop'
 $shells = 'pwsh.exe', 'powershell.exe', 'cmd.exe', 'bash.exe'
 function Get-Procs { $m = @{}; foreach ($p in Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate) { $m[[int]$p.ProcessId] = $p }; $m }

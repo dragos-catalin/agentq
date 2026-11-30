@@ -28,8 +28,13 @@ param(
   # so it proved nothing about the guard in the tree being edited and could not run at all in a
   # repo-only checkout ("guard not found"). Same fix as test-guard-v2/-shared/-cloud/-format: the
   # repo-relative path is the default, an installed tree still resolves it (hooks\ sits beside tests\).
-  [string]$Guard = (Join-Path $PSScriptRoot '..\hooks\guard-tooluse.ps1')
+  [string]$Guard
 )
+# 2026-11-30: resolved in the BODY, not as a param default. Windows PowerShell 5.1 -- the
+# shell VS Code runs the hooks with -- leaves $PSScriptRoot EMPTY while evaluating a default
+# in a script that also declares [CmdletBinding()], and a cmdlet call in the default throws
+# at bind time, so the suite died before its first check when run with powershell.exe.
+if (-not $Guard) { $Guard = Join-Path $PSScriptRoot '..\hooks\guard-tooluse.ps1' }
 
 $ErrorActionPreference = 'Stop'
 # guard-command.ps1 is the pre-2026-09-06 file; the REGISTERED hook is guard-tooluse.ps1
