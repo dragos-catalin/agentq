@@ -588,7 +588,13 @@ function Get-AgentHostPid {
   # occurrence is journalled once (`session-unstable`, see the note below the journal helper) so the shape
   # is visible instead of silently distinct.
   $script:SessionUnstable = $true
-  $script:AgentHostPidCache = Get-UnstableSessionToken
+  # The CONTRACT of this function is a PID and callers rely on it: Get-DefaultOwner feeds `New-Lease`'s
+  # `[int]$owner` (agentq-v2.ps1:1160). Returning the session TOKEN here was a real regression (2026-11-30):
+  # `agentq lease` threw "Cannot convert value "nostable-<pid>-<start>" to type "System.Int32"" for every
+  # process with no agent host in its ancestry (job-start, a scheduled task, a cloud runner, a plain
+  # console) -- caught by `worktree v2`, which fails in 3 s under job-start and passes interactively.
+  # So: keep the DIRTY-shell pid as the numeric answer and let the SESSION decide how to name itself.
+  $script:AgentHostPidCache = $(if ($parent -gt 0) { $parent } else { $PID })
   $script:AgentHostPidCache
 }
 # 'nostable-<pid>-<procStart>' -- grep for `nostable-` and every session of this kind is visible at once.
@@ -604,7 +610,12 @@ function Get-SessionId {
   foreach ($v in $env:AGENTQ_SESSION, $env:COPILOT_SESSION_ID, $env:COPILOT_AGENT_SESSION_ID, $env:CLAUDE_SESSION_ID, $env:CODEX_SESSION_ID) { if ($v) { return $v } }
   # Stable per terminal/agent host. Get-Process .Parent costs ~20 ms; the CIM query it replaced cost
   # ~570 ms on EVERY agentq call (measured 2026-10-06).
-  "term-$(Get-AgentHostPid)"
+  $hostPid = Get-AgentHostPid
+  # The walk sets this when it found no agent host: the pid it returns is then a THROW-AWAY shell (one tool
+  # call old), and naming the session after it invented a new id on every single call. Name it after the
+  # PROCESS instead -- self-describing and stable for this process's whole life.
+  if ($script:SessionUnstable) { return Get-UnstableSessionToken }
+  "term-$hostPid"
 }
 $Session = Get-SessionId
 
