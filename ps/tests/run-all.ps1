@@ -83,6 +83,9 @@ $suites = [ordered]@{
   'adaptive+reg'   = @('-File', (Join-Path $PSScriptRoot 'test-agentq-adaptive.ps1'))
   'reap terminals' = @('-File', (Join-Path $PSScriptRoot 'test-reap-terminals.ps1'), '-Tool', (Join-Path $bin 'reap-terminals.ps1'))
   'term interrupt' = @('-File', (Join-Path $PSScriptRoot 'test-term-interrupt.ps1'), '-Tool', (Join-Path $bin 'term-interrupt.ps1'))
+  # 2026-11-30: a scheduled-task registrar that launches a console host directly flashes a window every
+  # tick (codai-track-mirror did). Static lint over the repo's registrars, with a mutation control.
+  'task actions hidden' = @('-File', (Join-Path $PSScriptRoot 'test-task-actions-hidden.ps1'))
   'git-autosync'   = @('-File', (Join-Path $PSScriptRoot 'test-git-autosync.ps1'), '-Tool', (Join-Path $bin 'git-autosync.ps1'))
     # 2026-11-26: untracked-only work in a clone was silently neither captured nor refused before a
     # fast-forward, so nothing recorded it anywhere. The suite builds that incident shape, runs the REAL

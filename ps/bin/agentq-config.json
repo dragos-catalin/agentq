@@ -197,6 +197,7 @@
       "text encoding",
       "resident freshness",
       "resident deadline",
+      "task actions hidden",
       "slo second red",
       "hook reachability",
       "perf",

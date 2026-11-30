@@ -68,13 +68,13 @@ WHAT ONE PASS DOES, per repo whose config marks it `sharedCloneMode=refuse` and 
         have acted; 1 = an unexpected error (a repo that failed mid-act is journaled `error`).
 
   NOT INSTALLED BY THIS FILE (a scheduled task created by a test run would be worse than none). To run it
-  on the same 2-minute tick git-autosync uses — one pass per tick, hidden launcher, IgnoreNew, a
-  30-minute cap so a wedged pass cannot block every later tick — register it the way
-  `git-autosync.ps1 -Install` registers its own task:
+  on the same tick git-autosync uses — 15 min since 2026-11-30 (it was 2 min when this header was first
+  written), one pass per tick, hidden launcher, IgnoreNew, a 30-minute cap so a wedged pass cannot block
+  every later tick — register it the way `git-autosync.ps1 -Install` registers its own task:
     $vbs  = 'E:\gh\vmui\scripts\hidden-run.vbs'; $pwsh = (Get-Command pwsh).Source    # optional hidden launch
     $act  = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`" `"$pwsh`" -NoProfile -ExecutionPolicy Bypass -File `"<this script>`" -Apply"
     $trg  = @((New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
-              (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 2)))
+              (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 15)))
     $set  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName 'shared-clone-janitor' -Action $act -Trigger $trg -Settings $set -Force
 
