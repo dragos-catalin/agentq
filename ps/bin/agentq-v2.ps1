@@ -2827,11 +2827,22 @@ function Get-PregateScratchSlot($repo, [string]$onto) {
   $c = Get-Config
   # `-MaxMin 0` gives up at once (a deadline a moment in the past); a land should not sit and wait long.
   $waitMin = if ($c.ContainsKey('landPregateScratchWaitMin')) { [math]::Max(0, [int]$c['landPregateScratchWaitMin']) } else { 1 }
-  # `-Role pregate`, NOT `scratch` (2026-11-30): the pre-gate gets its own reserved slot family so fleet
-  # scratch work cannot take it and the per-session fair share cannot refuse it. Both refusals were measured
-  # as the top cause of `land-pregate-skipped` (191 of 349 in 7 days).
-  $out = @(& pwsh -NoProfile -File $aq lease -Role pregate -Json -Wait -MaxMin $waitMin -Ref "origin/$onto" -Purpose "land pre-gate for $Branch (held for the gate only)" 2>&1 | ForEach-Object { "$_" })
-  $code = [int]$LASTEXITCODE
+  # PREFER the pre-gate's OWN family, then FALL BACK to the shared scratch pool (2026-11-30). The own family
+  # is what removes the two refusals measured as the top cause of `land-pregate-skipped` (191 of 349 in 7
+  # days: 119x lease exit 7 "no scratch slot was free", 39x exit 3 "my session is at its slot share"), and a
+  # skipped pre-gate runs the whole 5-40 min gate inside the cap-1 land lock. The fallback is deliberate: a
+  # repo that sets `pregateSlots: 0` (or a machine that never had the family) behaves EXACTLY as before, so
+  # this is additive - and if every pre-gate slot is busy, the old scratch path is still tried before giving
+  # up, which is strictly more attempts than before, never fewer.
+  $roles = @()
+  if ((Get-PregateSlotCount $repo.Name) -gt 0) { $roles += 'pregate' }
+  $roles += 'scratch'
+  $out = @(); $code = 1
+  foreach ($rl in $roles) {
+    $out = @(& pwsh -NoProfile -File $aq lease -Role $rl -Json -Wait -MaxMin $waitMin -Ref "origin/$onto" -Purpose "land pre-gate for $Branch (held for the gate only)" 2>&1 | ForEach-Object { "$_" })
+    $code = [int]$LASTEXITCODE
+    if (-not $code) { break }
+  }
   if ($code) {
     $why = @($out | Where-Object { $_ -match 'agentq:' } | Select-Object -First 1)
     $txt = if ($why) { ": " + "$why".Trim() } else { '' }
