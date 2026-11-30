@@ -40,7 +40,12 @@ $cfg = Join-Path $tmp 'cfg.json'
 # scratchSlotsMax:3 pins the scratch pool to exactly the floor for THIS fixture: cases 5/5c/5e exercise
 # "the pool is full" (the pre-gate skips), holding scratch-1..3 and expecting no scratch-4. The elastic pool
 # (an index beyond the floor when the machine has room) is covered by tests/test-slot-budget.ps1.
-function Cfg([string]$extra = '') { "{`"taskSlotsPerRepo`":15,`"taskSlotsMachine`":17,`"scratchSlotsMax`":3,`"minFreeCommitGB`":0,`"landGate`":{`"$repoName`":`"pnpm land:gate`"}$extra}" | Set-Content $cfg }
+# 2026-11-30: `pregateSlots:0` PINS THE PRE-GATE'S OWN FAMILY OFF for this fixture, on purpose. The cases
+# below were written against the shared-scratch contract (5: "takes a scratch slot"; 5c/6/6a: "the pool is
+# full -> skip"), and with the family ON they would exercise the NEW path instead and fail for a reason that
+# is not a defect. Production ships `pregateSlots:1` (agentq-config.json); the new behaviour has its own case
+# (5f) which sets the count explicitly, so both contracts are pinned rather than one replacing the other.
+function Cfg([string]$extra = '') { "{`"taskSlotsPerRepo`":15,`"taskSlotsMachine`":17,`"scratchSlotsMax`":3,`"pregateSlots`":0,`"minFreeCommitGB`":0,`"landGate`":{`"$repoName`":`"pnpm land:gate`"}$extra}" | Set-Content $cfg }
 Cfg
 $env:AGENTQ_CONFIG = $cfg
 # A leased task slot on a fresh topic branch; returns the lease.
