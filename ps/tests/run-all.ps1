@@ -194,6 +194,10 @@ $suites = [ordered]@{
   'land pregate stale ref' = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate-stale-ref.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'pregate lease reap' = @('-File', (Join-Path $PSScriptRoot 'test-pregate-lease-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land wait'      = @('-File', (Join-Path $PSScriptRoot 'test-land-wait.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-11-30: the land pre-gate's RESERVED slot family (role `pregate`, exempt from the session fair
+  # share). Measured: 191 of 349 `land-pregate-skipped` in 7 days were slot starvation, and a skipped
+  # pre-gate runs the whole 5-40 min gate inside the cap-1 land lock (land:codai p90 1827 s).
+  'pregate slot'   = @('-File', (Join-Path $PSScriptRoot 'test-pregate-slot.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-23: the waiter reaps a wedged land holder whose gate is green (land-autoreap) and puts its own
   # ticket back at the HEAD of the queue when its window expires instead of leaving (land-requeue).
   'land reap'      = @('-File', (Join-Path $PSScriptRoot 'test-land-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))

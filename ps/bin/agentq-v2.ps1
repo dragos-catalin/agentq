@@ -1137,7 +1137,24 @@ function Get-TaskLeaseCount { @(Read-Leases $null | Where-Object { (P $_ 'role')
 # Machine-wide scratch leases, the mirror of the line above: scratch slots are worktrees too, so they are
 # claimed against the task budget (Get-TaskSlotBudget) while the task leases are claimed against the scratch
 # offer (Get-ScratchOfferCeiling) - one resource budget for both pools.
-function Get-ScratchLeaseCount { @(Read-Leases $null | Where-Object { (P $_ 'role') -eq 'scratch' }).Count }
+# The PRE-GATE's own slot family (2026-11-30). The land pre-gate is MACHINERY with a bounded lifetime, and
+# it used to lease `-Role scratch` - the same pool every agent's scratch work competes for. Measured over
+# 7 days: 191 of 349 `land-pregate-skipped` events (55%) said no scratch slot was free (119x, lease exit 7)
+# or that the session was at its share (39x, lease exit 3). A SKIPPED pre-gate is the expensive outcome: the
+# topic then runs its whole 5-40 min gate INSIDE the cap-1 land lock, and that is where `land:codai`'s
+# measured p90 = 1827 s / p99 = 11647 s / max = 23069 s come from. A dedicated family makes the pre-gate
+# independent of both the scratch pool and the per-session share, at the one-time cost of a slot worktree +
+# install per repo - the same cost `releaseSlots` and `pinned` already pay.
+function Get-PregateSlotCount([string]$repoName) {
+  $c = Get-Config
+  if (-not $c -or -not $c.ContainsKey('pregateSlots') -or $null -eq $c['pregateSlots']) { return 1 }
+  $v = $c['pregateSlots']
+  if ($v -is [Collections.IDictionary]) { if ($v.Contains($repoName)) { return [math]::Max(0, [int]$v[$repoName]) }; return 1 }
+  return [math]::Max(0, [int]$v)
+}
+# A pre-gate slot is a REAL worktree (it keeps its own install), so it must be charged to the same elastic
+# budget the scratch pool draws on - otherwise `pregateSlots` would be disk nobody accounted for.
+function Get-ScratchLeaseCount { @(Read-Leases $null | Where-Object { (P $_ 'role') -in 'scratch', 'pregate' }).Count }
 
 # Take a slot lease (exclusive). Task role picks the first free task-N. Returns the lease object.
 function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [string]$branch, [int]$owner, [int]$timeoutMin, [bool]$noWait, [bool]$wait, $maxMin, [bool]$maxMinGiven) {
@@ -1264,6 +1281,10 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         @(1..[math]::Max($so.floor, $so.offer) | ForEach-Object { "scratch-$_" })
       }
       elseif ($role -eq 'release') { @('release') + @(2..([math]::Max(2, (Get-ReleaseSlotCount $repoName))) | Where-Object { $_ -le (Get-ReleaseSlotCount $repoName) } | ForEach-Object { "release-$_" }) }
+      # The land pre-gate's reserved family (2026-11-30). Its own indices, so no amount of fleet scratch work
+      # can take them, and Test-SlotShareRefusal exempts this role - a refused pre-gate costs the WHOLE queue a
+      # full gate under the cap-1 land lock (measured: 191 of 349 skips in 7 days were this starvation).
+      elseif ($role -eq 'pregate') { @(1..(Get-PregateSlotCount $repoName) | ForEach-Object { "pregate-$_" }) }
       else { @($role) }
       $capHit = $false
       $budgetHit = $false
@@ -1516,7 +1537,12 @@ function Invoke-Lease {
   # D7: the owner (harness pid) is resolved BEFORE the reuse block, because a hand-back records it on the
   # lease it takes over. One Get-DefaultOwner per lease, exactly as before.
   $owner = Get-DefaultOwner
-  if (-not $Wait) {
+  # The pre-gate must OWN its slot (2026-11-30). D5 REUSE hands a session back a CLEAN slot it already holds
+  # - exactly right for a worker, exactly wrong here: two lands of one session would both be given the same
+  # pre-gate tree and the second would `git reset --hard origin/<onto>` a tree the first is gating, judging
+  # commits that are not the topic's. `-Role pregate` is exclusive by nature, so the reuse path is skipped
+  # for it and the candidate loop below hands out the next free index (pregate-2, ...) instead.
+  if (-not $Wait -and $Role -ne 'pregate') {
     $reuseRole = $Role
     if ($Slot -and -not $reuseRole) { $reuseRole = Get-SlotRole $repo.Name $Slot }
     $reuse = if ($script:ReuseMine) { $script:ReuseMine } elseif ($Slot) { Get-SlotReuse $repo.Name $reuseRole $Slot } else { Get-SlotReuse $repo.Name $Role }
@@ -2801,7 +2827,10 @@ function Get-PregateScratchSlot($repo, [string]$onto) {
   $c = Get-Config
   # `-MaxMin 0` gives up at once (a deadline a moment in the past); a land should not sit and wait long.
   $waitMin = if ($c.ContainsKey('landPregateScratchWaitMin')) { [math]::Max(0, [int]$c['landPregateScratchWaitMin']) } else { 1 }
-  $out = @(& pwsh -NoProfile -File $aq lease -Role scratch -Json -Wait -MaxMin $waitMin -Ref "origin/$onto" -Purpose "land pre-gate for $Branch (held for the gate only)" 2>&1 | ForEach-Object { "$_" })
+  # `-Role pregate`, NOT `scratch` (2026-11-30): the pre-gate gets its own reserved slot family so fleet
+  # scratch work cannot take it and the per-session fair share cannot refuse it. Both refusals were measured
+  # as the top cause of `land-pregate-skipped` (191 of 349 in 7 days).
+  $out = @(& pwsh -NoProfile -File $aq lease -Role pregate -Json -Wait -MaxMin $waitMin -Ref "origin/$onto" -Purpose "land pre-gate for $Branch (held for the gate only)" 2>&1 | ForEach-Object { "$_" })
   $code = [int]$LASTEXITCODE
   if ($code) {
     $why = @($out | Where-Object { $_ -match 'agentq:' } | Select-Object -First 1)
