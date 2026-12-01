@@ -414,6 +414,9 @@ try {
   # run inside the clock, so a fresh, silent child started the loop with a quiet age of 5-30 s and the
   # verdict fired on the first iteration. (Measured 2026-11-26 on the wedge fixture.)
   $lastPos = 0L; $wedged = $false; $wedgedAt = [DateTime]::MinValue; $hardWedged = $false
+  # Tree CPU (monotonic sum) captured when the WEDGED marker is written; the hard-kill compares against
+  # it to prove the tree really burned nothing over the WHOLE hard window (see the WEDGED-HARD branch).
+  $wedgedCpu = 0.0
   # CPU probe. Three measured traps (2026-11-26), each fatal if ignored:
   #  1. CIM is used NOWHERE. `Get-CimInstance Win32_Process ...KernelModeTime,UserModeTime` costs
   #     ~1190 ms AND returned FROZEN values for 3 consecutive probes while a child burned a core
@@ -577,6 +580,11 @@ try {
     } elseif (-not $cloudBound -and -not $wedged -and $WedgeMin -gt 0 -and $silentSec -ge ($WedgeMin * 60.0)) {
       $wedged = $true
       $wedgedAt = [DateTime]::UtcNow
+      # Probe the tree ONCE more (fresh, deep) and remember its CPU: the hard-kill below will require that
+      # the tree burned (almost) nothing since THIS instant, so a tree that was merely mis-sampled flat is
+      # never killed - without adding a blocking sleep to the loop (the wedge window is 3 s in the suite).
+      Update-TreePids -Root ([int]$proc.Id) -Tree $tree
+      $wedgedCpu = Get-TreeCpu -Tree $tree
       $quiet = [math]::Round($silentSec / 60.0, 1)
       $w = @{ since = [DateTime]::UtcNow.ToString('o'); quietMin = $quiet; log = $logPath; pid = $proc.Id } | ConvertTo-Json -Compress
       foreach ($tf in $ticketFiles) { try { [IO.File]::WriteAllText("$tf.wedged", $w) } catch { } }
@@ -591,18 +599,20 @@ try {
       # FINAL LIVENESS PROOF before any kill (2026-12-01). The per-probe verdict samples the tree once
       # every CpuProbeSec (30 s, or WedgeMin*60/3), and a tree that is mostly WAITING - a pooled gate's
       # suites block on git, IO and pool locks, and the deepest leaves were previously missing from the
-      # walk (see Update-TreePids) - can read flat for the whole window while it is in fact alive. The
-      # cost of a false kill is a WHOLE land cycle, and the cost of the re-check is 3 s, so prove it with
-      # a fresh, deep discovery plus a real CPU sample, and DEFER (never kill) when the tree is burning.
+      # walk (see Update-TreePids) - can read flat for several windows while it is in fact alive. The cost
+      # of a false kill is a WHOLE land cycle, so require POSITIVE evidence of death: the tree must NOT
+      # have burned CPU since the marker was written ($wedgedCpu). A fresh deep discovery is taken first
+      # so a pid that appeared in the meantime is counted, and the threshold is one-sided - it can only
+      # ever DEFER a kill, never cause one. No blocking sleep: the suite's hard window is 9 s.
       $heldMin = [math]::Round(([DateTime]::UtcNow - $wedgedAt).TotalMinutes, 1)
       Update-TreePids -Root ([int]$proc.Id) -Tree $tree
-      $preCpu = Get-TreeCpu -Tree $tree
-      Start-Sleep -Seconds 3
-      $postCpu = Get-TreeCpu -Tree $tree
-      if (($postCpu - $preCpu) -ge 0.2) {
+      $nowCpu = Get-TreeCpu -Tree $tree
+      $burnedSince = $nowCpu - $wedgedCpu
+      if ($burnedSince -ge 0.5) {
         $wedgedAt = [DateTime]::UtcNow
         $lastGrowth = [DateTime]::UtcNow
-        "=== WEDGED-HARD deferred: the tree burned $([math]::Round($postCpu - $preCpu, 2))s CPU in a 3 s re-check after $heldMin min - still working, not killing (pid $($proc.Id)) $(Get-Date -Format o)" | Add-Content $logPath -Encoding UTF8
+        $wedgedCpu = $nowCpu
+        "=== WEDGED-HARD deferred: the tree burned $([math]::Round($burnedSince, 2))s CPU since the WEDGED marker - still working, not killing (pid $($proc.Id)) $(Get-Date -Format o)" | Add-Content $logPath -Encoding UTF8
         Write-Host "WEDGED-HARD deferred: the tree is still burning CPU after $heldMin min - not killing (pid $($proc.Id))" -ForegroundColor Yellow
       } else {
         $hardWedged = $true
