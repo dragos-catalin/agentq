@@ -593,7 +593,10 @@ $hashAtStart = Get-SourceHash
 # bound; pooled, the other suites hold the scratch pool and its child sat at the bound (`AQ child exceeded
 # the 180s bound and was KILLED`) - 2 checks red, 202s. VERIFIED: `-Only 'lease spawns'` exit 0 pass=15 in
 # 8 s. A suite that competes for the SAME pool it measures cannot run beside suites that take from it.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes')
+# `git net timeout` joined 2026-12-01: it performs a REAL `git fetch` and asserts it finishes in under
+# 30 s, so a loaded machine (the pool churning 4 suites) makes the control fetch exceed the bound and even
+# trips the belt-and-braces `http.lowSpeedTime` it exists to verify - red for the runner, not the code.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
