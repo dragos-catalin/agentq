@@ -272,6 +272,16 @@ try {
   Check '10 ... and the chat-bound lease is still leased by its own session' ((Lease $li.leaseId).session -eq 'owner-I')
   $env:AGENTQ_SESSION = 'owner-J'
   $null = AQ unlease -Repo $lj.path -LeaseId $lj.leaseId
+  # (e) the binding protects the slot only while the bound chat is LIVE. Age chat-S past leaseChatGraceMin
+  #     (20 in this fixture) and the dead-owner takeover is free to reclaim the slot - the refinement that
+  #     keeps a long-gone chat from holding a slot for the full leaseOwnerGoneIdleMin fallback (~120 min).
+  #     Mutation: revert the chat-grace refinement in agentq-v2.ps1 and this pair goes red (the slot stays
+  #     leased by owner-I), while (d) above still pins the LIVE-chat block.
+  ChatAge $liF 60
+  $env:AGENTQ_SESSION = 'owner-K'; $env:AGENTQ_CHAT_ID = 'chat-FRESH'
+  $o = AQ lease -Slot $li.slot -Purpose 'work K after the grace' -Json; $lk = $o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1 | ConvertFrom-Json
+  Check '10 chat bound but idle past the grace: the slot IS reclaimed' ($lk.slot -eq $li.slot -and $lk.leaseId -ne $li.leaseId) $o
+  Check '10 ... and it journalled the reclaim, not a refusal' (@(Journal 'lease-dead-takeover' | Where-Object { $_.ticket -eq $li.leaseId }).Count -ge 1) (@(Journal 'lease-dead-takeover') | ConvertTo-Json -Compress)
 } finally {
   Pop-Location
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'CODAI_GH_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_ADMISSION', 'AGENTQ_NO_PRUNE', 'AGENTQ_NO_CHAT_KEEPALIVE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
