@@ -272,7 +272,10 @@ $map = [ordered]@{
   # the Stop dispatcher that RUNS fleet-stop-gate.ps1; `fleet-stop.ps1` is the owner's manual -Arm/-Clear
   # CLI (fleet-stop.ps1 -Arm writes ~\.codai\coord\fleet-stop.json); `lib\FleetStop.ps1` is the shared
   # module the gate and the notice both load. All five are installed files, so all five belong in the map.
-  'hooks\hook-stop.ps1' = 'hooks\hook-stop.ps1'
+  # `hooks\hook-stop.ps1` is ALREADY mapped with its suite by the entry on the line that installs
+  # test-hook-stop.ps1 (added on main while this work was in flight, 2026-12-01) - mapping it a second time
+  # made 'install wiring' red with "destination 'hooks\hook-stop.ps1' is claimed by 2 sources". Only the
+  # four files main does NOT carry are added here.
   'hooks\fleet-stop.ps1' = 'hooks\fleet-stop.ps1'
   'hooks\fleet-stop-gate.ps1' = 'hooks\fleet-stop-gate.ps1'
   'hooks\fleet-stop-notice.ps1' = 'hooks\fleet-stop-notice.ps1'
