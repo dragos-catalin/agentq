@@ -67,10 +67,14 @@ $ev = @(JournalLines | Where-Object { $_ -match 'git-net-timeout' })
 Check 'the kill is journaled as git-net-timeout' ($ev.Count -ge 1) 'no git-net-timeout line in the journal'
 Check 'the journal names the verb it killed' ([bool](@($ev | Where-Object { $_ -match 'fetch' }).Count)) 'the event does not carry the git args'
 
-# ---- 2. control: a healthy fetch is NOT killed and stays fast ------------------------------------
+# ---- 2. control: a healthy fetch is NOT killed and is not recorded as a timeout -------------------
+# The property is "a HEALTHY verb is not killed" - NOT a latency. The 30 s bound it used before went RED
+# on a loaded machine (measured 2026-12-01: a real fetch took 38 s with 200+ pwsh processes running,
+# hung=False) - it measured the runner, not the code. The bound here is 60 s, so <55 s still proves the
+# verb was NOT killed by the belt-and-braces, and the check still fails if the bound itself is broken.
 git -C $repo remote set-url origin $bare
 $r2 = AqBounded @('since', '-Hours', '1') 60000
-Check 'a healthy fetch still completes fast' (-not $r2.hung -and $r2.ms -lt 30000) "took $($r2.ms) ms hung=$($r2.hung)"
+Check 'a healthy fetch completes within the bound (not killed)' (-not $r2.hung -and $r2.ms -lt 55000) "took $($r2.ms) ms hung=$($r2.hung)"
 $ev2 = @(JournalLines | Where-Object { $_ -match 'git-net-timeout' })
 Check 'a healthy fetch is not recorded as a timeout' ($ev2.Count -eq $ev.Count) "timeout events grew from $($ev.Count) to $($ev2.Count)"
 
