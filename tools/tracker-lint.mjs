@@ -44,6 +44,7 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
 import { homedir } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
 // The single definition of root health lives in track.mjs (this file imports it
 // so the scan and `track status` cannot disagree). track.mjs imports scanRepo
 // from here in turn - an intentional, benign cycle: both are function
@@ -51,9 +52,38 @@ import { homedir } from "node:os";
 import { rootIssueFor } from "./track.mjs";
 // The ledger engine is reused, never re-implemented: the SAME readLedger + fold
 // the writer folds a `*.ledger.jsonl` with turn records into items here, so the
-// index cannot disagree with the fold. Resolved from the @codwen/standard
-// checkout beside this repo - the same hard path tools/ledger.mjs already uses.
-import { readLedger, fold, loadRegistry as loadLedgerRegistry, ledgerFile } from "../../standard/src/ledger.mjs";
+// index cannot disagree with the fold. Resolved ROBUSTLY (2026-12-01), NOT as a
+// fixed relative sibling: `../../standard/...` only resolves when the repo sits
+// beside `standard` (the shared clone E:\gh\agentq -> E:\gh\standard) and CRASHES
+// from any worktree slot (E:\gh\.wt\agentq\task-1) or the cloud pool, which made
+// `tracker lint`/`tracker schema` red on every slot-based gate run. Order: an
+// explicit env root, then a walk UP the path looking for a `standard/src/ledger.mjs`
+// sibling, then the known checkout - the same absolute fallback tools/ledger.mjs uses.
+function resolveStandardLedger() {
+    const cands = [];
+    for (const k of ["CODAI_STANDARD", "CODWEN_STANDARD"]) {
+        if (process.env[k]) cands.push(join(process.env[k], "src", "ledger.mjs"));
+    }
+    let d = dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 8; i++) {
+        cands.push(resolve(d, "..", "..", "standard", "src", "ledger.mjs"));
+        const up = resolve(d, "..");
+        if (up === d) break;
+        d = up;
+    }
+    cands.push("E:\\gh\\standard\\src\\ledger.mjs");
+    return cands.find((p) => existsSync(p)) || null;
+}
+const standardLedgerPath = resolveStandardLedger();
+if (!standardLedgerPath) {
+    process.stderr.write(
+        "tracker-lint: the @codwen/standard ledger engine was not found (set CODAI_STANDARD, or check out E:\\gh\\standard)\n",
+    );
+    process.exit(2);
+}
+const { readLedger, fold, loadRegistry: loadLedgerRegistry, ledgerFile } = await import(
+    pathToFileURL(standardLedgerPath).href
+);
 
 const CANONICAL = ["todo", "in-progress", "blocked", "review", "done", "dropped", "deferred"];
 const REQUIRED = ["id", "title", "status"];

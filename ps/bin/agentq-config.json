@@ -146,7 +146,6 @@
       "publish",
       "lease liveness",
       "lease chat",
-      "release slot exclusive",
       "land precheck",
       "land stale base",
       "land capacity",
