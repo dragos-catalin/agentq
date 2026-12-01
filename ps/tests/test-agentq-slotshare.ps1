@@ -159,8 +159,14 @@ try {
   # purpose: this check is about the confirmation rule, not about what the hook wrote.
   $shareBlk = [regex]::Match($srcV2, '(?s)function Get-ShareChatId\(.*?\r?\n\}').Value
   Check 'A17 Get-ShareChatId lives in agentq-v2.ps1 next to Get-CurrentChatId' ($shareBlk -match 'function Get-ShareChatId')
+  # The negative assertion is scoped to the SHARE KEY (`$chat = ...`), which is what the check is about.
+  # A bare `chat = "$(Get-CurrentChatId)"` is the TICKET row written by New-Ticket (identity, 2026-11-30,
+  # commit b1c29d4): a ticket must record the chat that is WAITING, so the raw per-call hint is correct
+  # THERE and Get-ShareChatId (which confirms against MY leases) would be wrong. Matching the bare form made
+  # this check fail on a line it was never about, and that failure landed on main (measured 2026-12-01:
+  # `agentq slot share` exit 1 pass=74 fail=1 on `origin/main` as well as in the slot), blocking every land.
   Check 'A17 the share key at BOTH call sites is the confirmed chat, and the raw hint is gone' `
-    ($src -match 'Get-ShareChatId \$all' -and $src -match 'Get-ShareChatId \$leases' -and $src -notmatch 'chat = "\$\(Get-CurrentChatId\)"')
+    ($src -match 'Get-ShareChatId \$all' -and $src -match 'Get-ShareChatId \$leases' -and $src -notmatch '\$chat = "\$\(Get-CurrentChatId\)"')
   $chatDir = Join-Path $tmp 'chats'
   New-Item -ItemType Directory -Force $chatDir | Out-Null
   $Root = $tmp
