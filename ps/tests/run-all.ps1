@@ -591,7 +591,7 @@ $hashAtStart = Get-SourceHash
 # `git net timeout` joined 2026-12-01: it performs a REAL `git fetch` and asserts it finishes in under
 # 30 s, so a loaded machine (the pool churning 4 suites) makes the control fetch exceed the bound and even
 # trips the belt-and-braces `http.lowSpeedTime` it exists to verify - red for the runner, not the code.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout')
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land pregate')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
