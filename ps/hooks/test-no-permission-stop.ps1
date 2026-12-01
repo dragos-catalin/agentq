@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Tests for the Stop-hook classifier.
 
@@ -205,6 +205,7 @@ Assert-Case 'done-claim, repo all closed' $doneClaim $false -RepoRoot $trkRepo
 # No RepoRoot (the pre-change call shape) keeps the old behaviour.
 Assert-Case 'done-claim, no repo root passed' $doneClaim $false
 if ($prevTrkIndex) { $env:CODAI_TRACKER_INDEX = $prevTrkIndex } else { Remove-Item Env:CODAI_TRACKER_INDEX -ErrorAction SilentlyContinue }
+
 
 Write-Host "`n== prompt camouflage: a fenced next-chat prompt must not hide work (2026-11-29) ==" -ForegroundColor Cyan
 # Measured 2026-11-29 over 14 h of transcripts: 79 endings were followed by a
@@ -804,5 +805,40 @@ foreach ($testSessionId in ($script:TestSessionIds | Select-Object -Unique)) {
 Remove-Item -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) "codai-stop-state-test-$PID") -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) "stoptest-$PID") -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:PreviousStopStateDir) { $env:CODAI_STOP_STATE_DIR = $script:PreviousStopStateDir } else { Remove-Item Env:CODAI_STOP_STATE_DIR -ErrorAction SilentlyContinue }
+
+Write-Host "
+== a closure claim while the message still names open work (user 2026-12-01) ==" -ForegroundColor Cyan
+# The 25 endings measured over the newest 250 transcripts that declared the goal done while
+# naming open work. VERBATIM from the transcripts: the previous classifier ALLOWED every one
+# of them (kind none), which is exactly what the user reported twice.
+Assert-Case 'REAL leak 1 - closure claim + open work named' @'
+Obiectivul este complet și verificat (output mai sus: `RISKY(flashes)=0`, toate cadencele citite înapoi corect): fereastra `cmd` reparată (`cad1b01`), consolidarea 312→262 + cadence retunate, guardul nou `task actions hidden` (`65547ce`), reducerile #5 aplicate, idea #4 rezolvată (0 task-uri proprii dezactivate).
+
+Orice lucru nou poate începe într-un chat nou.
+'@ $true -Kind 'closure'
+Assert-Case 'REAL leak 2 - closure claim + open work named' @'
+Todos are all green; the work is finished. One fact is still open: `ci` on the landed sha `ff1b61b7` is **`completed / success`**, while `e2e` was still `in_progress` (note: sibling e2e runs on main were `cancelled` by `concurrency: cancel-in-progress`, so it may end that way rather than red).
+
+Watcher job `20261128-184210-978f` (log `.copilot-tmp/ci-watch2.log`) is polling to a 12-minute deadline and a bounded wait is attached — I'll report the e2e conclusion as soon as it lands. Nothing else is outstanding: `origin/main` = `ff1b61b7` carries the widened gate, the T462 inventory doc, the T465 row and T462 → `done`, all proven by content; ledger cleared; slot clean.
+'@ $true -Kind 'closure'
+Assert-Case 'REAL leak 3 - closure claim + open work named' @'
+I'm **continuing here** — not handing off. The land is queued (its pre-gate waits on the cap-1 `verify:brivio`, currently held 9.9 m by a sibling's pre-gate; `gate:machine` is saturated by 3 sibling pre-gates). I have a bounded wait running on the land job and will run the content proof as soon as it completes.
+
+Nothing independent is left to do while it queues: the two fixes, their tests (mutation-proven), the full worker suite, the publish, the byte-level blob proof of the published artifact, and the memory/handoff/index are all done. The only remaining steps are gate-green + content-proof-on-dev, both of which require the land to finish. I'm waiting it out in this turn.
+'@ $true -Kind 'closure'
+Assert-Case 'closure + different scope + prompt is the legitimate handoff' @'
+Obiectivul cerut e incheiat si verificat.
+Ce ramane (K2-030, alt subiect) nu tine de acest chat.
+```text
+Goal: K2-030 spend).
+```
+'@ $false
+Assert-Case 'closure + open work + prompt but NO scope framing is still an escape' @'
+Obiectivul e incheiat.
+Ce ramane: port the six screens.
+```text
+Goal: port the screens.
+```
+'@ $true -Kind 'closure'
 Write-Host "PASS $script:Pass   FAIL $script:Fail" -ForegroundColor $(if ($script:Fail) { 'Red' } else { 'Green' })
 exit $(if ($script:Fail) { 1 } else { 0 })
