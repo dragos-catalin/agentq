@@ -16,7 +16,7 @@
     "preToolUse": [
       {
         "type": "command",
-        "powershell": "C:/Users/vladu/.copilot/hooks/hook-pre.ps1",
+        "command": "C:/Users/vladu/.copilot/hooks/resident/hookc.exe",
         "timeoutSec": 20
       }
     ],

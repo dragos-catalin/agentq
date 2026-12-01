@@ -219,7 +219,28 @@ try {
         # @($fence + 'text', $body, …) concatenates the whole array onto one line.
         $parts += @(($fence + 'text'), $body, $fence, '')
       }
-      if ($parts.Count -gt 6) { [IO.File]::WriteAllText($note, (($parts -join "`n").TrimEnd() + "`n"), $utf8) }
+      if ($parts.Count -gt 6) {
+        # 2026-12-01 (A3, owner): the auto-handoff note must ALWAYS name the repository's
+        # OPEN tracker ids, so the next chat does not have to rediscover what is left.
+        # It reuses the classifier's own reader (ONE implementation of "what counts as
+        # open"); the unified index is ~10.9 MB, read only when a handoff is actually
+        # captured, and every failure is swallowed -- a note must never stop a turn.
+        try {
+          $libPath = Join-Path $PSScriptRoot 'lib\StopClassifier.psm1'
+          if ((Test-Path $libPath) -and -not (Get-Command Get-RepoOpenTrackerIds -ErrorAction SilentlyContinue)) {
+            Import-Module $libPath -Force -ErrorAction SilentlyContinue
+          }
+          if ((Get-Command Get-RepoOpenTrackerIds -ErrorAction SilentlyContinue) -and $cwd) {
+            $trk = @(Get-RepoOpenTrackerIds -RepoRoot $cwd)
+            if ($trk.Count -gt 0) {
+              $parts += @('## Trackere deschise in acest repo', '',
+                (($trk | ForEach-Object { "- $($_.Id): $($_.Open) deschise ($($_.File))" }) -join "`n"), '')
+            }
+          }
+        }
+        catch { }
+        [IO.File]::WriteAllText($note, (($parts -join "`n").TrimEnd() + "`n"), $utf8)
+      }
     }
   }
 } catch { }

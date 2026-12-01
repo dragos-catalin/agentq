@@ -473,6 +473,64 @@ function ConvertTo-AsciiFold {
         -creplace '[\u021b\u0163]', 't' -creplace '[\u021a\u0162]', 'T'
 }
 
+# ---------------------------------------------------------------------------
+# 2026-12-01 (user, SECOND report): "chiar daca n-au acelasi scop, daca mai sunt
+# trackere ramase in repo, sa imi ofere promptul corect". The prose patterns see
+# only what the message NAMES; the repo's own tracker is the objective fact. The
+# unified index is ~10.9 MB (measured: 1279 ms to parse in PS 5.1), so the read
+# happens ONLY when the ending CLAIMS closure and named nothing itself -- never on
+# an ordinary turn. Closed statuses are never counted; everything else is open.
+# CODAI_TRACKER_INDEX overrides the path; it is read AT CALL TIME (a test sets it
+# after Import-Module, and an import-time capture would silently ignore it -- the
+# exact defect the first version of this helper shipped with).
+# ---------------------------------------------------------------------------
+$script:ClosedStatuses = @('done', 'dropped', 'cancelled', 'canceled', 'closed', 'duplicate', 'wontfix', 'invalid', 'obsolete')
+$script:LastTrackerNote = ''
+
+function Get-RepoOpenTrackerIds {
+<#
+.SYNOPSIS
+  The open trackers of the repository rooted at $RepoRoot, from the unified index.
+.OUTPUTS
+  Objects { Id(string), Open(int), File(string) }, most-open first, at most MaxTrackers.
+  Empty when the repo is not in the index or the index is unreadable (fail-open).
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [int]$MaxTrackers = 6
+    )
+    if (-not $RepoRoot) { return @() }
+    $indexPath = if ($env:CODAI_TRACKER_INDEX) { $env:CODAI_TRACKER_INDEX } else { Join-Path $HOME '.codai\coord\trackers\index.json' }
+    if (-not $indexPath -or -not (Test-Path -LiteralPath $indexPath)) { return @() }
+    $idx = $null
+    try { $idx = [IO.File]::ReadAllText($indexPath) | ConvertFrom-Json } catch { return @() }
+    if (-not $idx -or -not $idx.repos) { return @() }
+    $leaf = Split-Path $RepoRoot -Leaf
+    $full = ''
+    try { $full = [IO.Path]::GetFullPath($RepoRoot).TrimEnd([char[]]'\/') } catch { $full = $RepoRoot }
+    $repo = $null
+    foreach ($r in @($idx.repos)) {
+        if (-not $r) { continue }
+        $rr = ''
+        try { $rr = [IO.Path]::GetFullPath("$($r.root)").TrimEnd([char[]]'\/') } catch { $rr = "$($r.root)" }
+        if (($full -and $rr -ieq $full) -or ("$($r.repo)" -ieq $leaf)) { $repo = $r; break }
+    }
+    if (-not $repo) { return @() }
+    $open = @()
+    foreach ($t in @($repo.trackers)) {
+        if (-not $t) { continue }
+        $n = 0
+        if ($t.countsByStatus) {
+            foreach ($p in $t.countsByStatus.PSObject.Properties) {
+                if ($script:ClosedStatuses -notcontains ("$($p.Name)").ToLowerInvariant()) { $n += [int]$p.Value }
+            }
+        }
+        if ($n -gt 0) { $open += [pscustomobject]@{ Id = "$($t.id)"; Open = $n; File = "$($t.file)" } }
+    }
+    return @($open | Sort-Object Open -Descending | Select-Object -First $MaxTrackers)
+}
+
 function Test-TurnEndsBadly {
 <#
 .SYNOPSIS
@@ -492,11 +550,16 @@ function Test-TurnEndsBadly {
         [int]$TailChars = 1600,
         # Open (not completed) items on the agent's own todo list. A wait stop
         # with open todos is a stall: those items should be worked on now.
-        [int]$OpenTodoCount = 0
+        [int]$OpenTodoCount = 0,
+        # The repository the turn is running in (the harness payload's cwd). Consulted
+        # ONLY when the ending claims closure and names nothing in prose, to read that
+        # repo's open trackers. Empty = the check is skipped (the pre-2026-12-01 behaviour).
+        [string]$RepoRoot = ''
     )
 
     $none = [pscustomobject]@{ Block = $false; Kind = 'none'; Pattern = '' }
     if ([string]::IsNullOrWhiteSpace($Text)) { return $none }
+    $script:LastTrackerNote = ''
 
     # The PROSE of the ending: fenced code blocks removed, so a next-chat
     # prompt cannot hide the sentence before it, and the patterns below can see
@@ -543,8 +606,23 @@ function Test-TurnEndsBadly {
         return [pscustomobject]@{ Block = $true; Kind = 'context'; Pattern = 'context limit without a handoff note' }
     }
 
+    # 2026-12-01 (A2): the CLAIM (prose) is checked against the FACT (the repo tracker),
+    # but only when the ending claims closure and its own prose named nothing -- the
+    # 10.9 MB read must never run on an ordinary turn. When the repo has open rows the
+    # claim is contradicted and $outstanding becomes true, so BOTH branches below block
+    # (unless the agent declares a DIFFERENT scope and ships the prompt). The note is
+    # carried to Get-StopBlockReason through $script:LastTrackerNote.
+    $closureClaim = [bool]($tail -match $script:ClosureJudgement)
+    if ($closureClaim -and -not $outstanding -and "$RepoRoot".Trim()) {
+        $repoOpen = @(Get-RepoOpenTrackerIds -RepoRoot $RepoRoot)
+        if ($repoOpen.Count -gt 0) {
+            $outstanding = $true
+            $script:LastTrackerNote = (@($repoOpen | ForEach-Object { "$($_.Id) ($($_.Open) open)" }) -join ', ')
+        }
+    }
+
     if ($handoffTail -match $script:HandoffMention) {
-        $closure = [bool]($tail -match $script:ClosureJudgement)
+        $closure = $closureClaim
         # 2026-12-01 (user, SECOND report of the same thing): a closure CLAIM does not license
         # sending work away. The claim is prose; the work the same message NAMES is the fact.
         # Measured over the newest 250 transcripts (5306 endings): 25 endings declared the goal
@@ -630,6 +708,7 @@ function Get-StopBlockReason {
     param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt', 'closure')][string]$Kind)
 
     if ($Kind -eq 'closure') {
+        $trackerNote = if ($script:LastTrackerNote) { "`n`nREPO TRACKER (the fact, not the prose): the repository you are in still has open rows - $($script:LastTrackerNote). Either do the most relevant one HERE, or say in ONE line that it is a DIFFERENT subject (a separate scope) and ship the ready-to-paste prompt; a done-claim beside open repo rows is the contradiction the user reported." } else { '' }
         return "You said the goal is DONE, and in the same message you named work that is still OPEN " +
         "(a tracker row, a verdict you are awaiting, a next step). Both cannot be true, and the user " +
         "has now reported this twice: he is told that things remain and that they belong in a new " +
@@ -642,7 +721,7 @@ function Get-StopBlockReason {
         "inline, as ONE fenced ```text block: the goal, where the state lives by exact path, what is " +
         "VERIFIED vs OPEN with the tracker ids, the Done means, and the constraints that must survive " +
         "the reset. A path to the note is NOT the prompt: the user cannot paste a path.`n" +
-        "Never do both halves of the contradiction: no 'done' claim next to a list of open items."
+        "Never do both halves of the contradiction: no 'done' claim next to a list of open items." + $trackerNote
     }
 
     if ($Kind -eq 'prompt') {
@@ -757,4 +836,4 @@ function Get-StopSignals {
     }
 }
 
-Export-ModuleMember -Function Test-TurnEndsBadly, Get-StopBlockReason, Get-StopSignals
+Export-ModuleMember -Function Test-TurnEndsBadly, Get-StopBlockReason, Get-StopSignals, Get-RepoOpenTrackerIds

@@ -138,6 +138,27 @@ function Write-YieldNote([string]$Why, [string]$Kind, [int]$Streak) {
     catch { }
 }
 
+# 2026-12-01 (A4, owner): one line per BLOCK, so a weekly report can say which kinds
+# actually fire and which only look plausible. Paired with yielded.jsonl below. Best
+# effort only -- a logging failure must never change a Stop verdict.
+function Write-BlockNote([string]$Kind, [string]$Pattern, [int]$Streak) {
+    if (-not $sessionId) { return }
+    try {
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        $tail = if ($text.Length -gt 200) { $text.Substring($text.Length - 200) } else { $text }
+        $line = [pscustomobject]@{
+            ts      = (Get-Date).ToUniversalTime().ToString('o')
+            session = $sessionId
+            kind    = $Kind
+            pattern = $Pattern
+            streak  = $Streak
+            tail    = $tail
+        } | ConvertTo-Json -Compress
+        Add-Content -Path (Join-Path $stateDir 'blocked.jsonl') -Value $line -Encoding utf8
+    }
+    catch { }
+}
+
 # Find the assistant text across the possible field spellings.
 $text = ''
 foreach ($p in 'assistant_response', 'response', 'lastMessage', 'message') {
@@ -281,7 +302,15 @@ if (-not $text) { exit 0 }
 # The open-todo count goes INTO the classifier: a wait stop with open todos is
 # Kind 'wait' (Block) and must get the wait-specific reason below, not the
 # generic todo message.
-$verdict = Test-TurnEndsBadly -Text $text -UsedAskQuestions:$usedAsk -OpenTodoCount $openTodos.Count
+#
+# 2026-12-01 (A2): the repo the turn runs in. The classifier reads that repo's
+# open trackers ONLY when the ending claims closure and names nothing itself
+# (the unified index is ~10.9 MB), so a done-claim in a repo that still has open
+# rows is blocked and asked to name them or ship the prompt -- the user's own
+# request ("daca mai sunt trackere ramase in repo, sa imi ofere promptul corect").
+$repoRoot = ''
+if ($payload.PSObject.Properties.Name -contains 'cwd' -and $payload.cwd) { $repoRoot = "$($payload.cwd)" }
+$verdict = Test-TurnEndsBadly -Text $text -UsedAskQuestions:$usedAsk -OpenTodoCount $openTodos.Count -RepoRoot $repoRoot
 
 # An open todo overrides a "clean-looking" ending. This is the case the user
 # reported: the agent writes a tidy summary while its own list still shows
@@ -298,6 +327,7 @@ if (-not $verdict.Block -and $verdict.Kind -ne 'legit' -and $openTodos.Count -gt
         exit 0
     }
     Set-BlockStreak ($s + 1)
+    Write-BlockNote -Kind 'todo' -Pattern "todos:$($openTodos.Count)" -Streak ($s + 1)
 
     $names = ($openTodos | Select-Object -First 4 | ForEach-Object { "- $($_.title) [$($_.status)]" }) -join "`n"
     $more = if ($openTodos.Count -gt 4) { "`n- ... and $($openTodos.Count - 4) more" } else { '' }
@@ -336,6 +366,7 @@ if ($streak -ge $MaxConsecutiveBlocks) {
     exit 0
 }
 Set-BlockStreak ($streak + 1)
+Write-BlockNote -Kind $verdict.Kind -Pattern $verdict.Pattern -Streak ($streak + 1)
 
 $reason = Get-StopBlockReason -Kind $verdict.Kind
 if ($verdict.Kind -eq 'wait' -and $openTodos.Count -gt 0) {
