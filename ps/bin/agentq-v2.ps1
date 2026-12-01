@@ -1308,7 +1308,19 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         # chat lookup (the idiom Test-LeaseChatMine uses); a slot with no chat binding - the common dead-terminal
         # case, and every fixture of the dead-takeover suite - is unaffected.
         if (-not (Get-Variable -Name MineChat -Scope Script -ErrorAction SilentlyContinue)) { $script:MineChat = @{ v = "$(Get-CurrentChatId)" } }
-        $chatBoundElsewhere = (@($script:TakeoverChats | Where-Object { $_ -and $_ -ne "$($script:MineChat.v)" }).Count -gt 0)
+        # Chat-grace refinement (2026-12-01): a binding to another chat blocks the dead-owner takeover only
+        # while that chat is still LIVE for this slot - its last tool call inside `leaseChatGraceMin`. Once
+        # the bound chat is idle past the grace it is as gone as a dead owner, so the inline reclaim proceeds
+        # instead of falling back to the slow stale/reaper path (up to leaseOwnerGoneIdleMin, ~120 min). An
+        # unmeasurable chat clock keeps the conservative block. `chatIdleMin` is the NEWEST activity across
+        # every chat bound to the slot, so one live sibling correctly keeps the block.
+        $chatBoundElsewhere = $false
+        $otherChats = @($script:TakeoverChats | Where-Object { $_ -and $_ -ne "$($script:MineChat.v)" })
+        if ($otherChats.Count) {
+          $ci = if ($cur) { P $cur 'chatIdleMin' $null } else { $null }
+          $grace = [double](P $cfg 'leaseChatGraceMin' 30)
+          $chatBoundElsewhere = ($null -eq $ci) -or ([double]$ci -le $grace)
+        }
         if ($cur -and $cur.stale) { if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }; $cur = $null }
         # DEAD-OWNER INLINE TAKEOVER (2026-11-29): a lease whose owner pid is PROVABLY dead is reclaimed by
         # the very `lease` call that needs the slot, in seconds - not only by the 1-minute reaper. The stale
