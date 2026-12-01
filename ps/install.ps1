@@ -33,7 +33,7 @@
   `agentq doctor` compares the live files against it.
   AGENTQ_INSTALL_DIR overrides the destination (tests).
 #>
-param([switch]$Check, [switch]$SkipTests, [switch]$Full, [string[]]$Suites, [switch]$RepoSuites, [int]$Parallel = 4, [switch]$Foreground)
+param([switch]$Check, [switch]$SkipTests, [switch]$Full, [string[]]$Suites, [switch]$RepoSuites, [int]$Parallel = 4, [switch]$Foreground, [switch]$Force)
 $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
 $cfgKey = 'bin\agentq-config.json'
@@ -366,6 +366,27 @@ $map = [ordered]@{
   'tests\land-gate-pool.allow.json' = 'bin\land-gate-pool.allow.json'
 }
 $dst = if ($env:AGENTQ_INSTALL_DIR) { $env:AGENTQ_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.copilot' }
+# ANTI-REGRESSION (2026-12-01, measured): every install COPIES the source tree over the live ~/.copilot, and
+# the source is whatever tree the caller stands in - a land slot mid-land, an older gate, a stale worktree.
+# On 2026-11-30 the live copy was installed from `E:\gh\.wt\agentq\land` at e7ea4dc4, a commit BEHIND main,
+# and silently regressed agentq-perf.ps1 (549 lines, no perf CLI) UNDER a newer live: two versions of agentq
+# on the machine, the running one older than the source of truth. Refuse when the source commit is a STRICT
+# ANCESTOR of the installed one (a regression) unless -Force. The normal install (source at or ahead of the
+# installed) is untouched, as is a same-commit re-install; the throwaway AGENTQ_INSTALL_DIR has no manifest
+# to compare against, so it is never refused.
+$installedSha = ''
+$mfp = Join-Path $dst 'bin\agentq-install.json'
+if (Test-Path -LiteralPath $mfp) {
+  try { $installedSha = "$((Get-Content -LiteralPath $mfp -Raw | ConvertFrom-Json).sha)".Trim() } catch {}
+}
+$srcSha = "$(& git -C $src rev-parse HEAD 2>$null)".Trim()
+if (-not $Force -and $installedSha -and $srcSha -and $srcSha -ne $installedSha) {
+  & git -C $src merge-base --is-ancestor $srcSha $installedSha 2>$null
+  if ($LASTEXITCODE -eq 0) {
+    [Console]::Error.WriteLine("install: REFUSED - the source tree ($($srcSha.Substring(0, 8)), $src) is BEHIND the installed copy ($($installedSha.Substring(0, 8))): installing would REGRESS ~/.copilot. Install from a tree at or ahead of the installed commit (e.g. main), or pass -Force if the rollback is intended. Nothing was written.")
+    exit 2
+  }
+}
 # Config merge: the installed file keeps every value it has; values only the checkout has are appended.
 # Nested maps merge one level deep (a `landGate` per-repo entry, a `pinned` list): an installed entry
 # wins, a new one from the checkout is added. A top-level-only merge could never deliver a new per-repo
