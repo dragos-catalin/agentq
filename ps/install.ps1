@@ -121,6 +121,10 @@ $map = [ordered]@{
   # read-only status; hook-pre.ps1 now lives in this repository (OQ-010).
   'bin\agentq-probe.ps1' = 'bin\agentq-probe.ps1'; 'bin\agentq-prune.ps1' = 'bin\agentq-prune.ps1'; 'bin\agentq-doctor.ps1' = 'bin\agentq-doctor.ps1'
   'hooks\hook-pre.ps1' = 'hooks\hook-pre.ps1'; 'tests\test-hook-pre.ps1' = 'hooks\test-hook-pre.ps1'
+  # 2026-12-01: the single Stop entry (the fused chain), the structural post-edit verifier and
+  # their suites. Suites are AUTHORED in ps/tests/ and installed beside the hooks, like test-hook-pre.
+  'hooks\hook-stop.ps1' = 'hooks\hook-stop.ps1'; 'tests\test-hook-stop.ps1' = 'hooks\test-hook-stop.ps1'
+  'hooks\post-edit-verify.ps1' = 'hooks\post-edit-verify.ps1'; 'tests\test-post-edit-verify.ps1' = 'hooks\test-post-edit-verify.ps1'
   # 2026-11-26: the resident hook host finally has a home in the repo (it used to exist ONLY in
   # ~\.copilot\hooks\resident\, which is how the `startMs` defect outlived a fix). hookc.exe is a
   # compiled artifact (build-client.ps1), so only the text files travel here; resident-ensure.ps1 is the

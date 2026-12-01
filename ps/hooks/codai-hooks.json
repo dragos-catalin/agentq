@@ -30,6 +30,11 @@
         "type": "command",
         "powershell": "C:/Users/vladu/.copilot/hooks/post-create-format.ps1",
         "timeoutSec": 20
+      },
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/post-edit-verify.ps1",
+        "timeoutSec": 10
       }
     ],
     "userPromptSubmitted": [

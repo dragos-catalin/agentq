@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Tests for the Stop-hook classifier.
 

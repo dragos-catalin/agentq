@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Weekly report of the Stop hook's own activity: which KINDS of block actually fire,
   how often the runaway guard yielded, and the top patterns behind them.
