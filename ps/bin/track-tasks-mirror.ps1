@@ -24,8 +24,9 @@
 #   pwsh -NoProfile -File track-tasks-mirror.ps1 -Register    # install the 15-minute scheduled task
 #   pwsh -NoProfile -File track-tasks-mirror.ps1 -Unregister  # remove it
 #
-# EXIT: 0 nothing to do, or committed; 2 a guard refused (not a checkout, no node, export failed);
-#       3 the commit queue was busy (a holder owns `commit:agentq`) - retry on the next tick.
+# EXIT: 0 nothing to do, or committed; 2 a guard refused (not a checkout, no node, export failed, or the
+#       branch has DIVERGED from origin/main); 3 the commit queue was busy (a holder owns `commit:agentq`) -
+#       retry on the next tick.
 [CmdletBinding()]
 param(
     [switch]$Check,
@@ -126,6 +127,21 @@ if ($Check) {
 if ($NoCommit) {
     Write-Output 'track-tasks-mirror: -NoCommit: file written, not committed'
     exit 0
+}
+
+# DRIFT GUARD (2026-12-01, measured): the shared clone's branch can DIVERGE from origin/main when another
+# agent lands a change that CONFLICTS with a commit this clone already holds - on 2026-11-30 agentq's main
+# sat 37 commits ahead and 4 behind, a real conflict on ps/bin/agentq-v2.ps1. `agentq commit` then refuses
+# with "resolve by hand", but THIS task would keep ADDING one commit every 15 min, so the divergence grew
+# without bound (git-autosync refused the repo for 9h38m and every agentq land gate re-ran against a stale
+# tree). Stop contributing while the branch is genuinely diverged, and say so once; the ordinary ahead-only
+# case - this clone's own earlier mirror commit, origin unchanged - still commits and pushes.
+git -C $repoRoot fetch -q origin main 2>$null
+& git -C $repoRoot merge-base --is-ancestor origin/main HEAD 2>$null; $headHasOrigin = ($LASTEXITCODE -eq 0)
+& git -C $repoRoot merge-base --is-ancestor HEAD origin/main 2>$null; $originHasHead = ($LASTEXITCODE -eq 0)
+if (-not $headHasOrigin -and -not $originHasHead) {
+    [Console]::Error.WriteLine('track-tasks-mirror: REFUSED - this repo''s shared clone has DIVERGED from origin/main (unique commits on BOTH sides): the mirror is written but NOT committed, so the drift stops growing here. Resolve it (git -C <repo> merge origin/main, resolve, push) and the next tick resumes.')
+    exit 2
 }
 
 if (-not $AgentqPath) {
