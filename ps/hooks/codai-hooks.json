@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/session-start.ps1",
+        "timeoutSec": 10
+      },
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/check-compaction-threshold.ps1",
+        "timeoutSec": 5
+      }
+    ],
+    "preToolUse": [
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/hook-pre.ps1",
+        "timeoutSec": 20
+      }
+    ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/big-output-nudge.ps1",
+        "timeoutSec": 8
+      },
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/post-create-format.ps1",
+        "timeoutSec": 20
+      }
+    ],
+    "userPromptSubmitted": [
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/user-prompt-resume.ps1",
+        "timeoutSec": 10
+      },
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/fleet-stop-notice.ps1",
+        "timeoutSec": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "powershell": "C:/Users/vladu/.copilot/hooks/hook-stop.ps1",
+        "timeoutSec": 25
+      }
+    ]
+  }
+}

@@ -9,14 +9,18 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 try {
   $raw = ''
+  # 2026-12-01: in-process (hook-stop.ps1) the payload arrives through the environment.
+  if ($env:CODAI_HOOK_PAYLOAD) { $raw = $env:CODAI_HOOK_PAYLOAD }
+  else {
   try {
     $in = [Console]::OpenStandardInput()
     $ms = New-Object System.IO.MemoryStream
     $buf = New-Object byte[] 4096
     while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
     $raw = [Text.Encoding]::UTF8.GetString($ms.ToArray())
-    if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
   } catch { $raw = '' }
+  }
+  if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
   if (-not $raw) { exit 0 }
 
   $p = $null

@@ -28,10 +28,16 @@ $ErrorActionPreference = 'Stop'
 
 # Hook payloads are UTF-8 JSON. Legacy Console.In inherits the ANSI/OEM
 # codepage and can retain a BOM from redirected Windows PowerShell writers.
-$inputReader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false, $true), $true)
-try { $payload = $inputReader.ReadToEnd().TrimStart([char]0xFEFF) | ConvertFrom-Json }
+# 2026-12-01 (owner ticket 2026-12-01T00:47Z): when hook-stop.ps1 runs this hook IN-PROCESS,
+# stdin is already consumed by the multiplexer, which passes the payload through CODAI_HOOK_PAYLOAD.
+# The stdin read stays the fallback for the registered standalone path, so this hook still works
+# exactly as before when invoked on its own.
+$rawPayload = if ($env:CODAI_HOOK_PAYLOAD) { $env:CODAI_HOOK_PAYLOAD } else {
+    $inputReader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false, $true), $true)
+    try { $inputReader.ReadToEnd() } finally { $inputReader.Dispose() }
+}
+try { $payload = $rawPayload.TrimStart([char]0xFEFF) | ConvertFrom-Json }
 catch { exit 0 }
-finally { $inputReader.Dispose() }
 
 # Never block a subagent. Its ending returns to the parent as a tool result, so
 # it cannot leave the user waiting, and the parent's own Stop is still checked.
@@ -40,34 +46,6 @@ finally { $inputReader.Dispose() }
 # 99 of 213 subagents blocked (333 blocks, up to 23 on one; 197 from the
 # parent's todos), adding p50 18 min / p90 2.75 h before each one returned.
 if ($payload.hook_event_name -eq 'SubagentStop') { exit 0 }
-
-# Fleet-stop delivery (2026-11-30, LATCHED). While the fleet-stop latch is armed (lib/FleetStop.ps1;
-# it does NOT expire - only an explicit owner clear ends it), force the chat to FINISH (commit, land,
-# handoff, continuation prompt) instead of asking another question. This hook is ALREADY registered and
-# is spawned from disk on every turn end, so the delivery takes effect IMMEDIATELY - unlike a new config
-# entry, which needs a reload. Fires once per session (the 'stop' ack); a NEW prompt clears that ack, so
-# a chat that tries to resume is gated again.
-try {
-    # Skip the fleet gate in a TEST context: the suite sets CODAI_STOP_STATE_DIR, and while the latch is
-    # armed this block would short-circuit every invocation, so the classifier under test never ran.
-    if (-not $env:CODAI_STOP_STATE_DIR) {
-      . (Join-Path $PSScriptRoot 'lib\FleetStop.ps1')
-      $fleetSid = ''
-      if ($payload.PSObject.Properties.Name -contains 'session_id') { $fleetSid = "$($payload.session_id)" }
-      $fleet = Get-FleetStop
-      if ($fleet -and -not (Test-FleetStopAck -SessionId $fleetSid -Kind 'stop')) {
-        $fleetNotice = Format-FleetStopNotice $fleet
-        if ($fleetNotice) {
-            Set-FleetStopAck -SessionId $fleetSid -Kind 'stop'
-            $fleetReason = $fleetNotice + "`nThis is the fleet-stop gate: end the turn by ACTING on the list above, not by asking the user."
-            @{ decision = 'block'; reason = $fleetReason; hookSpecificOutput = @{
-                hookEventName = 'Stop'; decision = 'block'; reason = $fleetReason
-            } } | ConvertTo-Json -Compress -Depth 5 | Write-Output
-            exit 0
-        }
-      }
-    }
-} catch { }
 
 # 2026-11-30: loading the classifier must not be able to take the hook down.
 # LIVE INCIDENT: one dangling comma in lib\StopClassifier.psm1 (PowerShell has NO

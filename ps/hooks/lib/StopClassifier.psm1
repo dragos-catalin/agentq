@@ -427,6 +427,12 @@ $script:NewChatCue = @(
 # Anything framed as NEW scope is the closure the user endorsed, never a handoff cue.
 $script:NewScopeFraming = '(?i)\b(anything new|any new (work|thing|subject|scope)|orice (subiect|lucru|idee|sarcin[ăa]|munc[ăa]) nou|subiect nou)\b'
 
+# 2026-12-01 (user): "chiar daca n-au acelasi scop, daca mai sunt trackere ramase in repo,
+# sa imi ofere promptul corect". A prompt-carrying handoff stays an ESCAPE unless the message
+# SAYS the remainder is a different subject. This is the one framing that makes such a handoff
+# legitimate, and the block reason asks for it by name -- so the agent gets a cheap, explicit way
+# to be right instead of an argument with the hook.
+$script:OutOfScopeFraming = '(?i)\b(different (scope|subject|task|topic)|out of scope|separate (scope|subject)|another (subject|topic)|un alt (subiect|scop)|alt[ăa]? (tem[ăa]|sarcin[ăa]|problem[ăa])|subiect (diferit|nou)|scop (diferit|nou)|nu (are leg[ăa]tur[ăa]|tine|apartine) de (acest|acest chat|acest obiectiv)|independent de (acest|acest chat|acest obiectiv))\b'
 # A prompt that exists only as a PATH. The user cannot paste a path, so this is the
 # complaint in its purest form (measured: an ending that saved the ready-to-paste
 # prompt verbatim into /memories/repo/handoffs/<x>.md and sent him to a new chat).
@@ -539,17 +545,31 @@ function Test-TurnEndsBadly {
 
     if ($handoffTail -match $script:HandoffMention) {
         $closure = [bool]($tail -match $script:ClosureJudgement)
-        if ($outstanding -and -not $closure) {
-            return [pscustomobject]@{ Block = $true; Kind = 'handoff'; Pattern = 'handoff + still working' }
+        # 2026-12-01 (user, SECOND report of the same thing): a closure CLAIM does not license
+        # sending work away. The claim is prose; the work the same message NAMES is the fact.
+        # Measured over the newest 250 transcripts (5306 endings): 25 endings declared the goal
+        # done ("Obiectivul e incheiat si verificat") while naming open work (a tracker row, an
+        # awaited land verdict, "restul sunt blocaje externe"); 24 shipped NO prompt; 13 also
+        # pointed at a new chat; 5 were answered with a bare "continua". His words: "daca mai sunt
+        # trackere ramase in repo, sa imi ofere promptul corect".
+        #   work named, no prompt                => BLOCK (finish it here, or ship the prompt)
+        #   work named, prompt, no scope framing => BLOCK (a prompt does not license the escape)
+        #   work named, prompt, DIFFERENT scope  => ALLOW (the legitimate handoff he asked for)
+        #   nothing named + a closure claim      => ALLOW (the closure he endorsed)
+        #   nothing named + no claim             => BLOCK (a handoff that hides what it hands off)
+        $hasPrompt = [bool]($Text -match $script:HandoffPrompt)
+        if ($outstanding -and -not ($hasPrompt -and ($tail -match $script:OutOfScopeFraming))) {
+            $kind = if ($closure) { 'closure' } else { 'handoff' }
+            $pattern = if ($closure) { 'closure claim + still working' } else { 'handoff + still working' }
+            return [pscustomobject]@{ Block = $true; Kind = $kind; Pattern = $pattern }
         }
         # The user's complaint (2026-11-30): an ending that SENDS HIM to a new chat must
         # either ship the ready-to-paste prompt or state plainly that the goal is done.
         # A handoff-note PATH is not the prompt -- measured: an ending that saved the
         # prompt verbatim into /memories/repo/handoffs/<x>.md and said "anything new
         # starts in a new chat" left the user with nothing to paste.
-        $hasPrompt = [bool]($Text -match $script:HandoffPrompt)
         $isNewChatCue = (Test-AnyPattern -Text $handoffTail -Patterns $script:NewChatCue) -and
-            -not ($handoffTail -match $script:NewScopeFraming)
+            -not ($handoffTail -match $script:NewScopeFraming -or $outstanding)
         # NOTE: a closure claim does NOT exempt this. Measured on the user's own Vitals
         # ending: it said "Obiectivul ... e incheiat si verificat" AND "Pentru ele, un chat
         # nou e locul potrivit" -- i.e. it claimed the goal done while sending the REMAINDER
@@ -559,6 +579,16 @@ function Test-TurnEndsBadly {
             return [pscustomobject]@{ Block = $true; Kind = 'prompt'; Pattern = 'new-chat cue without a prompt' }
         }
         # Nothing outstanding, or a genuine closure: the ending may stop here.
+    }
+
+    # A CLOSURE CLAIM WHILE THE SAME MESSAGE STILL NAMES OPEN WORK -- no handoff needed.
+    # (User, 2026-12-01.) Of the 25 measured endings that declared the goal done while naming
+    # open work, 12 never mention a new chat at all: they say "Obiectivul e incheiat; <thing>
+    # ruleaza singur / mai se asteapta verdictul", the same contradiction without the giveaway
+    # word. The prose claim is not evidence; the named work is.
+    if (($tail -match $script:ClosureJudgement) -and $outstanding -and
+        -not (($Text -match $script:HandoffPrompt) -and ($tail -match $script:OutOfScopeFraming))) {
+        return [pscustomobject]@{ Block = $true; Kind = 'closure'; Pattern = 'closure claim + work named, no handoff' }
     }
 
     # Asking PROPERLY (the askQuestions tool) is not a bail-out -- but it does
@@ -597,7 +627,23 @@ function Test-TurnEndsBadly {
 
 function Get-StopBlockReason {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt')][string]$Kind)
+    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt', 'closure')][string]$Kind)
+
+    if ($Kind -eq 'closure') {
+        return "You said the goal is DONE, and in the same message you named work that is still OPEN " +
+        "(a tracker row, a verdict you are awaiting, a next step). Both cannot be true, and the user " +
+        "has now reported this twice: he is told that things remain and that they belong in a new " +
+        "chat, and he is given nothing to paste. Pick ONE, explicitly:`n" +
+        "  (a) NOT DONE YET -> do the outstanding item HERE, in this turn, then close. Do not call " +
+        "it done while it is open, and do not rename it 'new work' to send it away.`n" +
+        "  (b) DIFFERENT SCOPE (another subject, or blocked on something you do not hold) -> say in " +
+        "ONE line that the remaining items are a different subject, refresh the handoff note under " +
+        "/memories/repo/handoffs/<yyyy-MM-dd>-<slug>.md, and ship the ready-to-paste prompt NOW, " +
+        "inline, as ONE fenced ```text block: the goal, where the state lives by exact path, what is " +
+        "VERIFIED vs OPEN with the tracker ids, the Done means, and the constraints that must survive " +
+        "the reset. A path to the note is NOT the prompt: the user cannot paste a path.`n" +
+        "Never do both halves of the contradiction: no 'done' claim next to a list of open items."
+    }
 
     if ($Kind -eq 'prompt') {
         return "You told the user to continue in a NEW chat, but you did not give them the prompt " +

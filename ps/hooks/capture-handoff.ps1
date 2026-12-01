@@ -14,7 +14,12 @@ $ErrorActionPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
 try {
   # Raw UTF-8 bytes: [Console]::In decodes with the OEM code page on Windows and folds ă/ț/— to ASCII.
-  $payload = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)).ReadToEnd() | ConvertFrom-Json
+  # 2026-12-01 (owner ticket 2026-12-01T00:47Z): when hook-stop.ps1 runs this hook IN-PROCESS,
+# stdin is already consumed by the multiplexer, which passes the payload through CODAI_HOOK_PAYLOAD.
+# The stdin read stays the fallback for the registered standalone path, so this hook still works
+# exactly as before when invoked on its own.
+$rawPayload = if ($env:CODAI_HOOK_PAYLOAD) { $env:CODAI_HOOK_PAYLOAD } else { ([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)).ReadToEnd()) }
+$payload = $rawPayload | ConvertFrom-Json
 } catch { exit 0 }
 if (-not $payload) { exit 0 }
 
