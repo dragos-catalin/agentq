@@ -580,11 +580,15 @@ $hashAtStart = Get-SourceHash
 # contention the probe sees the caller's OWN session as the only holder, so no share refusal happens and it
 # reads `land: NO GATE ... -> landed` instead of the wait - 6 checks red. VERIFIED: `-Only 'land precheck'`
 # exit 0 pass=37 alone, exit 1 pass=31 fail=6 pooled in the same run.
+# `land flakes` joined 2026-12-01 as well: it drives `agentq land` against fixture repos whose land must
+# FAIL and be retried/quarantined, but the machine-level admission/slot state is the REAL one, so under a
+# 4-suite pool the fixture lands behaved differently and 13 checks read "NO GATE ... -> landed" instead of
+# the quarantine path. VERIFIED: `-Only 'land flakes'` exit 0 pass=16 in 195 s; exit 1 pass=8 fail=13 pooled.
 # `lease spawns` joined 2026-12-01 too: it leases scratch slots and asserts both the grant and the 180s
 # bound; pooled, the other suites hold the scratch pool and its child sat at the bound (`AQ child exceeded
 # the 180s bound and was KILLED`) - 2 checks red, 202s. VERIFIED: `-Only 'lease spawns'` exit 0 pass=15 in
 # 8 s. A suite that competes for the SAME pool it measures cannot run beside suites that take from it.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns')
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
