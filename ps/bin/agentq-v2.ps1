@@ -2740,7 +2740,17 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   # alone, and the wrapper's own `agentq run -Where cloud` still wins over the env it inherits
   # (agentq.ps1: explicit -Where beats AGENTQ_WHERE), so pool work still lands on the pool.
   $prevWhere = $env:AGENTQ_WHERE
-  if (-not $prevWhere) { $env:AGENTQ_WHERE = Get-GateRunWhere $Gate }
+  # A WINDOWS-ONLY gate wrapper must never be shipped to the pool, whatever the machine's cloud default:
+  # `e95218f` added `cloudDefaultWhere: cloud` ("cloud-default placement policy"), and with it the agentq
+  # land gate was placed on the Linux pool where ~10 suites (slot-relative imports, a Windows fake gcloud,
+  # hook/install suites) go red, so NO land could pass (measured 2026-12-01: `placement cloud:agentq
+  # (-Where cloud)`, `TOTAL sec=583 suites=67 failed=10`). Get-GateRunWhere already returns 'local' for
+  # pwsh/powershell/cmd, but only when `$prevWhere` is empty AND `$Gate` is non-empty - so an inherited
+  # WHERE or a missing -Gate let it escalate. Force local whenever the wrapper is Windows-only (or the gate
+  # is unknown, the SAFE answer for a command that runs on this box).
+  $gateWhere = Get-GateRunWhere $Gate
+  if ($gateWhere -eq 'local' -or -not $Gate) { $env:AGENTQ_WHERE = 'local' }
+  elseif (-not $prevWhere) { $env:AGENTQ_WHERE = $gateWhere }
   # The gate WRAPPER queues on `verify:<repo>`, NOT `build:<repo>` (owner decision 2026-11-26). A land's
   # gate and that repo's ordinary builds are different kinds of work and must not serialise against each
   # other: measured 2026-11-26, a codai pre-gate sat on `build:codai [gate] cap 1` behind ordinary builds
