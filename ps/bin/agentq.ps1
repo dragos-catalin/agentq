@@ -2780,6 +2780,11 @@ function Show-Status {
     $o.load = [ordered]@{ enabled = [bool]$ld.enabled; saturated = [bool]$ld.saturated; probeMs = $ld.last; medianMs = $ld.median; samples = $ld.n; ageSec = $ld.ageSec; thresholdMs = $ld.thresholdMs; src = "$($ld.src)" }
     $o.agents = [ordered]@{ limit = [int]$agl.limit; base = [int]$agl.base; state = "$($agl.state)"; why = "$($agl.why)"; inputIdleSec = $agl.idleSec; sampleAgeSec = $agl.ageSec; night = [bool]$agl.night; nightWindow = "$($agl.nightWindow)"; leased = [int]$leasedTasks }
     $o.landQuarantine = @($rows | Where-Object { $_.quarantine } | ForEach-Object { [ordered]@{ resource = $_.resource; branch = $_.landBranch; reason = $_.quarantine } })
+    # Owner (2026-12-01): the two ACTIONABLE lists, as data - a STALE holder (the queue is provably not
+    # advancing) and an IDLE lease (freed backup-first). Same content the text status prints, so a consumer
+    # (hub/ops) can offer the break/unlease without a second pass.
+    $o.breakableTickets = @($rows | Where-Object { "$($_.state)" -match '^STALE' } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; command = "agentq break -Resource $($_.resource) -Id $($_.id) -Reason 'stale, reclaiming'" } })
+    $o.reapableLeases = @($v2.leases | Where-Object { $_.stale -or ([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) } | ForEach-Object { [ordered]@{ repo = $_.repo; slot = $_.slot; leaseId = $_.leaseId; idleMin = $_.idleMin; ownerAlive = [bool]$_.alive; command = "agentq unlease -Repo `"$(P $_ 'path' '')`" -LeaseId $($_.leaseId) -Reason 'idle, reclaiming'" } })
     $o | ConvertTo-Json -Depth 5; return
   }
   if ($marks) {
@@ -2812,6 +2817,30 @@ function Show-Status {
       Write-Output "== LAND ETA $rn`: depth $($waiting + 1) ($waiting waiting); holder ${held}m in; hold $dist; queue timeout 60m (estimate from history, not a promise)"
     }
   } else { Write-Output "== QUEUES: idle$(if (-not $All -and $repo) { " for $($repo.Name) (use -All for every repo)" })" }
+  # == BREAKABLE NOW / REAPABLE NOW (owner, 2026-12-01). A holder whose heartbeat is STALE, or a lease
+  # that has sat IDLE past its bound, will NOT make progress on its own - the queue's only blocker is that
+  # holder. Until now an agent had to `status` -> read a journal -> decide -> `break`; the owner's ask is
+  # that the FIRST listing already names each one WITH the exact command, so it is released at once and
+  # WITHOUT a second verification pass. Both commands are safe by construction: `break` on a STALE ticket
+  # reclaims a queue that is provably not advancing, and `unlease` backs unsaved state up to
+  # refs/backup/wt/<repo>/<slot>/<ts> BEFORE it resets (nothing is lost). The dead-owner subset is ALSO
+  # freed automatically by the reaper; the line is printed regardless so an agent never has to wait for it.
+  $breakable = @($rows | Where-Object { "$($_.state)" -match '^STALE' })
+  # REAPABLE = stale (owner provably gone) OR simply IDLE past leaseIdleMin (owner alive but the slot has
+  # not been touched for hours - the owner's exact case: 20 lease rows under one session, none advancing).
+  # `unlease` backs the worktree up first, so freeing it loses nothing.
+  $reapable = @($v2.leases | Where-Object { $_.stale -or ([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) })
+  if ($breakable.Count -or $reapable.Count) {
+    Write-Output '== BREAKABLE NOW (provably not advancing - break at once, no further check needed)'
+    foreach ($b in $breakable) {
+      Write-Output ("  {0,-26} {1,-9} {2,-24} idle {3}m -> agentq break -Resource {4} -Id {5} -Reason 'stale {3}m, reclaiming'" -f $b.resource, $b.id, $b.purpose, $b.ageMin, $b.resource, $b.id)
+    }
+    foreach ($l in $reapable) {
+      $own = if ($l.alive) { 'owner ALIVE but idle' } else { 'owner dead' }
+      Write-Output ("  {0,-26} {1,-9} {2,-24} idle {3}m ({4}) -> agentq unlease -Repo `"{5}`" -LeaseId {1} -Reason 'idle {3}m' (backs up first)" -f "$($l.repo)/$($l.slot)", "$($l.leaseId)", "$(P $l 'purpose' '')", "$($l.idleMin)", $own, "$(P $l 'path' '')")
+    }
+    Write-Output '  (dead-owner rows are ALSO freed automatically by the reaper; a live-but-idle holder is only freed by the command above)'
+  }
   # B) the quarantined topics of the land queues in scope, with the reason and its stamp: a red topic is
   # skipped by the batch picker (journal land-topic-quarantined) and gates on its own turn.
   $qrows = @($rows | Where-Object { $_.quarantine })
