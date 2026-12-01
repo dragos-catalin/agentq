@@ -261,6 +261,18 @@ $map = [ordered]@{
   'hooks\capture-handoff.ps1' = 'hooks\capture-handoff.ps1'
   'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
   'tests\test-stop-mutations.ps1' = 'hooks\test-stop-mutations.ps1'
+  # 2026-12-01 (hook reachability, a REAL gap, not a test artefact): the FLEET-STOP family existed only in
+  # ~\.copilot and was named by NOTHING the install map, the pre dispatcher or the harness registration
+  # knew about - so the reachability suite flagged fleet-stop.ps1 / fleet-stop-gate.ps1 as UNREACHED, and
+  # a FRESH install (whose copy is driven by this map alone) would not ship them at all. `hook-stop.ps1` is
+  # the Stop dispatcher that RUNS fleet-stop-gate.ps1; `fleet-stop.ps1` is the owner's manual -Arm/-Clear
+  # CLI (fleet-stop.ps1 -Arm writes ~\.codai\coord\fleet-stop.json); `lib\FleetStop.ps1` is the shared
+  # module the gate and the notice both load. All five are installed files, so all five belong in the map.
+  'hooks\hook-stop.ps1' = 'hooks\hook-stop.ps1'
+  'hooks\fleet-stop.ps1' = 'hooks\fleet-stop.ps1'
+  'hooks\fleet-stop-gate.ps1' = 'hooks\fleet-stop-gate.ps1'
+  'hooks\fleet-stop-notice.ps1' = 'hooks\fleet-stop-notice.ps1'
+  'hooks\lib\FleetStop.ps1' = 'hooks\lib\FleetStop.ps1'
   # 2026-11-29: the weekly miss report (cron payload + its registration) lives beside
   # the bin scripts it belongs to. It replays the Stop classifier over the last week
   # and counts the endings the user had to resume by hand, so the NEXT class of
