@@ -612,6 +612,47 @@ foreach ($k in $outDrift) {
   Unblock-File -LiteralPath $b -ErrorAction SilentlyContinue
   "installed $($outMap[$k])"
 }
+# --- the installed Node tools must LOAD, or the install is broken (2026-12-01) ---------------------
+# The tools trio (bin\track.mjs imports bin\tracker-lint.mjs, which imports the ledger engine from
+# @codwen/standard; bin\validate-registry.mjs imports the same reader) is what the pre-commit and the
+# tracking verbs run. Its engine resolution used to be ONE hard relative path - correct in this checkout
+# but resolving to a NON-EXISTENT %USERPROFILE%\standard once the file sits one directory deeper in
+# ~\.copilot\bin. install.ps1 copied it with a clean manifest and said nothing, so the breakage surfaced
+# two screens up as "`.agentq/trackers.json` does not match spec/tracker.schema.json" and refused EVERY
+# commit on the machine - measured 2026-12-01. A resolution chain in the tool is the fix; THIS is the
+# guarantee, because a chain still cannot cover a machine where nothing resolves. Import each installed
+# entry point in a child node: module-body execution resolves the WHOLE import graph, so any missing
+# dependency fails HERE, at install time, with the file named - instead of poisoning later commits in
+# silence. A dummy argv[1] keeps each tool's own main-guard FALSE, so its CLI never runs (only its
+# imports resolve). `node --check` only parses the file and resolves nothing, so it is not used.
+$nodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $nodeExe) {
+  'WARNING: node is not on PATH - skipped the installed-tool load check (the tracking tools need it at run time)'
+} else {
+  $mjsProbes = @()
+  foreach ($dest in @($map.Values) + @($outMap.Values)) {
+    if ("$dest" -notlike '*.mjs') { continue }
+    # Test runners register suites when imported (the gate RUNS them, it does not load them), and the
+    # VS Code association reader runs its whole body at import with no main guard - probing it would
+    # scrape instead. Everything else is an import-safe entry point or library.
+    $leaf = Split-Path -Leaf $dest
+    if ($dest -like '*.test.mjs' -or $leaf -like 'test-*' -or $dest -eq 'bin\vscode-chat-terminals.mjs') { continue }
+    $p = Join-Path $dst $dest
+    if (Test-Path -LiteralPath $p) { $mjsProbes += $p }
+  }
+  $mjsProbes = @($mjsProbes | Select-Object -Unique)
+  $probe = 'import(require("node:url").pathToFileURL(process.argv[2]).href).then(() => process.exit(0), (e) => { console.error((e && e.message) || String(e)); process.exit(9); })'
+  $loadFailed = @()
+  foreach ($p in $mjsProbes) {
+    $msg = & $nodeExe -e $probe -- '__agentq_probe__' $p 2>&1
+    if ($LASTEXITCODE -ne 0) { $loadFailed += "  $([IO.Path]::GetRelativePath($dst, $p))`n    $((@($msg) -join "`n    ").Trim())" }
+  }
+  if ($loadFailed.Count) {
+    $hint = if (Test-Path -LiteralPath $bk) { "backup in $bk" } else { 'nothing was replaced yet, so no backup was made' }
+    throw "install: $($loadFailed.Count) installed Node tool(s) do NOT load - every commit that uses them would break in silence. Install @codwen/standard ('npm i -g @codwen/standard') or set CODWEN_STANDARD to its checkout, then re-run; $hint.`n$($loadFailed -join "`n")"
+  }
+  "verified $($mjsProbes.Count) installed Node tool(s) load cleanly"
+}
 # What was installed, for `agentq doctor` (a hand edit of an installed file shows up as a hash mismatch).
 $files = [ordered]@{}
 foreach ($k in $map.Keys) { if ($k -ne $cfgKey) { $files[$map[$k]] = (Get-FileHash -LiteralPath (Join-Path $dst $map[$k]) -Algorithm SHA256).Hash } }
