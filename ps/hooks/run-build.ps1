@@ -468,8 +468,14 @@ try {
       $xid = [int]$x.Id
       try { $par = $x.Parent; if ($par) { $parId = [int]$par.Id; if (-not $kids.ContainsKey($parId)) { $kids[$parId] = @() }; $kids[$parId] += $xid } } catch { }
     }
+    # Depth 12, not 6 (2026-12-01): a POOLED gate nests cmd -> pwsh(run-build) -> pwsh(gate.ps1) ->
+    # pwsh(run-all) -> pwsh(suite) x4 -> pwsh/git children, i.e. SEVEN levels. At depth 6 the busiest
+    # leaves were never added to $tree, their CPU was never summed, and the tree looked flat while
+    # suites were running - the false WEDGED-HARD that killed a healthy agentq land gate mid-run
+    # (measured 2026-12-01, exit 124). The walk is a BFS over an in-memory parent map, so the extra
+    # levels cost almost nothing.
     $seen = @{}; $frontier = @($Root)
-    for ($d = 0; $d -lt 6 -and $frontier.Count -gt 0; $d++) {
+    for ($d = 0; $d -lt 12 -and $frontier.Count -gt 0; $d++) {
       $next = @()
       foreach ($procId in $frontier) {
         if ($seen.ContainsKey($procId)) { continue }
@@ -582,12 +588,29 @@ try {
       # stays alive and fresh, so no reaper touches it). Terminate the tree and finish 124 -- the
       # timeout convention agentq and the gates already read -- so the resource is ALWAYS released
       # and the failure is visible in the log instead of an invisible multi-hour queue block.
-      $hardWedged = $true
+      # FINAL LIVENESS PROOF before any kill (2026-12-01). The per-probe verdict samples the tree once
+      # every CpuProbeSec (30 s, or WedgeMin*60/3), and a tree that is mostly WAITING - a pooled gate's
+      # suites block on git, IO and pool locks, and the deepest leaves were previously missing from the
+      # walk (see Update-TreePids) - can read flat for the whole window while it is in fact alive. The
+      # cost of a false kill is a WHOLE land cycle, and the cost of the re-check is 3 s, so prove it with
+      # a fresh, deep discovery plus a real CPU sample, and DEFER (never kill) when the tree is burning.
       $heldMin = [math]::Round(([DateTime]::UtcNow - $wedgedAt).TotalMinutes, 1)
-      "=== WEDGED-HARD: silent AND idle $heldMin min after the WEDGED marker - terminating the process tree (pid $($proc.Id)) and exiting 124 so the agentq ticket is released" | Add-Content $logPath -Encoding UTF8
-      Write-Host "WEDGED-HARD: no output and no CPU for $heldMin min past the WEDGED marker - terminating pid $($proc.Id) (exit 124) to release the agentq ticket" -ForegroundColor Red
-      try { & taskkill.exe /T /F /PID $proc.Id *> $null } catch { }
-      if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+      Update-TreePids -Root ([int]$proc.Id) -Tree $tree
+      $preCpu = Get-TreeCpu -Tree $tree
+      Start-Sleep -Seconds 3
+      $postCpu = Get-TreeCpu -Tree $tree
+      if (($postCpu - $preCpu) -ge 0.2) {
+        $wedgedAt = [DateTime]::UtcNow
+        $lastGrowth = [DateTime]::UtcNow
+        "=== WEDGED-HARD deferred: the tree burned $([math]::Round($postCpu - $preCpu, 2))s CPU in a 3 s re-check after $heldMin min - still working, not killing (pid $($proc.Id)) $(Get-Date -Format o)" | Add-Content $logPath -Encoding UTF8
+        Write-Host "WEDGED-HARD deferred: the tree is still burning CPU after $heldMin min - not killing (pid $($proc.Id))" -ForegroundColor Yellow
+      } else {
+        $hardWedged = $true
+        "=== WEDGED-HARD: silent AND idle $heldMin min after the WEDGED marker - terminating the process tree (pid $($proc.Id)) and exiting 124 so the agentq ticket is released" | Add-Content $logPath -Encoding UTF8
+        Write-Host "WEDGED-HARD: no output and no CPU for $heldMin min past the WEDGED marker - terminating pid $($proc.Id) (exit 124) to release the agentq ticket" -ForegroundColor Red
+        try { & taskkill.exe /T /F /PID $proc.Id *> $null } catch { }
+        if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+      }
     }
   }
   Send-NewOutput $outFile $logPath $pos
