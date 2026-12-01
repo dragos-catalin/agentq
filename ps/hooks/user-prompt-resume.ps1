@@ -228,6 +228,28 @@ try {
   $ev = "$($p.hook_event_name)$($p.hookEventName)"
   if ($ev -and $ev -ne 'UserPromptSubmit') { exit 0 }
 
+  # Fleet-stop delivery (2026-11-30, LATCHED): hand a pending stop to this chat on ANY prompt, before
+  # the resume-word gate - a fleet stop must not depend on the user typing "continue", and it must
+  # counter a chat that tries to RESUME. Also clears the session's Stop ack so the next turn end is
+  # gated once more. This hook is ALREADY registered, so the delivery needs no reload.
+  try {
+    if (-not $env:CODAI_STOP_STATE_DIR) {
+      . (Join-Path $PSScriptRoot 'lib\FleetStop.ps1')
+      $fsid = ''
+      if ($p.PSObject.Properties.Name -contains 'session_id') { $fsid = "$($p.session_id)" }
+      $fleet = Get-FleetStop
+      if ($fleet) {
+        $fleetNotice = Format-FleetStopNotice $fleet
+        if ($fleetNotice) {
+          Clear-FleetStopAck -SessionId $fsid -Kind 'stop'
+          @{ hookSpecificOutput = @{ hookEventName = 'UserPromptSubmit'; additionalContext = $fleetNotice } } |
+            ConvertTo-Json -Compress -Depth 5
+          exit 0
+        }
+      }
+    }
+  } catch { }
+
   # --- the submitted prompt ---
   $prompt = ''
   foreach ($k in 'prompt', 'userPrompt', 'user_prompt', 'message', 'text') {

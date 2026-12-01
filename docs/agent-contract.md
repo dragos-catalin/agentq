@@ -148,6 +148,44 @@ and note; `agentq log`, `agentq status -All`, `agentq slo` and `agentq doctor` r
 number from it (with the resource and the window) instead of an estimate — ADR 0014 exists because a
 queue that "felt slow" turned out to be one resource holding its ticket across a gate it did not need.
 
+## Judging whether something is slow
+
+A pooled run cannot tell a slow suite from a crowded box. Measured 2026-11-30: the ten suites a pooled
+install reported as ~10 063 s (2 h 47) cost **509 s** in total when run one after another, and
+`cloud status` went from 835 s pooled to **5 s** alone — a 167x inflation. Before optimising, before
+blaming a suite, and before calling a gate "inherently slow", take two numbers: the suite's cost ALONE
+(`-Parallel 1 -Only '<name>'`) and the wall time of the whole run. If the sum of the solo costs is far
+below the pooled wall time, the subject is SCHEDULING, not the suite.
+
+Two traps that hide the cause of a red:
+
+- run-all's per-suite log lives in a `%TEMP%\aq-runall-*` stage that is EMPTY by the time anyone looks, so
+  a red costing a 71-minute re-run leaves no evidence. Pass `-LogDir <dir>` when you need the log; that is
+  how the 2026-11-30 `New-Lease` regression was root-caused in minutes after two unexplained 3-second reds.
+- `-Only` takes ONE comma-separated value (`-Only 'a,b'`). An array binds as separate arguments and exits 2
+  with "unexpected argument(s)".
+
+## Who is who: session, chat, slot, lane
+
+Four different things carry the word "identity" here, and mixing them up is how a block becomes
+unattributable ("some term-\<pid\> holds the lane"):
+
+- **session** (`term-<AgentHostPid>`) = the VS Code WINDOW. Every terminal, every chat and every subagent
+  of that window reports the SAME session — deliberately, so a lease survives a terminal closing. It is
+  never a bare pid: with no agent host in the ancestor chain the key is `nostable-<pid>-<procStart>` and one
+  `session-unstable` journal line says so.
+- **chat** = the conversation (`Get-CurrentChatId`, from the per-tool-call hook). THIS is the per-agent key.
+  It is stamped on every journal line, on the agent record and on every queue ticket, and a lease carries it
+  in `<lease>.json.chat` (written by the guard hook).
+- **slot / lane** = what that chat is holding: a lease (`leases/<repo>/<slot>.json`) and a queue ticket
+  (`queues/<resource>/<seq>-<id>.json`).
+
+`agentq identity` prints the tuple for the calling chat, with the chat bound to each slot it holds and the
+chat waiting in each lane; `agentq identity -All` prints every session, so a foreign holder can be
+attributed instead of guessed. Read-only: it never queues, never reaps, never renews. Subagent attribution
+additionally needs the harness to export `CODAI_SUBAGENT`/`AGENTQ_SUBAGENT_PARENT`; the agentq side already
+consumes both and records them on the ticket.
+
 ## Proposing a change to the trust surface
 
 Rules, instructions, hooks, skills and agent files (including an `AGENTS.md` here) are guarded: an agent

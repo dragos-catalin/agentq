@@ -7,8 +7,12 @@
   1. Coalesce: if a release of the same repo+target is already running, record our tip on it
      (preempt if still in a safe phase, else ONE pending run) and exit 0 - never a duplicate run.
   2. Queue deploy:<repo>:<target> (agentq run; frozen marks refuse with the reason).
-  3. Lease the release slot (E:\gh\.wt\<repo>\release[-N]) - owned by THIS process, so a crash
-     releases it - and reset it to the sha (env files copied, frozen install when the lockfile moved).
+    3. Lease the release slot (E:\gh\.wt\<repo>\release[-N]) - owned by THIS process, so a crash
+      releases it - and reset it to the sha (env files copied, frozen install when the lockfile moved).
+      The lease is EXCLUSIVE: two deploy TARGETS of one repo carry separate agentq tickets
+      (deploy:auth, deploy:pay - they do not exclude each other) but share ONE release worktree, so a
+      second deploy must take a DIFFERENT slot or wait for a free one, never reuse the slot a sibling
+      is running in (that reset is `Deploy refused: checkout is not at <sha> (DEPLOY_SHA)`).
   4. agentq release-begin (follow = upstream branch) -> AGENTQ_RELEASE_FILE, DEPLOY_SHA/REF/WORKTREE.
      The command reports phases with `agentq release-phase -Phase <p> [-Unsafe]`; exit 4 there =
      SUPERSEDED, stop. Commands that never call it are one unsafe phase after `prepare`.
@@ -101,7 +105,10 @@ $lease = $null
 $code = 1
 try {
   # DC-014: was a hard-coded 30 min, so any deploy behind a > 30 min release exited 1 unrun.
-  $leaseJson = & pwsh -NoProfile -File $agentq lease -Repo $Root -Role release -OwnerPid $PID -Purpose "release $Target" -Ref $Ref -Json -TimeoutMin ([math]::Max(30, $QueueTimeoutMin * 3)) | Select-Object -Last 1
+  # -Exclusive: this run OWNS the release worktree it resets to its sha, so a sibling deploy of the same
+  # repo (a different target - its own deploy:<repo>:<target> ticket does NOT exclude this one) never
+  # reuses it; it takes another release slot or waits, naming this holder, instead of clobbering HEAD.
+  $leaseJson = & pwsh -NoProfile -File $agentq lease -Repo $Root -Role release -Exclusive -OwnerPid $PID -Purpose "release $Target" -Ref $Ref -Json -TimeoutMin ([math]::Max(30, $QueueTimeoutMin * 3)) | Select-Object -Last 1
   if ($LASTEXITCODE) { throw "deploy-clean: could not lease a release slot (exit $LASTEXITCODE)" }
   $lease = $leaseJson | ConvertFrom-Json
   $wt = $lease.path

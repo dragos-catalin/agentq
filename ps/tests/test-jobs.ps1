@@ -62,6 +62,32 @@ Check 'STALLED detects Terminate batch job (Y/N)' ($r.out -match 'got Ctrl\+C')
 Check 'STALLED prints the process tree with cpu/ws' ($r.out -match "process tree of pid $($sleeper.Id)" -and $r.out -match 'cpu=[\d.]+s ws=\d+MB') $r.out
 $sleeper | Stop-Process -Force -ErrorAction SilentlyContinue
 
+# --- liveness: a flat log alone is NOT a stall if the process tree is still burning CPU --------------
+# Measured false STALLED in ~23 % of sessions: a job whose child buffers its stdout (its own file), a
+# detached watcher, or a node/pwsh child that prints nothing for minutes keeps the LOG flat while it
+# works. wait-job now probes the tree's .CPU (Get-Process only) and treats a burning tree as alive.
+# (a) flat log + a child that BURNS CPU -> NOT STALLED; it prints the "quiet but working" notice and
+#     only bounds out at -MaxSec (exit 3).
+$lb1 = Join-Path $tmp 'flat-burn.log'
+Set-Content -LiteralPath $lb1 -Value 'starting; silent while the child works'
+$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'while($true){1+1}' -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 400
+$r = Run-Wait @('-Log', $lb1, '-Done', 'DONE', '-Pid', "$($burn.Id)", '-EveryS', '0.2', '-StallSec', '1.5', '-MaxSec', '6')
+Check 'flat log + CPU-burning tree is NOT STALLED (no exit 2)' ($r.code -ne 2) "code=$($r.code) $($r.out)"
+Check 'a silent-but-working tree prints the one-line "quiet but working" notice' ($r.out -match 'quiet but working') $r.out
+Check 'the burning tree bounds out at -MaxSec (exit 3), never STALLED' ($r.code -eq 3) "code=$($r.code) $($r.out)"
+$burn | Stop-Process -Force -ErrorAction SilentlyContinue
+# (b) flat log + an IDLE child (Start-Sleep 60, ~0 CPU) -> STALLED exactly as before
+$lb2 = Join-Path $tmp 'flat-idle.log'
+Set-Content -LiteralPath $lb2 -Value 'step 1'
+$idle = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 600
+$r = Run-Wait @('-Log', $lb2, '-Done', 'DONE', '-Pid', "$($idle.Id)", '-EveryS', '0.2', '-StallSec', '1.5', '-MaxSec', '20')
+Check 'flat log + IDLE tree STILL STALLS (exit 2) - old behaviour preserved' ($r.code -eq 2) "code=$($r.code) $($r.out)"
+Check 'the stall still prints its diagnostics' ($r.out -match 'STALLED:' -and $r.out -match 'last 30 log lines') $r.out
+Check 'an idle tree does NOT print the "quiet but working" notice' ($r.out -notmatch 'quiet but working') $r.out
+$idle | Stop-Process -Force -ErrorAction SilentlyContinue
+
 # --- cloud placement suppresses STALLED: a silent LOCAL log is expected while the VM works ----------
 # Measured 2026-11-28: a land pre-push step dispatched to a workspace by `agentq run -Resource build
 # -Where cloud` emits NO local output; the local log stayed flat and wait-job printed a FALSE STALLED.

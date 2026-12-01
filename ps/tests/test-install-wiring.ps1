@@ -141,12 +141,17 @@ function Get-UntrackedKeys([string[]]$MapKeys, $Tracked, [string[]]$Except = @()
 }
 
 # An exception is not a hole: it is PRINTED on every run, and the guard says when it went stale.
-# Collected before the checks that need it (2 and 3 both honour it). EMPTY since 2026-11-22: the only
-# entry ever needed was tests\test-release-phase-honesty.ps1, whose map entry had shipped in 9541a44
-# while the file stayed untracked - so `install` threw in EVERY clean checkout (the land gate's slot
-# included) and the new gate found it on its first run, before the entry was committed with this slice.
-# The table and its stale notice stay, so a genuinely in-flight file can be excepted-and-printed.
-$trackExcept = @{}
+# Collected before the checks that need it (2 and 3 both honour it). EMPTY from 2026-11-22 until
+# 2026-11-29: the only entry ever needed until then was tests\test-release-phase-honesty.ps1, whose map
+# entry had shipped in 9541a44 while the file stayed untracked - so `install` threw in EVERY clean
+# checkout (the land gate's slot included) and the new gate found it on its first run, before the entry
+# was committed with this slice. The table and its stale notice stay, so a genuinely in-flight file can
+# be excepted-and-printed - which is the case now: the release-slot suite below is delivered UNCOMMITTED
+# (the owner asked for no commit this turn), and its map entry must exist for check 11.
+$trackExcept = @{
+  'tests\test-release-slot-exclusive.ps1' = 'in flight: delivered uncommitted 2026-11-29 (release-slot -Exclusive) - drop this except in the commit that adds the file'
+  'tests\test-agentq-priority.ps1' = 'in flight: delivered uncommitted 2026-11-30 (priority classes) - drop this except in the commit that adds the file'
+}
 
 # A WIRING exception: a file that is registered in run-all.ps1 while its install map key is still missing,
 # so checks 1, 4 and 11 skip it and NAME IT on every run (a deliberate hole must never be silent). The

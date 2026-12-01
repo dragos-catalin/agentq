@@ -21,8 +21,12 @@ EXIT CODES
   0 DONE     done marker seen, or the pid exited with code 0 (or an unknown code)
   1 FAILED   fail marker, EXIT=<nonzero>, pid exit code != 0, or a registry job's process vanished
              without an EXIT marker (DEAD)
-  2 STALLED  log size unchanged for -StallMin while the pid is alive (or no pid): prints diagnostics
-             (log tail, process tree with CPU/working set, 'Terminate batch job' detection, agentq holders)
+  2 STALLED  log size unchanged for -StallMin AND the process tree burned no CPU over the window while
+             the pid is alive (or there is no pid). A silent-but-working tree -- a child that buffers
+             its stdout (its own file), a detached watcher, a node/pwsh child that prints nothing for
+             minutes -- is NOT a stall: wait-job prints one "quiet but working" line and keeps waiting.
+             Prints diagnostics (log tail, process tree with CPU/working set, 'Terminate batch job'
+             detection, agentq holders)
   3 TIMEOUT  -MaxMin reached while the job is still progressing: keep working or investigate
 #>
 param(
@@ -127,6 +131,16 @@ function Show-Diagnostics {
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $pos = 0L; $carry = ''; $lastGrowth = 0.0; $lastSize = -2L; $wasAlive = Test-PidAlive; $cloudNoted = $false
+# CPU-liveness probe (2026-11-29): a flat log is not proof of a stall -- a child that buffers stdout or
+# a detached watcher prints nothing for minutes while it burns CPU (false STALLED in ~23 % of sessions).
+# Mirror run-build.ps1's probe: sample the process TREE's .CPU (Get-Process only -- CIM's
+# KernelModeTime/UserModeTime are FROZEN here) and, at each stall check, compare the sample against the
+# previous one. The baseline is taken BEFORE the loop so the FIRST stall check already has a window.
+$cpuBase = $null
+if ($ProcId) { $cpuBase = Get-JobTreeCpuSeconds $ProcId }
+$cpuBaseAt = 0.0        # stopwatch seconds at which $cpuBase was sampled
+$lastCpuCheck = 0.0     # only evaluate the probe once per stall window (one sweep, not one per tick)
+$quietNoted = $false    # the "quiet but working" notice prints at most once per quiet episode
 $label = if ($JobId) { "job $JobId" } elseif ($Log) { $Log } else { "pid $ProcId" }
 Say "waiting on $label (max $([math]::Round($maxS / 60, 2)) min, stall $([math]::Round($stallS / 60, 2)) min, done='$Done'$(if ($Fail) { " fail='$Fail'" })$(if ($ProcId) { " pid=$ProcId" })$(if ($cloudWs) { " placement=cloud:$cloudWs" }))"
 # The wait is the moment an agent next submits cloud work: if this job's workspace has gone back to
@@ -168,7 +182,7 @@ while ($true) {
         }
       } elseif ($lastSize -ne -1) { Say "log not there yet: $Log" }
       $lastSize = $size; $lastGrowth = $sw.Elapsed.TotalSeconds
-      $cloudNoted = $false
+      $cloudNoted = $false; $quietNoted = $false
     }
   }
   if ($ProcId) {
@@ -210,9 +224,42 @@ while ($true) {
         Say "cloud — NOT local: placement 'cloud:$cloudWs' with a silent local log for $([math]::Round(($el - $lastGrowth) / 60, 1)) min is not a stall (cloud heartbeat state '$st'); waiting to the bound."
       }
     } else {
-      Say "STALLED: log unchanged for $([math]::Round(($el - $lastGrowth) / 60, 1)) min ($Log, $([math]::Max(0, $lastSize)) bytes)$(if ($ProcId) { "; pid $ProcId alive" })"
-      Show-Diagnostics
-      exit 2
+      # Non-cloud stall: a flat log is NOT a verdict on its own. A child that buffers its stdout (its
+      # own file), a detached watcher, or a node/pwsh child that prints nothing for minutes keeps the log
+      # flat while burning CPU -- a FALSE STALLED (measured ~23 % of sessions). So before declaring it,
+      # compare the process tree's .CPU with the previous sample and treat a burning tree as alive.
+      # Evaluate the probe at most ONCE PER STALL WINDOW: a full Get-Process sweep on every 0.2 s tick
+      # would stretch the loop and starve the very signal being measured.
+      if (($el - $lastCpuCheck) -ge $stallS) {
+        $lastCpuCheck = $el
+        $working = $false; $deltaSec = 0.0
+        if ($ProcId -and (Test-PidAlive)) {
+          $cpuNow = Get-JobTreeCpuSeconds $ProcId
+          if ($null -ne $cpuNow) {
+            if ($null -ne $cpuBase) {
+              $winSec = $el - $cpuBaseAt
+              $deltaSec = $cpuNow - $cpuBase
+              # >= 0.25 of one core over the window (run-build's ratio idea; the 0.2 s floor keeps a very
+              # short window from flagging ordinary timer noise). A single-core spin reports ~0.5-1.0.
+              if ($winSec -ge 0.05 -and $deltaSec -ge [math]::Max(0.2, 0.25 * $winSec)) { $working = $true }
+            }
+            # Track the latest sample so the NEXT check measures a fresh window.
+            $cpuBase = $cpuNow; $cpuBaseAt = $el
+          }
+        }
+        if ($working) {
+          # Do NOT reset $lastGrowth: the log is still flat, we simply know the tree is alive. The notice
+          # prints at most once per quiet episode (reset when the log next grows), so it is never spammed.
+          if (-not $quietNoted) {
+            $quietNoted = $true
+            Say ("quiet but working: log flat for {0} min but the process tree burned {1}s CPU (>= 0.25 core) - waiting" -f [math]::Round(($el - $lastGrowth) / 60, 1), [math]::Round($deltaSec, 1))
+          }
+        } else {
+          Say "STALLED: log unchanged for $([math]::Round(($el - $lastGrowth) / 60, 1)) min ($Log, $([math]::Max(0, $lastSize)) bytes)$(if ($ProcId) { "; pid $ProcId alive" })"
+          Show-Diagnostics
+          exit 2
+        }
+      }
     }
   }
   if ($el -ge $maxS) {

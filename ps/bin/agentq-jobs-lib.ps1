@@ -221,6 +221,43 @@ function Format-JobTree([int]$root) {
     })
 }
 
+# Liveness probe for a background job: the SUM of `.CPU` (seconds) over the process and its
+# descendants, from `Get-Process` ONLY. Used by wait-job to tell a silent-but-working job (a child that
+# buffers its stdout, a detached watcher, a node/pwsh child that prints nothing for minutes) from a
+# genuinely wedged one -- a flat log is not proof of a stall (measured false STALLED in ~23 % of
+# sessions). Deliberately NOT CIM/WMI: `Win32_Process` KernelModeTime/UserModeTime are FROZEN on this
+# machine (run-build.ps1's CPU probe documents the trap), and `.Parent` is present on `Get-Process`
+# objects, so the parent map needs no CIM at all. Returns the sum (a [double], >= 0) or $null when the
+# root pid is already gone, so a caller can tell "no process" from "0 cpu" and never treats a missing
+# pid as a reading. One full `Get-Process` sweep per call -- call it at most once per stall window, not
+# per tick.
+function Get-JobTreeCpuSeconds([int]$ProcId) {
+  if ($ProcId -le 0) { return $null }
+  $all = @(Get-Process -ErrorAction SilentlyContinue)
+  if (-not $all) { return $null }
+  $byId = @{}; $kids = @{}
+  foreach ($x in $all) {
+    $xid = [int]$x.Id
+    $byId[$xid] = $x
+    try { $par = $x.Parent; if ($par) { $parId = [int]$par.Id; if (-not $kids.ContainsKey($parId)) { $kids[$parId] = [Collections.Generic.List[int]]::new() }; $kids[$parId].Add($xid) } } catch { }
+  }
+  if (-not $byId.ContainsKey($ProcId)) { return $null }
+  $sum = 0.0; $seen = @{}; $frontier = @($ProcId)
+  for ($d = 0; $d -lt 6 -and $frontier.Count -gt 0; $d++) {
+    $next = @()
+    foreach ($id in $frontier) {
+      if ($seen.ContainsKey($id)) { continue }
+      $seen[$id] = $true
+      if ($byId.ContainsKey($id)) {
+        try { $sum += [double]$byId[$id].CPU } catch { }
+        if ($kids.ContainsKey($id)) { $next += $kids[$id] }
+      }
+    }
+    $frontier = $next
+  }
+  return $sum
+}
+
 # Shape mirrored to the hub (contract: id,label,command,cwd,repo,host,placement,pid,state,exitCode,
 # expectedMin,startedAt,endedAt,lastOutputAt,log). command <= 500 chars; never env values.
 # placement = `cloud:<ws>` | `local` | `` and is written by the job that ran, never inferred: an empty
