@@ -4379,8 +4379,13 @@ function ConvertTo-V2Json($v) {
     leases = @($v.leases | ForEach-Object { [pscustomobject]@{
         leaseId = $_.leaseId; repo = $_.repo; slot = $_.slot; role = $_.role
         # state mirrors Format-V2Status' == SLOTS column (the table and the JSON must agree).
-        state = $(if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne $_.chatIdleMin -and $_.chatIdleMin -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' })
-        idleMin = $_.idleMin; chatIdleMin = $_.chatIdleMin; chat = $_.chat; branch = $_.branch; session = $_.session; purpose = $_.purpose
+        # `chat` and `chatIdleMin` are OPTIONAL: `chat` is written when the lease is created (D7,
+        # 2026-11-28) and is absent on every lease written before that, and reading a missing property
+        # under Set-StrictMode -Version 3 THROWS instead of returning $null. `agentq status -Json` died
+        # with "The property 'chat' cannot be found on this object" at the MCP client while the human
+        # table was fine, because the table already read it through P. Read both through P here too.
+        state = $(if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne (P $_ 'chatIdleMin' $null) -and (P $_ 'chatIdleMin' $null) -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' })
+        idleMin = (P $_ 'idleMin' $null); chatIdleMin = (P $_ 'chatIdleMin' $null); chat = (P $_ 'chat' ''); branch = $_.branch; session = $_.session; purpose = $_.purpose
         path = $_.path; pid = $_.pid; created = $_.created; beat = (Iso $_.beat); alive = $_.alive; stale = $_.stale } })
     releases = @($v.releases | ForEach-Object { $_ | Select-Object * -ExcludeProperty file })
     slotBudget = (Get-TaskSlotBudget)

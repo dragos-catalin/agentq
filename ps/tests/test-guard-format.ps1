@@ -51,7 +51,22 @@ param(
 # nothing and says nothing) and a cmdlet call in the default throws at BIND time, so the
 # script dies before its first line. Measured live: this hook stopped starting its audit,
 # and test-no-permission-stop.ps1 could not run under 5.1 at all. Resolved in the BODY.
-if (-not $Guard) { $Guard = $PSScriptRoot }
+if (-not $Guard) {
+  # 2026-12-01: this used to fall back to $PSScriptRoot, which is the DIRECTORY. `pwsh -File <dir>`
+  # prints its own usage and exits, so EVERY case read the usage text as its output: the block cases
+  # reported `block=False` and the warn cases reported the usage line as their "took:" detail. The
+  # suite looked like a real regression in the guard while the guard was innocent (hand-verified:
+  # the same payload against guard-tooluse.ps1 denies correctly). Locate the file in BOTH layouts -
+  # installed (hooks\test-guard-format.ps1 next to hooks\guard-tooluse.ps1) and in the repo
+  # (ps\tests\ -> ps\hooks\) - and THROW rather than run with a directory, because a suite that
+  # cannot find its subject must never report PASS.
+  $cand = @(
+    (Join-Path $PSScriptRoot 'guard-tooluse.ps1'),
+    (Join-Path $PSScriptRoot '..\hooks\guard-tooluse.ps1')
+  )
+  $Guard = @($cand | Where-Object { $_ -and (Test-Path -LiteralPath $_) })[0]
+  if (-not $Guard) { throw "cannot locate guard-tooluse.ps1 from '$PSScriptRoot' (tried: $($cand -join '; '))" }
+}
 $ErrorActionPreference = 'Stop'
 $Guard = (Resolve-Path $Guard).Path
 $script:Exe = $Exe

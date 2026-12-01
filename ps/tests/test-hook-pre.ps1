@@ -107,7 +107,12 @@ function Gate-Wrote([string]$root) { @(Get-ChildItem (Join-Path $root '.axiom') 
 function Cost-Lines { @(Get-ChildItem -LiteralPath (Join-Path $coord 'hooks') -Filter 'cost-*.jsonl' -File -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json }) }
 try {
   $plain = New-Repo 'plain' '{"deny":["blocked/**"]}' -RepoHook     # the repo's own hook runs the gate
-  $own = New-Repo 'own' '{"deny":["blocked/**"]}'                   # own profile, no repo hook: hook-pre runs the gate
+  # 2026-12-01: the MODE is pinned here on purpose. The machine-global profile is `"mode": "warn"`
+  # (the owner's D-40 decision, 2026-10-19), so a fixture that only lists `deny` is DOWNGRADED and the
+  # three deny cases reported `allow-context` forever - a red suite that said nothing about hook-pre.
+  # Pinning the mode keeps the case hermetic (it tests hook-pre's deny pass-through, not the machine's
+  # policy) and still fails if the dispatcher stops passing a deny on.
+  $own = New-Repo 'own' '{"mode":"deny","deny":["blocked/**"]}'     # own profile, no repo hook: hook-pre runs the gate
   $warn = New-Repo 'warn' '{"deny":["blocked/**"],"mode":"warn"}'
   $forcePush = 'git push' + ' --force origin main'
   $addAll = 'git add' + ' -A'
@@ -153,7 +158,9 @@ try {
   # appends one line per invocation. The write case is a MUTATION check - it proves the read assertion can
   # fail (if the gate stopped leaving a trace, or the read started running the gate).
   if ($hasAxiom) {
-    $ro = New-Repo 'ro' '{"deny":["blocked/**"]}'
+    # Mode pinned for the same reason as the `own` fixture above: the global profile is warn (D-40), and
+    # the F1 mutation check must observe a real deny or it cannot prove the read fast path skips the gate.
+    $ro = New-Repo 'ro' '{"mode":"deny","deny":["blocked/**"]}'
     $vr = @{ hook_event_name = 'PreToolUse'; session_id = 'test-hook-pre'; cwd = $ro }
     Case 'F1 read: a read-only tool in a repo whose gate judges writes is allowed' ($vr + @{ tool_name = 'read_file'; tool_input = @{ filePath = "$ro\blocked\x.txt" } }) 'allow'
     Ok (-not (Gate-Wrote $ro)) 'F1 read: the AXIOM gate was NOT run for the read-only call (no trace in .axiom)' "trace=$(if (Gate-Wrote $ro) { 'present' } else { 'none' })"

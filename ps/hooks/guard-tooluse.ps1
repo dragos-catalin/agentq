@@ -205,6 +205,19 @@ if ($tool -match '(?i)ask(questions|user|_user)') {
     if ($askOpts.Count -lt 2) { $askBad += "the closing step has $($askOpts.Count) option(s)" }
     elseif (-not $askHasStop) { $askBad += "no option offers to finish everything and stop after this turn" }
     if (-not $askFree) { $askBad += 'free text is switched off (allowFreeformInput: false)' }
+    # An IDEAS step - any multiSelect question in the round - is what the owner TICKS. Spec (his words,
+    # 2026-11-30): ONE multiSelect step with 5-12 options, and it must NOT be the closing step, because
+    # the checklist is always LAST. The suite is the spec (3 options must be flagged, 6 must not); this
+    # branch was missing, so a round with a 3-idea list and a tidy close went unremarked.
+    for ($qi = 0; $qi -lt $askQs.Count; $qi++) {
+      $aq = $askQs[$qi]
+      # StrictMode-safe read: $aq.multiSelect on an object that lacks the key THROWS under StrictMode 3.
+      $msProp = $aq.PSObject.Properties['multiSelect']
+      if (-not $msProp -or -not $msProp.Value) { continue }
+      $msN = @($aq.options).Count
+      if ($msN -lt 5 -or $msN -gt 12) { $askBad += "a multiSelect (ideas) step offers $msN option(s) - the spec is 5-12, so he can TICK what he wants instead of retyping it" }
+      if ($qi -eq $askQs.Count - 1) { $askBad += 'the round ENDS with the ideas list - the closing checklist must be the LAST question' }
+    }
     if ($askBad.Count) {
       # One reminder per session per 10 minutes (the shared-clone advisories are event-driven; this one
       # would otherwise repeat on every round the agent opens).
