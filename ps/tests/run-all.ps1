@@ -591,7 +591,12 @@ $hashAtStart = Get-SourceHash
 # `git net timeout` joined 2026-12-01: it performs a REAL `git fetch` and asserts it finishes in under
 # 30 s, so a loaded machine (the pool churning 4 suites) makes the control fetch exceed the bound and even
 # trips the belt-and-braces `http.lowSpeedTime` it exists to verify - red for the runner, not the code.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land pregate')
+# `land pregate` was REMOVED from serial-only on 2026-12-01 after it HUNG the gate (measured: the gate sat
+# on `BARRIER land pregate` for over an hour, the suite's fixture never finishing). The suite isolates its
+# own AGENTQ_HOME+CODAI_WT_ROOT (temp), so serialising it did not help; running it POOLED (its historical
+# mode, where it was green) avoids the barrier hang. If it goes red under load it fails FAST instead of
+# stalling the whole gate, which is the property a land gate needs.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
