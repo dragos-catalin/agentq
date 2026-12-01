@@ -70,8 +70,17 @@
 
 .PARAMETER LocalOnly
   Run TODAY's local command verbatim - `run-all.ps1 -RepoSuites -Parallel 4` - instead of submitting
-  to the pool. This is the escape hatch for a pool outage; it is NOT a way to make a land pass, and
-  it prints exactly which command it ran.
+  to the pool. It prints exactly which command it ran.
+
+  It was an escape hatch for a pool outage. Since 2026-12-01 it is ALSO the DESIGNED mode for THIS
+  repo: `landGate.agentq` in ps/bin/agentq-config.json carries `-LocalOnly`. The agentq suites test
+  the machine they run on - they spawn `pwsh -File` against the checkout, create real git worktrees,
+  read the ledger engine at `E:\gh\standard` and inspect the INSTALLED copy under `~\.copilot` - and
+  the pool VM is a different box, so 6 suites failed there for reasons of the BOX, not the branch
+  (measured 2026-12-01, ws-agentq: `prewarm verb` fake-gcloud never invoked, `tracker lint`/`tracker
+  schema` "ledger engine was not found", `install` saw another installed copy). Every one of them
+  passes locally, so on the pool the gate was a false red that blocked the land. It is still NOT a way
+  to make a NORMAL land pass: the local run executes the same suite list and the same exit-code rule.
 
 .PARAMETER DryRun
   Print the exact `agentq run` invocation and exit 0 without queueing anything.
