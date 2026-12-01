@@ -136,7 +136,9 @@ if ($NoCommit) {
 # without bound (git-autosync refused the repo for 9h38m and every agentq land gate re-ran against a stale
 # tree). Stop contributing while the branch is genuinely diverged, and say so once; the ordinary ahead-only
 # case - this clone's own earlier mirror commit, origin unchanged - still commits and pushes.
-git -C $repoRoot fetch -q origin main 2>$null
+# Bounded like every other network verb in ps/bin (test-git-net-timeout.ps1 section 4 enumerates them): a
+# wedged transport must not hold the mirror tick, so the fetch carries the inline belt-and-braces.
+git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 -C $repoRoot fetch -q origin main 2>$null
 & git -C $repoRoot merge-base --is-ancestor origin/main HEAD 2>$null; $headHasOrigin = ($LASTEXITCODE -eq 0)
 & git -C $repoRoot merge-base --is-ancestor HEAD origin/main 2>$null; $originHasHead = ($LASTEXITCODE -eq 0)
 if (-not $headHasOrigin -and -not $originHasHead) {
