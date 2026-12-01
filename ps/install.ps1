@@ -256,6 +256,10 @@ $map = [ordered]@{
   'recipes\doctor.json' = 'recipes\doctor.json'
   'recipes\sync-report.json' = 'recipes\sync-report.json'
   'recipes\perf-report.json' = 'recipes\perf-report.json'
+  # 2026-12-01: an example recipe that is OBVIOUSLY deterministic (git only, no network/model): the manifest
+  # plus the script it runs. Both ship, or the installed `recipe run git-freshness` fails on a missing file.
+  'recipes\git-freshness.json' = 'recipes\git-freshness.json'
+  'recipes\git-freshness.ps1' = 'recipes\git-freshness.ps1'
   'tests\test-recipes.ps1' = 'bin\test-recipes.ps1'
   # 2026-11-29: the scheduled index refresh and its own registration (see install-tracker-scan-task.ps1
   # for why the registration lives in the repo: a hand-typed schtasks definition is not recoverable).

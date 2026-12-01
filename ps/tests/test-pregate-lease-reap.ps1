@@ -49,6 +49,23 @@ try {
   Check '2 dead pre-gate pid -> stale despite a fresh heartbeat and a dirty tree' ((Lease $la.leaseId).stale)
   Stamp $lf $PID $meStart ([DateTime]::UtcNow.AddMinutes(-1))
   Check '3 live pid but deadline passed -> stale' ((Lease $la.leaseId).stale)
+  # 3b/3c (2026-12-01): THE defect this round fixes - a lease HELD ACROSS A LONG-RUNNING CHILD must not be
+  # idle-reaped, and must be freed the moment that child is gone. Without the fix the block above only ever
+  # FORCED staleness, so a 66-min land pre-gate lost its rented slot to the 15-min scratch idle reaper
+  # (journal: `lease-expire slot:brivio:scratch-3 ... stale (idle 15.4 min, owner alive=True)`, same class
+  # on `slot:agentq:land`). A CLEAN tree is used on purpose: with uncommitted work the unsaved-work guard
+  # would hide the bug, so ONLY the live-holder rule can save the lease here - remove the `else` arm in
+  # Read-Leases and 3b goes red.
+  Remove-Item -LiteralPath (Join-Path $la.path 'dirty.txt') -Force -ErrorAction SilentlyContinue
+  $child = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 600') -PassThru
+  try {
+    $cst = (Get-Process -Id $child.Id).StartTime.ToUniversalTime().ToString('o')
+    Stamp $lf $child.Id $cst ([DateTime]::UtcNow.AddMinutes(30))
+    (Get-Item -LiteralPath "$lf.hb").LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-25)   # idle 25 > leaseScratchIdleMin (15)
+    Check '3b a lease held across a live child is NOT reaped at the idle threshold' (-not (Lease $la.leaseId).stale)
+  } finally { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Milliseconds 400
+  Check '3c the same lease IS reaped once the child is gone' ([bool](Lease $la.leaseId).stale)
   Stamp $lf 999999 $null ([DateTime]::UtcNow.AddMinutes(30))
   $env:AGENTQ_SESSION = 'sweeper'
   $o = AQ sweep

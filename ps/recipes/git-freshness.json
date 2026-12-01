@@ -1,0 +1,5 @@
+{
+  "name": "git-freshness",
+  "description": "Report the current repo's freshness with GIT ONLY (no network, no model): HEAD, branch, upstream and ahead/behind.",
+  "steps": [{ "name": "freshness", "run": "pwsh -NoProfile -File {ps}/recipes/git-freshness.ps1" }]
+}

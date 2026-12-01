@@ -706,14 +706,23 @@ function Read-LeasesUncached([string]$repoName) {
       # UNSAVED WORK guard (2026-11-22): a slot with uncommitted or unpushed work is not reset after the
       # short idle thresholds - an agent thinking/compacting for 45 min is not gone, and a reset (even
       # with a backup ref) reads as "my work was lost". It is protected up to leaseDirtyIdleMin.
-      # A pre-gate lease (stamped by Get-PregateScratchSlot) borrows the tree for one gate: it lives exactly
-      # as long as its land process and never past its deadline, whatever the session heartbeat says.
+      # A HOLD-FOR-A-LONG-JOB stamp (pregatePid/pregateProcStart/pregateUntil, written by
+      # Get-PregateScratchSlot for a rented pre-gate slot AND by Invoke-Land for the land's own slot) is
+      # BIDIRECTIONAL: while the owning process is alive AND the deadline has not passed, the lease is HELD
+      # (never idle-reaped, whatever the heartbeat or the chat grace say); the moment the process is gone or
+      # the deadline passes it is FORCED stale, so the reaper still frees a genuinely dead owner. Until
+      # 2026-12-01 the block below only ever set $stale = $true - so the comment promised "it lives as long
+      # as its land process" while the code let a 15-min idle reaper take the slot out from under a 66-min
+      # gate (measured: `lease-expire slot:brivio:scratch-3 ... stale (idle 15.4 min, owner alive=True)`,
+      # the same class at 03:30/04:39/04:45 for `slot:agentq:land`, each killing a land mid-gate with no
+      # LAND_EXIT). The fix is the `else` arm: a live holder keeps its slot to its own deadline.
       $pgDead = $false
       $pgPid = [int](P $l 'pregatePid' 0)
       if ($pgPid) {
         $pgAlive = Test-Alive ([pscustomobject]@{ pid = $pgPid; procStart = (P $l 'pregateProcStart' $null) })
         $pgU = try { $pu = P $l 'pregateUntil' $null; if ($pu) { ParseUtc $pu } else { $null } } catch { $null }
         if (-not $pgAlive -or ($pgU -and (Now) -gt $pgU)) { $stale = $true; $pgDead = $true }
+        else { $stale = $false; $held = $true }
       }
       # A DEAD OWNER is not "an agent thinking": measured 2026-11-24, 18 codai slots were held by a shell
       # whose pid was long gone and whose tree had a little uncommitted work, so `sweep` reaped none of
@@ -2749,7 +2758,9 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   # WHERE or a missing -Gate let it escalate. Force local whenever the wrapper is Windows-only (or the gate
   # is unknown, the SAFE answer for a command that runs on this box).
   $gateWhere = Get-GateRunWhere $Gate
-  if ($gateWhere -eq 'local' -or -not $Gate) { $env:AGENTQ_WHERE = 'local' }
+  # AND the operator may PIN the gate local (2026-12-01, `gateCloudEligible = false` -> 'local'; absent ->
+  # today's behaviour = Get-GateRunWhere decides). Either way a Windows-only wrapper stays local (above).
+  if ($gateWhere -eq 'local' -or -not $Gate -or (Get-GateCloudMode) -eq 'local') { $env:AGENTQ_WHERE = 'local' }
   elseif (-not $prevWhere) { $env:AGENTQ_WHERE = $gateWhere }
   # The gate WRAPPER queues on `verify:<repo>`, NOT `build:<repo>` (owner decision 2026-11-26). A land's
   # gate and that repo's ordinary builds are different kinds of work and must not serialise against each
@@ -2880,6 +2891,29 @@ function Get-GateRunWhere([string]$GateCommand) {
   if ($first -match '^[A-Za-z]:[\\/]' -or $first -match '^\\\\') { return 'local' }
   'auto'
 }
+# How the land pre-gate's WRAPPER may be placed on a cloud workspace (2026-12-01). Config `gateCloudEligible`
+# is a tri-state read here - the ONE switch, so an operator never has to change `cloudDefaultWhere` (which
+# moves EVERY kind of work) just to pin or free the gate:
+#   absent  -> 'inherit' = TODAY'S BEHAVIOUR, i.e. Get-GateRunWhere decides: `local` for a Windows-only
+#              wrapper (a PowerShell host, `cmd`, a drive path), `auto` for a command the Linux pool can
+#              really run. This is what keeps a non-PowerShell gate pool-eligible by default (pinned by
+#              ps/tests/test-land-pregate.ps1 case A).
+#   false   -> 'local': force the wrapper LOCAL whatever the machine cloud default says. A saturated local
+#              box can pin its own gate local without touching every other kind of work.
+#   true    -> 'auto': allow the auto path explicitly (a no-op for a non-Windows gate; a Windows-only
+#              wrapper is STILL local, because the Linux pool answers exit 64 having executed nothing).
+# A cloud mis-run (the gate never executed the work) is classified INFRA by Get-GateFailureKind and
+# Invoke-CloudRun's exit 4 / 64 fallback - so this knob can never turn a CONTENT failure into an infra one.
+function Get-GateCloudMode {
+  $c = Get-Config
+  if (-not $c.ContainsKey('gateCloudEligible')) { return 'inherit' }
+  $v = $c['gateCloudEligible']
+  if ($v -is [bool]) { if ($v) { return 'auto' } else { return 'local' } }
+  $s = "$v".ToLowerInvariant()
+  if ($s -in 'local', 'never', 'off', 'false') { return 'local' }
+  if ($s -in 'auto', 'cloud', 'on', 'true') { return 'auto' }
+  'inherit'
+}
 # Whether the pre-gate may take a scratch slot when `agentq land` is started from the shared clone.
 # Config: `landPregateFromMain` = true (default) or a map per repo name. The cost of the change is that a
 # land from the shared clone now occupies one of the `scratchSlots` for as long as the gate runs.
@@ -2900,6 +2934,34 @@ function Test-SlotPrepReady([string]$repoName, [string]$slot) {
   $f = Join-Path (Join-Path $Root 'prep') ((Safe "$repoName--$slot") + '.json')
   if (-not [IO.File]::Exists($f)) { return $true }
   try { return [bool](P (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json -AsHashtable) 'ready' $false) } catch { return $true }
+}
+# How long a rented pre-gate slot - or a land's own slot - may be HELD for ONE long job. Invoke-GateRun
+# gives a gate `-TimeoutMin 120`, and the land pre-gate is the measured ~66-min case, so the default must
+# EXCEED a real gate. It is a CEILING for a live-but-stuck holder, not a liveness test: a holder whose
+# process is GONE is forced stale immediately (see Read-Leases), so a dead land is still reaped at once.
+# Before 2026-12-01 the inline default was 45 min, i.e. SHORTER than the gate it was meant to protect.
+# Config: `landPregateLeaseMin`.
+function Get-LandPregateLeaseMin {
+  $c = Get-Config
+  if ($c.ContainsKey('landPregateLeaseMin')) { return [math]::Max(5, [int]$c['landPregateLeaseMin']) }
+  180
+}
+# Mark a lease as HELD FOR A LONG JOB by a LIVE process, with a deadline. Read-Leases keeps a lease whose
+# `pregatePid` is alive until `pregateUntil` and forces it stale the moment EITHER lapses - so this is how
+# the land pre-gate's rented slot and the land's OWN slot survive a multi-hour gate without disabling the
+# reaper for a dead owner. The field names (pregatePid/pregateProcStart/pregateUntil) are kept because
+# `who`, `status` and ps/tests/test-pregate-lease-reap.ps1 already read them; the meaning is "held by this
+# pid for a long job until this time". Returns $false (never throws) so a caller can warn and move on.
+function Set-LeaseHold($leaseFile, [int]$procPid, $procStart, [datetime]$until) {
+  if (-not $leaseFile) { return $false }
+  try {
+    $raw = Get-Content -LiteralPath $leaseFile -Raw | ConvertFrom-Json -AsHashtable
+    $raw['pregatePid'] = $procPid
+    $raw['pregateProcStart'] = $(if ($procStart) { Iso $procStart } else { $null })
+    $raw['pregateUntil'] = Iso $until
+    Write-JsonAtomic $leaseFile $raw
+    $true
+  } catch { $false }
 }
 # The pre-gate needs a tree of its OWN - it checks the rebased result out and runs the gate there, and the
 # caller's tree must not be moved. Until 2026-11-22 that meant `agentq land` had to be started INSIDE a
@@ -2950,10 +3012,7 @@ function Get-PregateScratchSlot($repo, [string]$onto) {
     $lf = Get-LeaseFile $repo.Name "$(P $l 'slot')"
     $raw = Get-Content -LiteralPath $lf -Raw | ConvertFrom-Json -AsHashtable
     if ("$(P $raw 'leaseId')" -eq "$(P $l 'leaseId')") {
-      $pgMin = if ($c.ContainsKey('landPregateLeaseMin')) { [math]::Max(5, [int]$c['landPregateLeaseMin']) } else { 45 }
-      $pst = Get-ProcStart $PID
-      $raw['pregatePid'] = $PID; $raw['pregateProcStart'] = $(if ($pst) { Iso $pst } else { $null }); $raw['pregateUntil'] = Iso ((Now).AddMinutes($pgMin))
-      Write-JsonAtomic $lf $raw
+      [void](Set-LeaseHold $lf $PID (Get-ProcStart $PID) ((Now).AddMinutes((Get-LandPregateLeaseMin))))
     }
   } catch { [Console]::Error.WriteLine("land: WARNING could not stamp the pre-gate lease: $($_.Exception.Message)") }
   # A) 2026-11-23: the rented scratch slot was NOBODY's to clean. `Release-PregateSlot` handed it back
@@ -4041,6 +4100,15 @@ function Invoke-Land {
     if ($hbTicket) { Stop-Job $hbTicket -ErrorAction SilentlyContinue; Remove-Job $hbTicket -Force -ErrorAction SilentlyContinue; $hbTicket = $null }
     $lease = New-Lease $repo 'land' 'land' $why '' $PID 10 $false
     $hb = Start-ThreadJob -ArgumentList (, @("$($t.file).hb", "$($lease.file).hb")) -ScriptBlock { param($fs) while ($true) { foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; Start-Sleep -Seconds 20 } }
+    # A land's own slot must outlive its gate. `land` carries deadIdle = 3 min, so a delayed heartbeat
+    # thread (a paused host, a scheduler or GC stall) could let the slot go idle-stale WHILE the gate child
+    # is still running, killing the land mid-gate with no LAND_EXIT (measured 2026-12-01: `slot:agentq:land`
+    # expired at 03:30/04:39/04:45 under `land fix/agentq-round6 -> main`). The thread above is the ACTIVE
+    # renew; this hold is the FLOOR - Read-Leases keeps the lease while THIS land process is alive and within
+    # a generous deadline, and the dead-owner reaper still frees it the moment the process is gone.
+    if (-not (Set-LeaseHold "$($lease.file)" $PID (Get-ProcStart $PID) ((Now).AddMinutes((Get-LandPregateLeaseMin))))) {
+      [Console]::Error.WriteLine('land: WARNING could not mark the land lease held for the gate; the 20 s heartbeat thread is the only protection')
+    }
     $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $res) | Where-Object { $_ }) -join ','
     $wt = $lease.path
     Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin') | Out-Null

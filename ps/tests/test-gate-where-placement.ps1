@@ -69,18 +69,45 @@ foreach ($t in $cases) {
 
 # 4. Wiring: a rule nobody calls is decorative. Invoke-GateRun must set AGENTQ_WHERE from it, and must do
 #    so only when the caller left the variable unset (an explicit -Where / AGENTQ_WHERE is the caller's).
-$call = [regex]::Match($raw, '(?m)^\s*if \(-not \$prevWhere\) \{ \$env:AGENTQ_WHERE = Get-GateRunWhere \$Gate \}')
-Check 'Invoke-GateRun sets AGENTQ_WHERE from Get-GateRunWhere when the caller left it unset' $call.Success
-# ORDER, not spacing. This used to pin `finally { if ($prevWhere)` to ONE line; 2026-11-26 reformatted the
-# block to a bare `finally {` plus two guarded restores, one per line, so it failed a test whose guarantee
-# was intact (the suite was red at HEAD, 1 fail, while the behaviour was correct). The guarantee the name
-# states is that the restore sits INSIDE the finally that follows the set - which a renamed `finally`, a
-# deleted restore, or a restore hoisted above the try all break.
-$setAt = $raw.IndexOf('if (-not $prevWhere) { $env:AGENTQ_WHERE = Get-GateRunWhere $Gate }')
-$finAt = if ($setAt -ge 0) { $raw.IndexOf('finally {', $setAt) } else { -1 }
+# ORDER, not spacing. This used to pin the whole condition to ONE literal line; 2026-11-26 and 2026-12-01
+# both reformatted this block (the second when the `gateCloudEligible` opt-in was added), each time leaving
+# a test red while the guarantee was intact. The guarantee the names state is asserted by the exact TOKENS
+# plus their ORDER: the placement is COMPUTED from Get-GateRunWhere, USED only when the caller left
+# AGENTQ_WHERE unset, and the caller's env is RESTORED inside the finally that follows - any of which a
+# rename, a deletion, or a hoist breaks.
+$assignAt = $raw.IndexOf('$gateWhere = Get-GateRunWhere $Gate')
+$useAt = $raw.IndexOf('elseif (-not $prevWhere) { $env:AGENTQ_WHERE = $gateWhere }')
+Check 'Invoke-GateRun computes the gate placement from Get-GateRunWhere' ($assignAt -ge 0)
+Check 'Invoke-GateRun uses it when the caller left AGENTQ_WHERE unset' ($useAt -gt $assignAt)
+$finAt = if ($useAt -ge 0) { $raw.IndexOf('finally {', $useAt) } else { -1 }
 $resAt = if ($finAt -ge 0) { $raw.IndexOf('if ($prevWhere) { $env:AGENTQ_WHERE = $prevWhere }', $finAt) } else { -1 }
-Check 'Invoke-GateRun restores the caller env in a finally block' ($setAt -ge 0 -and $finAt -gt $setAt -and $resAt -gt $finAt -and ($resAt - $finAt) -lt 1200)
+Check 'Invoke-GateRun restores the caller env in a finally block' ($finAt -gt $useAt -and $resAt -gt $finAt -and ($resAt - $finAt) -lt 2000)
 Check 'the gate placement is read from $Gate, not a hard-coded value' ($raw -match 'Get-GateRunWhere \$Gate')
+
+# 5. The cloud gate switch (2026-12-01). The gate WRAPPER is pool-eligible by DEFAULT (Get-GateRunWhere ->
+#    `auto` for a non-Windows command, also pinned by ps/tests/test-land-pregate.ps1 case A), and
+#    `gateCloudEligible` is the ONE knob an operator uses to PIN it local (`false`) or allow it explicitly
+#    (`true`) without touching the machine cloud default - so a gate is never silently moved, and a machine
+#    cloud default can never turn it into an infra failure. Extract the LIVE function and drive it with a
+#    synthetic config: a wrong default or a missing call site both go red.
+$defs2 = [regex]::Matches($raw, '(?m)^function Get-GateCloudMode\b').Count
+Check 'exactly one Get-GateCloudMode definition' ($defs2 -eq 1) "count=$defs2"
+$mg = [regex]::Match($raw, '(?ms)^function Get-GateCloudMode.*?^\}')
+Check 'Get-GateCloudMode extracted' $mg.Success
+if ($mg.Success) {
+  $script:Cfg = @{}
+  function Get-Config { return $script:Cfg }
+  Invoke-Expression $mg.Value
+  $script:Cfg = @{}
+  Check 'unset gateCloudEligible -> inherit (today: Get-GateRunWhere decides)' ((Get-GateCloudMode) -eq 'inherit')
+  $script:Cfg = @{ gateCloudEligible = $false }
+  Check 'gateCloudEligible=false -> local (pins the wrapper local)' ((Get-GateCloudMode) -eq 'local')
+  $script:Cfg = @{ gateCloudEligible = $true }
+  Check 'gateCloudEligible=true -> auto (allows the pool-eligible path)' ((Get-GateCloudMode) -eq 'auto')
+  $script:Cfg = @{ gateCloudEligible = 'local' }
+  Check "gateCloudEligible='local' -> local (string form)" ((Get-GateCloudMode) -eq 'local')
+}
+Check 'Invoke-GateRun consults Get-GateCloudMode before any cloud placement' ($raw -match 'if \(\$gateWhere -eq ''local'' -or -not \$Gate -or \(Get-GateCloudMode\) -eq ''local''\)')
 
 Write-Host "--- $pass pass / $fail fail"
 if ($fail) { exit 1 }
