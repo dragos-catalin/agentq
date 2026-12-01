@@ -247,6 +247,16 @@ $map = [ordered]@{
   # CLI as <install root>\tools\track.mjs, and track.mjs imports tracker-lint.mjs beside it, so a missing
   # tools entry kills the verb on a missing import while the checkout still looks complete.
   'bin\agentq-trackers.ps1' = 'bin\agentq-trackers.ps1'
+  # 2026-12-01: deterministic recipes. The `recipe` arm dot-sources bin\agentq-recipes.ps1, which resolves
+  # its registry as <parent of bin>\recipes, so each registry file ships to recipes\<name>.json beside the
+  # installed bin\ - without them `agentq recipe list` is empty in the installed tree while the checkout
+  # looks complete. Paired with the run-all.ps1 entry and gateSuites.agentq in this same slice.
+  'bin\agentq-recipes.ps1' = 'bin\agentq-recipes.ps1'
+  'recipes\gate-local.json' = 'recipes\gate-local.json'
+  'recipes\doctor.json' = 'recipes\doctor.json'
+  'recipes\sync-report.json' = 'recipes\sync-report.json'
+  'recipes\perf-report.json' = 'recipes\perf-report.json'
+  'tests\test-recipes.ps1' = 'bin\test-recipes.ps1'
   # 2026-11-29: the scheduled index refresh and its own registration (see install-tracker-scan-task.ps1
   # for why the registration lives in the repo: a hand-typed schtasks definition is not recoverable).
   'bin\tracker-scan-task.ps1' = 'bin\tracker-scan-task.ps1'

@@ -234,6 +234,7 @@ $GcloudExe = $null; $PrewarmRoot = $null; $PrewarmConfig = $null; $PrewarmTickLo
 $MaxTickSec = $null; $ReportDays = $null; $PrewarmReport = $false
 $PrewarmOff = $false; $script:PrewarmCfg = $null
 $Rest = @()
+$RecipeArgs = @()
 $argv = @($args)
 $dd = [array]::IndexOf($argv, '--')
 if ($dd -ge 0) { $Rest = @($argv | Select-Object -Skip ($dd + 1)); $argv = @($argv | Select-Object -First $dd) }
@@ -249,6 +250,9 @@ if ($argv.Count -and "$($argv[0])".ToLowerInvariant() -in @('help', '-h', '--hel
 }
 if ($argv.Count -and "$($argv[0])" -notlike '-*') { $Verb = "$($argv[0])"; $i = 1 }
 if ($Verb -eq 'workspace' -and $argv.Count -gt 1 -and "$($argv[1])" -notlike '-*') { $Sub = "$($argv[1])".ToLowerInvariant(); $i = 2 }
+# `recipe` owns its OWN grammar (sub-verb, a positional name, repeatable -Param k=v, --detach), so it is
+# captured WHOLE here and parsed by agentq-recipes.ps1 - the generic flag parser below never sees it.
+if ($Verb -eq 'recipe') { $RecipeArgs = @($argv | Select-Object -Skip 1); $argv = @() }
 while ($i -lt $argv.Count) {
   $a = "$($argv[$i])"
   $name = $a.TrimStart('-').ToLowerInvariant()
@@ -3330,6 +3334,11 @@ $script:AqHelp = [ordered]@{
   # ticket-removal sites in this file and agentq-v2.ps1 - so `perf` is the READER, plus the one writing
   # form, -RefreshBaseline. Read-only otherwise, which is why 'perf' is in $script:ReadOnly above.
   'perf' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'perf [-Repo <name>] [-Lane <lane>] [-Since 90s|30m|48h|7d|2w] [-Top n] [-Slow] [-Trend] [-RefreshBaseline] [-FailOnRegression] [-Json]'; d = 'per-run timing from the perf store: one line per ticket removal (wait / hold / duration / exit / outcome) grouped by resource x lane, with p50/p90 against perf/baseline.json. Read-only; -Slow lists the slowest runs, -Trend compares the recent window with the older one, -RefreshBaseline is the ONLY writer of baseline.json, and -FailOnRegression exits 2 when a lane regressed (for a cron). AGENTQ_NO_PERF=1 disables recording entirely.'; e = 'agentq perf -Since 24h -Slow -Top 10' }
+  # Deterministic, parameterised automations (recipes/*.json): a sequence of shell/agentq steps with NO
+  # model and NO tokens. run journals a per-step timing + exit and stops on the first failure unless the
+  # step says continueOnError; schedule registers the recipe on Windows Task Scheduler (the same hidden
+  # launcher every other registrar uses); run --detach fires it as a registered background job.
+  'recipe' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'recipe list | run <name> [-Param k=v ...] [--detach] | schedule <name> -Every 15m | unschedule <name>'; d = 'deterministic recipes: a named, parameterised sequence of steps (shell commands / agentq verbs) in recipes/*.json, with NO model. run validates params, runs each step in order, journals per-step timings + exit codes and stops on the first failure unless a step is continueOnError; schedule/unschedule drive a Windows scheduled task; --detach launches the run as a background job and prints its log path'; e = 'agentq recipe run perf-report -Param Since=48h' }
   # 2026-11-28: the tracking/resume verbs. Each is a ONE-LINE pass-through to tools/track.mjs, the single
   # implementation of the tracking store (the module resolves it as <root>\tools\track.mjs and never
   # reimplements a query), so `agentq trackers` prints the same bytes and returns the same exit code as
@@ -3537,6 +3546,8 @@ switch ($Verb.ToLowerInvariant()) {
     Show-Perf
     exit $script:PerfExit
   }
+  # Deterministic recipes (agentq-recipes.ps1): params are validated by the module BEFORE any step runs.
+  'recipe' { . (Join-Path $PSScriptRoot 'agentq-recipes.ps1'); Invoke-Recipe -ArgList $RecipeArgs; exit $script:RecipeExit }
   # Trust-surface work. An agent CANNOT mint an edit ticket itself: `rules-ticket.ps1 -Issue` refuses a
   # redirected console, which is the point. So this asks the OWNER in a window, and the WINDOW mints it -
   # it is the only process in the chain that owns a real console (bin\agentq-approve.ps1).

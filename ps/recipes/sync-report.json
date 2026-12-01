@@ -1,0 +1,5 @@
+{
+  "name": "sync-report",
+  "description": "Report the shared-clone autosync freshness: is each of the 24 repos current, any ghosts.",
+  "steps": [{ "name": "autosync status", "run": "pwsh -NoProfile -File {bin}/git-autosync.ps1 -Status" }]
+}

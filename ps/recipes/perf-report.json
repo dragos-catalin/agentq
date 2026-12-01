@@ -1,0 +1,8 @@
+{
+  "name": "perf-report",
+  "description": "Print the per-lane queue timings for a window (default 24h) - the slowest runs first.",
+  "params": {
+    "Since": { "default": "24h", "description": "window, e.g. 90s, 30m, 48h, 7d, 2w" }
+  },
+  "steps": [{ "name": "perf", "run": "{agentq} perf -Since {Since} -Slow -Top 10" }]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "gate-local",
+  "description": "Run this repo's gate locally (run-all -RepoSuites) with no cloud. The land pre-gate's local half.",
+  "steps": [{ "name": "gate", "run": "pwsh -NoProfile -File {ps}/devcloud/gate.ps1 -LocalOnly" }]
+}

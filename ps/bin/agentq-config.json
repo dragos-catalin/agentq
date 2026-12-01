@@ -195,6 +195,7 @@
       "slo second red",
       "hook reachability",
       "perf",
+      "recipes",
       "tracker lint",
       "tracker schema",
       "trackers",

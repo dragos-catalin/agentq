@@ -172,6 +172,11 @@ $suites = [ordered]@{
   # the same shape as 'agentq v2' / 'land changelog'. Paired with the install.ps1 map entries in this same
   # slice: 'install wiring' pins the two lists, so a suite the installed gate cannot run is impossible.
   'perf'           = @('-File', (Join-Path $PSScriptRoot 'test-agentq-perf.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-01: deterministic recipes - the `recipe` verb, its runner (bin\agentq-recipes.ps1) and the
+  # recipes/*.json registry. The suite drives the LIVE agentq.ps1 against a SYNTHETIC registry
+  # (AGENTQ_RECIPES_DIR), so it never runs the real gate-local. Paired with the install.ps1 map entries and
+  # gateSuites.agentq in this same slice; 'install wiring' pins all three lists together.
+  'recipes'        = @('-File', (Join-Path $PSScriptRoot 'test-recipes.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-28: the tracker-registry linter had a node:test suite that ONLY vitest ran, so a regression in
   # the door every landing goes through was invisible to the agentq gate. Registered here and in
   # install.ps1's $outMap in this same slice - the path variable is resolved above the table.

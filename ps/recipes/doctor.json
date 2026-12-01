@@ -1,0 +1,5 @@
+{
+  "name": "doctor",
+  "description": "Run the agentq health report (read-only): install drift, stale leases, scheduled tasks, memory floors.",
+  "steps": [{ "name": "doctor", "run": "{agentq} doctor" }]
+}
