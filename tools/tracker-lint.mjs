@@ -44,6 +44,9 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
 import { homedir } from "node:os";
+import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 // The single definition of root health lives in track.mjs (this file imports it
 // so the scan and `track status` cannot disagree). track.mjs imports scanRepo
 // from here in turn - an intentional, benign cycle: both are function
@@ -51,22 +54,74 @@ import { homedir } from "node:os";
 import { rootIssueFor } from "./track.mjs";
 // The ledger engine is reused, never re-implemented: the SAME readLedger + fold
 // the writer folds a `*.ledger.jsonl` with turn records into items here, so the
-// index cannot disagree with the fold. Resolved from the @codwen/standard
-// checkout beside this repo - the same hard path tools/ledger.mjs already uses.
-// Resolved DYNAMICALLY since 2026-12-01. The static specifier "../../standard/src/ledger.mjs" is correct
-// in a CHECKOUT (E:\gh\agentq\tools -> E:\gh\standard) but the INSTALLED copy lives in ~\.copilot\bin,
-// where the same relative path lands on C:\Users\vladu\standard - a directory that does not exist. The
-// installed tool then died AT IMPORT, `validate-registry` exited 1, and the pre-commit refused EVERY
-// commit in the repo ("`.agentq/trackers.json` does not match spec/tracker.schema.json") - measured
-// 2026-12-01. Try the relative path first, then the standard checkout this machine actually has, and
-// THROW if neither resolves: exporting undefined functions would fail much later and much less clearly.
-const __ledgerCandidates = [
-    new URL("../../standard/src/ledger.mjs", import.meta.url),
-    new URL("file:///E:/gh/standard/src/ledger.mjs"),
-];
+// index cannot disagree with the fold. It is resolved DYNAMICALLY, the way the
+// generated `scripts/track.mjs` shim resolves @codwen/standard, because ONE hard
+// relative path cannot cover both layouts: "../../standard/src/ledger.mjs" is
+// correct in this CHECKOUT (E:\gh\agentq\tools -> E:\gh\standard) but the INSTALLED
+// copy lives one directory deeper, in ~\.copilot\bin, where the same specifier lands
+// on C:\Users\vladu\standard - a directory that does not exist. The installed tool
+// then died AT IMPORT, `validate-registry` exited 1, and the pre-commit refused EVERY
+// commit on the machine ("`.agentq/trackers.json` does not match
+// spec/tracker.schema.json") - measured 2026-12-01. The chain mirrors the shim: an
+// explicit CODWEN_STANDARD, then the sibling checkout this repository's convention
+// assumes, then a locally installed @codwen/standard, the global npm root, and this
+// machine's known checkouts. THROW listing every path tried when none resolves:
+// exporting undefined functions would fail much later and much less clearly.
+const require = createRequire(import.meta.url);
+// A GENERATOR, so the cheap candidates are tried first and the global-npm-root probe (a child process)
+// is spent only when nothing on this machine resolves @codwen/standard by a cheaper route.
+function* ledgerEngineCandidates() {
+    const url = (root) => {
+        const p = root ? join(root, "src", "ledger.mjs") : null;
+        return p ? pathToFileURL(resolve(p)).href : null;
+    };
+    // An explicit CODWEN_STANDARD: the codwen CLI (<root>/bin/codwen.mjs) or the root itself.
+    const explicit = process.env.CODWEN_STANDARD;
+    if (explicit)
+        for (const r of [explicit, dirname(explicit), dirname(dirname(explicit))]) {
+            const u = url(r);
+            if (u) yield u;
+        }
+    // The sibling checkout (E:\gh\agentq\tools -> E:\gh\standard) this repository's convention assumes.
+    yield new URL("../../standard/src/ledger.mjs", import.meta.url).href;
+    // A locally installed @codwen/standard.
+    try {
+        const u = url(dirname(require.resolve("@codwen/standard/package.json")));
+        if (u) yield u;
+    } catch {
+        /* not installed locally; fall through */
+    }
+    // This machine's known checkout, then the conventional ~/standard.
+    for (const r of ["E:/gh/standard", join(homedir(), "standard")]) {
+        const u = url(r);
+        if (u) yield u;
+    }
+    // The global npm root is the LAST resort: it costs a child process, and every route above is cheaper.
+    // One shell string, not an args array - an args array with shell:true is DEP0190 in Node 24+.
+    const npmRoot = spawnSync("npm root -g", { encoding: "utf8", shell: true });
+    if (npmRoot.status === 0 && npmRoot.stdout) {
+        const u = url(join(npmRoot.stdout.trim(), "@codwen", "standard"));
+        if (u) yield u;
+    }
+}
+const __tried = [];
 let __ledger = null;
-for (const __c of __ledgerCandidates) { try { __ledger = await import(__c.href); break; } catch { } }
-if (!__ledger) throw new Error("tracker-lint: cannot resolve the ledger engine (tried " + __ledgerCandidates.map((c) => c.href).join(", ") + ")");
+let __ledgerErr = null;
+for (const __u of ledgerEngineCandidates()) {
+    __tried.push(__u);
+    try {
+        __ledger = await import(__u);
+        break;
+    } catch (e) {
+        __ledgerErr = e;
+    }
+}
+if (!__ledger)
+    throw new Error(
+        "tracker-lint: cannot resolve the @codwen/standard ledger engine. Tried:\n  " +
+            __tried.join("\n  ") +
+            (__ledgerErr ? `\n  last error: ${__ledgerErr.message}` : ""),
+    );
 const { readLedger, fold, loadRegistry: loadLedgerRegistry, ledgerFile } = __ledger;
 
 const CANONICAL = ["todo", "in-progress", "blocked", "review", "done", "dropped", "deferred"];
