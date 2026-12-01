@@ -2638,7 +2638,13 @@ function Get-StalledHolderReason([object]$h, [string]$Res, [double]$StallMin) {
 function Invoke-StalledHolderReap([object[]]$Tickets) {
   # Priority preemption (2026-11-30) rides the SAME per-poll call Wait-All already makes for every waiter,
   # so it needs no second hook. It is a no-op unless config `preemptRunning` is on; it fails open.
-  try { if (Get-PreemptRunning) { $null = Invoke-PriorityPreempt $Tickets } } catch {
+  # `Get-Command` guards a CLEAN no-op when the preemptor is not loaded at all (the stalled-reap suite
+  # extracts THIS function and runs it in isolation, where Get-PreemptRunning/Invoke-PriorityPreempt do
+  # not exist): without it the call raised a CommandNotFoundException, the catch journalled a
+  # `priority-preempt-error`, and the suite's "the journal names the RESOURCE that was stalled" check read
+  # that error line and failed (measured 2026-12-01). The catch still records a REAL failure of a loader
+  # preemptor, which is what the observability comment below is for.
+  try { if ((Get-Command Get-PreemptRunning -ErrorAction SilentlyContinue) -and (Get-PreemptRunning)) { $null = Invoke-PriorityPreempt $Tickets } } catch {
     # fail open, but observable: a broken preemptor must never be a silent no-op (it would look like
     # "preemption is on and nothing happens"). Once per poll is fine - the journal is the reader.
     try { Write-Journal @{ event = 'priority-preempt-error'; error = "$($_.Exception.Message)" } } catch {}
