@@ -14,7 +14,13 @@ function Get-JobIso([datetime]$d) { $d.ToUniversalTime().ToString('o') }
 function ConvertTo-JobUtc($s) {
   if ($null -eq $s -or "$s" -eq '') { return $null }
   if ($s -is [datetime]) { return $s.ToUniversalTime() }
-  [DateTimeOffset]::Parse("$s", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+  if ($s -is [datetimeoffset]) { return $s.UtcDateTime }
+  # TOLERANT (2026-12-01): a malformed timestamp in the registry - a stash stamp `20261123-045110`, a
+  # truncated time - used to abort the whole READ verb with "String '...' was not recognized as a valid
+  # DateTime" at the Parse below (`jobs list`/`show`, the `jobs reap`/`orphans` reconcile, and the
+  # agentq-sync mirror). A read verb must survive one bad row, so an unparseable value reads as UNKNOWN
+  # ($null): the job is still LISTED, it is simply not aged against a cut. Never fatal.
+  try { [DateTimeOffset]::Parse("$s", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch { $null }
 }
 function New-JobId { '{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N').Substring(0, 4) }
 

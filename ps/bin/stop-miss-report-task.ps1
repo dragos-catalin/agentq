@@ -117,7 +117,7 @@ $yields = @()
 $yf = Join-Path $env:USERPROFILE '.codai\stop-state\yielded.jsonl'
 if (Test-Path $yf) {
     $yields = @(Get-Content $yf | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
-        Where-Object { $_ -and $_.ts -and ([datetime]$_.ts).ToLocalTime() -gt $cutoff })
+        Where-Object { $t = $null; if ($_ -and $_.ts) { try { $t = [datetime]$_.ts } catch { $t = $null } }; $t -and $t.ToLocalTime() -gt $cutoff })
 }
 
 # 2026-11-30: did the hook FAIL OPEN during the window? The hook appends one line per

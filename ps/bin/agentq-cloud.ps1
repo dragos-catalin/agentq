@@ -567,9 +567,14 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
     if ($hb.PSObject.Properties['at'] -and $hb.at) {
       # ConvertFrom-Json turns an ISO-8601 string into [DateTime] here (PowerShell 7); ToUniversalTime
       # makes the age independent of this machine's zone (the same cast the human `-Status` path uses).
-      $hbDt = [DateTime]$hb.at
-      $heartbeatAt = $hbDt.ToUniversalTime().ToString('o')
-      $heartbeatAgeSec = [int][math]::Round(([DateTime]::UtcNow - $hbDt.ToUniversalTime()).TotalSeconds)
+      # TOLERANT (2026-12-01): a malformed `at` (a stamp, a truncated value) must not kill this READ
+      # surface (`agentq-cloud -Status -Json`, the document Vitals reads) - it reads as "no heartbeat".
+      $hbDt = $null
+      try { $hbDt = [DateTime]$hb.at } catch { $hbDt = $null }
+      if ($hbDt) {
+        $heartbeatAt = $hbDt.ToUniversalTime().ToString('o')
+        $heartbeatAgeSec = [int][math]::Round(([DateTime]::UtcNow - $hbDt.ToUniversalTime()).TotalSeconds)
+      }
     }
     if ($hb.PSObject.Properties['idleSec'] -and $null -ne $hb.idleSec) { $idleSec = [int]$hb.idleSec }
   }

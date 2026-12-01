@@ -277,6 +277,26 @@ $susId = 'sus-0001'; $susLog = Join-Path $cwd 'sus.log'; Set-Content -LiteralPat
 $lst = (& pwsh -NoProfile -File $jobs list -Json) | ConvertFrom-Json
 Check 'jobs list computes DEAD (pid gone, no EXIT marker)' (@($lst | Where-Object { $_.id -eq $deadId -and $_.state -eq 'dead' }).Count -eq 1)
 Check 'jobs list computes SUSPECT (runtime > 2x expected)' (@($lst | Where-Object { $_.id -eq $susId -and $_.state -eq 'suspect' }).Count -eq 1)
+
+# --- a MALFORMED registry timestamp must NOT kill a read verb (2026-12-01) ---------------------------
+# The 2026-11-29 crash class reached the JOB REGISTRY too: a stash stamp (`20261123-045110`), a truncated
+# time - ONE bad `startedAt`/`endedAt` made ConvertTo-JobUtc throw "String '...' was not recognized as a
+# valid DateTime" straight out of the read verb, so `jobs list`/`show`, the `reap`/`orphans` reconcile and
+# the agentq-sync mirror all died on a single bad row (reproduced 2026-12-01 against this checkout). The
+# value must be listed (its age simply unknown), never fatal. MUTATION control: revert ConvertTo-JobUtc's
+# try/catch (agentq-jobs-lib.ps1) and the three checks below go red with the exact incident string.
+$badTs = '20261123-045110'
+@{ id = 'bad-ts-0001'; label = 'bad-timestamp job'; command = 'x'; cwd = $cwd; pid = 999999; pidStart = 1; log = $deadLog; expectedMin = 1; startedAt = $badTs; endedAt = $badTs; state = 'done'; exitCode = 0; host = 'h' } | ConvertTo-Json | Set-Content (Join-Path $env:AGENTQ_HOME 'jobs\bad-ts-0001.json')
+$r = Run-Jobs @('list')
+Check 'jobs list survives a malformed registry timestamp (no DateTime throw)' ($r.code -eq 0 -and $r.out -notmatch 'valid DateTime') "code=$($r.code) out=$($r.out)"
+Check 'jobs list still shows the malformed-timestamp job (listed, its age unknown)' ($r.out -match 'bad-ts-0001') "out=$($r.out)"
+$r = Run-Jobs @('show', 'bad-ts-0001')
+Check 'jobs show survives a malformed registry timestamp' ($r.code -eq 0 -and $r.out -notmatch 'valid DateTime') "code=$($r.code) out=$($r.out)"
+$r = Run-Jobs @('reap', '-WhatIf')
+Check 'jobs reap survives a malformed registry timestamp' ($r.code -eq 0 -and $r.out -notmatch 'valid DateTime') "code=$($r.code) out=$($r.out)"
+$lstBad = (& pwsh -NoProfile -File $jobs list -Json) | ConvertFrom-Json
+Check 'jobs list -Json survives a malformed registry timestamp (the hub/agentq-sync reader)' (@($lstBad | Where-Object { $_.id -eq 'bad-ts-0001' }).Count -eq 1) "ids=$(($lstBad | ForEach-Object { $_.id }) -join ',')"
+
 $orph = (& pwsh -NoProfile -File $jobs orphans -Json) | ConvertFrom-Json
 Check 'jobs orphans lists DEAD registry jobs (report only)' (@($orph | Where-Object { $_.kind -eq 'job-dead' -and $_.name -eq $deadId }).Count -eq 1)
 $r = Run-Wait @('-JobId', $deadId, '-EveryS', '0.2', '-MaxSec', '10')
