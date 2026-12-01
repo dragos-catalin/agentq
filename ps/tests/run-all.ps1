@@ -9,7 +9,7 @@
 #   -TimeoutMin n           kill a suite (whole process tree) after n minutes and count it as failed
 #   -Parallel n            run up to n suites at once (default 1 = one after another). Suites that must
 #                          own the machine (install, term interrupt, reap terminals, git-autosync,
-#                          guard cloud, deploy guard) still run alone: the pool drains first.
+#                          guard cloud, deploy guard, agentq v3) still run alone: the pool drains first.
 #   env AGENTQ_TEST_SKIP    comma list, merged into -Skip
 #   -LastGreen              print the last green FULL run (hash + time + seconds) and exit 0/1
 # A full green run records <root>\.copilot-tmp\last-green.json: the hash of every file under ps/ plus
@@ -569,7 +569,13 @@ $total = [Diagnostics.Stopwatch]::StartNew()
 $hashAtStart = Get-SourceHash
 # Suites that must own the machine: they install, reap terminals, interrupt a shell or rewrite git state.
 # Under -Parallel they are a barrier - the pool drains, they run alone, the pool resumes.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard')
+# `agentq v3` joined 2026-12-01: it asserts QUEUE-ORDER and a "waiter holds nothing while the machine is
+# busy" race with a 2 s settle, so under pool contention the waiter was granted before the check read it and
+# the suite reported `higher priority waiter goes first heavy` + `waiter holds nothing while machine busy`
+# red. VERIFIED: it is GREEN alone (`-Only 'agentq v3'` exit 0, pass=21) and was RED only when pooled
+# (exit 1, pass=19 fail=2 in a `-Parallel 4` run) - a flaky gate blocks a land spuriously, which is worse
+# than the ~2 min the barrier costs.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
