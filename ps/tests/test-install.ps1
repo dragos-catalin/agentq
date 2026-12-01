@@ -232,6 +232,26 @@ try {
   Check '8e the holder publishes the marker and removes it on release' ($text.Contains('[IO.File]::WriteAllText("$gateMarker.new"') -and $text.Contains('Remove-Item -LiteralPath $gateMarker'))
   Check '8f the wait is reported with its real duration' ($text.Contains('install gate acquired after $waitedSec s of waiting'))
   Check '8g a dead holder is treated as acquired, not as an error' ($text.Contains('catch [System.Threading.AbandonedMutexException]') -and $text.Contains('the previous holder died without releasing it'))
+
+  # 9. ANTI-REGRESSION (2026-12-01): every install COPIES the source over the live ~/.copilot, and the source
+  #    is whatever tree the caller stands in. On 2026-11-30 the live copy was installed from the `land` slot
+  #    at e7ea4dc4, a commit BEHIND main, and silently regressed agentq-perf.ps1 (549 lines, no perf CLI)
+  #    UNDER a newer live. The guard refuses a source commit that is a STRICT ANCESTOR of the installed one.
+  #    Git-backed on purpose: the suite installs from a NON-git snapshot elsewhere (so the guard is inert
+  #    there), and this check proves it fires on a real checkout - refusing the regression, installing ahead
+  #    or equal, and honouring -Force. The fabricated manifest's sha is a commit PARENTED ON the live HEAD,
+  #    so the live source is provably a strict ancestor of it (the exact regression shape).
+  $srcHead9 = "$(& git -C $liveSrc rev-parse HEAD 2>$null)".Trim()
+  if ($srcHead9) {
+    $desc9 = "$(& git -C $liveSrc commit-tree "$srcHead9^{tree}" -p $srcHead9 -m tmp-descendant 2>$null)".Trim()
+    [IO.File]::WriteAllText((Join-Path $dst 'bin\agentq-install.json'), (@{ src = $liveSrc; sha = $desc9; dirty = $false; at = '2026-12-01T00:00:00Z'; files = @{} } | ConvertTo-Json -Depth 4))
+    $o9 = Install $liveSrc @('-SkipTests')
+    Check '9 a source BEHIND the installed copy is refused (no regression)' ($script:code -eq 2 -and $o9 -match 'REFUSED.*BEHIND') "exit=$($script:code) :: $o9"
+    $o9b = Install $liveSrc @('-SkipTests', '-Force')
+    Check '9 ... and -Force installs the rollback on purpose' ($script:code -eq 0) "exit=$($script:code) :: $o9b"
+  } else {
+    Check '9 (skipped: the source is not a git checkout)' $true
+  }
 } finally {
   Remove-Item Env:AGENTQ_INSTALL_DIR -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
