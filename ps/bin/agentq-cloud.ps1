@@ -550,9 +550,16 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
   # VM state, read-only. A describe that fails (unknown ws, no permission) leaves the state UNKNOWN and
   # is reported in `unavailable` rather than being guessed from the heartbeat.
   $vst = ''
+  $vmt = $null
   try {
     $vj = @(& gcloud compute instances describe $vm --project $project --zone $zone --format=json 2>$null) -join "`n"
-    if ("$vj".Trim()) { $vst = [string](($vj | ConvertFrom-Json).status) } else { $why += "VM $vm was not described in $project/$zone" }
+    if ("$vj".Trim()) {
+      $vobj = $vj | ConvertFrom-Json
+      $vst = [string]$vobj.status
+      # The last segment of the machine-type self-link ('c4d-standard-16'): what a cost reader
+      # needs, and a fact only the describe carries - a VM's state alone cannot price it.
+      if ($vobj.machineType) { $vmt = [string]($vobj.machineType -split '/')[-1] }
+    } else { $why += "VM $vm was not described in $project/$zone" }
   } catch { $why += "VM describe failed: $($_.Exception.Message)" }
 
   $heartbeatAt = $null; $heartbeatAgeSec = $null; $idleSec = $null
@@ -576,7 +583,7 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
   elseif ($vst -eq 'SUSPENDING') { $state = 'suspending' }
   elseif ($hbState -in @('idle', 'busy', 'suspending')) { $state = $hbState }
 
-  $row = [ordered]@{ ws = $ws; vm = $vm; project = $project; zone = $zone; state = $state
+  $row = [ordered]@{ ws = $ws; vm = $vm; project = $project; zone = $zone; state = $state; machineType = $vmt
     heartbeatAt = $heartbeatAt; heartbeatAgeSec = $heartbeatAgeSec; idleSec = $idleSec; queueDepth = (Get-DevcloudQueueDepth $ws) }
   [pscustomobject]@{ row = $row; why = @($why) }
 }
