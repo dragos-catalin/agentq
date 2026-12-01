@@ -53,7 +53,21 @@ import { rootIssueFor } from "./track.mjs";
 // the writer folds a `*.ledger.jsonl` with turn records into items here, so the
 // index cannot disagree with the fold. Resolved from the @codwen/standard
 // checkout beside this repo - the same hard path tools/ledger.mjs already uses.
-import { readLedger, fold, loadRegistry as loadLedgerRegistry, ledgerFile } from "../../standard/src/ledger.mjs";
+// Resolved DYNAMICALLY since 2026-12-01. The static specifier "../../standard/src/ledger.mjs" is correct
+// in a CHECKOUT (E:\gh\agentq\tools -> E:\gh\standard) but the INSTALLED copy lives in ~\.copilot\bin,
+// where the same relative path lands on C:\Users\vladu\standard - a directory that does not exist. The
+// installed tool then died AT IMPORT, `validate-registry` exited 1, and the pre-commit refused EVERY
+// commit in the repo ("`.agentq/trackers.json` does not match spec/tracker.schema.json") - measured
+// 2026-12-01. Try the relative path first, then the standard checkout this machine actually has, and
+// THROW if neither resolves: exporting undefined functions would fail much later and much less clearly.
+const __ledgerCandidates = [
+    new URL("../../standard/src/ledger.mjs", import.meta.url),
+    new URL("file:///E:/gh/standard/src/ledger.mjs"),
+];
+let __ledger = null;
+for (const __c of __ledgerCandidates) { try { __ledger = await import(__c.href); break; } catch { } }
+if (!__ledger) throw new Error("tracker-lint: cannot resolve the ledger engine (tried " + __ledgerCandidates.map((c) => c.href).join(", ") + ")");
+const { readLedger, fold, loadRegistry: loadLedgerRegistry, ledgerFile } = __ledger;
 
 const CANONICAL = ["todo", "in-progress", "blocked", "review", "done", "dropped", "deferred"];
 const REQUIRED = ["id", "title", "status"];

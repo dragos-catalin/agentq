@@ -1308,7 +1308,19 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         # chat lookup (the idiom Test-LeaseChatMine uses); a slot with no chat binding - the common dead-terminal
         # case, and every fixture of the dead-takeover suite - is unaffected.
         if (-not (Get-Variable -Name MineChat -Scope Script -ErrorAction SilentlyContinue)) { $script:MineChat = @{ v = "$(Get-CurrentChatId)" } }
-        $chatBoundElsewhere = (@($script:TakeoverChats | Where-Object { $_ -and $_ -ne "$($script:MineChat.v)" }).Count -gt 0)
+        # Chat-grace refinement (2026-12-01): a binding to another chat blocks the dead-owner takeover only
+        # while that chat is still LIVE for this slot - its last tool call inside `leaseChatGraceMin`. Once
+        # the bound chat is idle past the grace it is as gone as a dead owner, so the inline reclaim proceeds
+        # instead of falling back to the slow stale/reaper path (up to leaseOwnerGoneIdleMin, ~120 min). An
+        # unmeasurable chat clock keeps the conservative block. `chatIdleMin` is the NEWEST activity across
+        # every chat bound to the slot, so one live sibling correctly keeps the block.
+        $chatBoundElsewhere = $false
+        $otherChats = @($script:TakeoverChats | Where-Object { $_ -and $_ -ne "$($script:MineChat.v)" })
+        if ($otherChats.Count) {
+          $ci = if ($cur) { P $cur 'chatIdleMin' $null } else { $null }
+          $grace = [double](P $cfg 'leaseChatGraceMin' 30)
+          $chatBoundElsewhere = ($null -eq $ci) -or ([double]$ci -le $grace)
+        }
         if ($cur -and $cur.stale) { if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }; $cur = $null }
         # DEAD-OWNER INLINE TAKEOVER (2026-11-29): a lease whose owner pid is PROVABLY dead is reclaimed by
         # the very `lease` call that needs the slot, in seconds - not only by the 1-minute reaper. The stale
@@ -2728,7 +2740,17 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   # alone, and the wrapper's own `agentq run -Where cloud` still wins over the env it inherits
   # (agentq.ps1: explicit -Where beats AGENTQ_WHERE), so pool work still lands on the pool.
   $prevWhere = $env:AGENTQ_WHERE
-  if (-not $prevWhere) { $env:AGENTQ_WHERE = Get-GateRunWhere $Gate }
+  # A WINDOWS-ONLY gate wrapper must never be shipped to the pool, whatever the machine's cloud default:
+  # `e95218f` added `cloudDefaultWhere: cloud` ("cloud-default placement policy"), and with it the agentq
+  # land gate was placed on the Linux pool where ~10 suites (slot-relative imports, a Windows fake gcloud,
+  # hook/install suites) go red, so NO land could pass (measured 2026-12-01: `placement cloud:agentq
+  # (-Where cloud)`, `TOTAL sec=583 suites=67 failed=10`). Get-GateRunWhere already returns 'local' for
+  # pwsh/powershell/cmd, but only when `$prevWhere` is empty AND `$Gate` is non-empty - so an inherited
+  # WHERE or a missing -Gate let it escalate. Force local whenever the wrapper is Windows-only (or the gate
+  # is unknown, the SAFE answer for a command that runs on this box).
+  $gateWhere = Get-GateRunWhere $Gate
+  if ($gateWhere -eq 'local' -or -not $Gate) { $env:AGENTQ_WHERE = 'local' }
+  elseif (-not $prevWhere) { $env:AGENTQ_WHERE = $gateWhere }
   # The gate WRAPPER queues on `verify:<repo>`, NOT `build:<repo>` (owner decision 2026-11-26). A land's
   # gate and that repo's ordinary builds are different kinds of work and must not serialise against each
   # other: measured 2026-11-26, a codai pre-gate sat on `build:codai [gate] cap 1` behind ordinary builds
