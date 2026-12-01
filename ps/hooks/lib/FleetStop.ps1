@@ -50,7 +50,7 @@ function Get-FleetStopLatch {
 
 # Arm the latch. Idempotent; re-arming refreshes the timestamp but keeps the original reason unless given.
 function Set-FleetStopLatch {
-  param([string]$Reason = '', [string]$By = 'agent')
+  param([string]$Reason = '', [string]$By = 'agent', [string]$MsgId = '')
   try {
     $f = Get-FleetStopLatchPath
     if (-not $f) { return $false }
@@ -59,16 +59,59 @@ function Set-FleetStopLatch {
     $prev = Get-FleetStopLatch
     $reason = $Reason
     if (-not $reason -and $prev) { $reason = "$($prev['reason'])" }
+    # The id of the broadcast this arm announced. It is recorded so `-Clear` can close that exact
+    # message: agentq's notice keeps printing every message whose state is not 'answered', so a
+    # cleared latch would otherwise go on telling every chat that the stop is in force.
+    $id = $MsgId
+    if (-not $id -and $prev) { $id = "$($prev['msgId'])" }
     $rec = [ordered]@{
       v = 1; armed = $true
       at = (Get-Date).ToUniversalTime().ToString('o')
       by = $By
       reason = $reason
-      note = 'Cleared ONLY by fleet-stop.ps1 -Clear, after the owner confirms the whole fleet stopped.'
     }
+    if ($id) { $rec['msgId'] = $id }
+    $rec['note'] = 'Cleared ONLY by fleet-stop.ps1 -Clear, after the owner confirms the whole fleet stopped. It then closes its own message.'
     [IO.File]::WriteAllText($f, ($rec | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
     return $true
   } catch { return $false }
+}
+
+# Mark one broadcast as answered, so agentq stops printing it on every later call. Fail-closed: the
+# file must be the message the latch named, must still be open, and must carry the stop text.
+# Returns 'closed', 'already' or the reason it refused.
+function Close-FleetStopMessage {
+  param([string]$Id = '', [switch]$All)
+  try {
+    $dir = Get-FleetStopDir
+    if (-not [IO.Directory]::Exists($dir)) { return 'no message store' }
+    $files = @()
+    if ($All) {
+      $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Za-z]{6,12}\.json$' })
+    } elseif ($Id) {
+      $safe = ConvertTo-FleetSafe $Id
+      $one = Join-Path $dir ($safe + '.json')
+      if ([IO.File]::Exists($one)) { $files = @(Get-Item -LiteralPath $one) }
+    }
+    if (-not $files -or $files.Count -eq 0) { return 'no such message' }
+    $closed = 0; $skipped = 0
+    foreach ($fl in $files) {
+      $raw = $null
+      try { $raw = [IO.File]::ReadAllText($fl.FullName) } catch { continue }
+      $j = $null
+      try { $j = $raw | ConvertFrom-Json -AsHashtable } catch { $skipped++; continue }
+      if (-not $j -or -not $j.ContainsKey('state')) { $skipped++; continue }
+      if ("$($j['state'])" -eq 'answered') { $skipped++; continue }
+      $msg = "$($j['message'])"
+      if ($Id -and "$($j['id'])" -ne $Id) { $skipped++; continue }
+      if ($msg -notmatch '\[STOP FLEET\]') { $skipped++; continue }
+      $j['state'] = 'answered'
+      try { [IO.File]::WriteAllText($fl.FullName, ($j | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false)) } catch { $skipped++; continue }
+      $closed++
+    }
+    if ($closed -gt 0) { return "closed $closed" }
+    return "nothing to close ($skipped inspected)"
+  } catch { return 'refused: helper failed' }
 }
 
 function Clear-FleetStopLatch {
