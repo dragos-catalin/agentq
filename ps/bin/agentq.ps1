@@ -2583,6 +2583,21 @@ function Invoke-Commit {
       Push-Location $repo.Top
       try {
         $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+        # A DETACHED worktree (the state `agentq land` can leave a slot in) answers `HEAD` here, and the
+        # refspec below then became `HEAD:HEAD` - git refused it with "The destination you provided is not a
+        # full refname" and the commit stayed LOCAL while the error read like a remote refusal (measured
+        # 2026-12-01: two commits in a row, `cfc7d8e` and `0f1057a`, needed a manual `git push
+        # HEAD:refs/heads/<branch>`). Recover the branch from the worktree's upstream when it tracks one;
+        # otherwise say exactly what to do instead of printing git's refspec error.
+        if ($branch -eq 'HEAD') {
+          $up = (& git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>$null)
+          if ($LASTEXITCODE -eq 0 -and "$up".Trim() -match '^origin/(.+)$') {
+            $branch = $Matches[1]
+            Write-Output "agentq: worktree is DETACHED; pushing to its upstream branch origin/$branch"
+          } else {
+            throw "push failed: this worktree is DETACHED and tracks no upstream, so there is no branch to push. Run `git -C `"$($repo.Top)`" checkout <branch>` first. Commit $sha is local."
+          }
+        }
         $pushed = $false
         for ($i = 1; $i -le 4 -and -not $pushed; $i++) {
           $pushOut = @(Invoke-GitNet @('-C', $repo.Top, 'push', '-q', 'origin', "HEAD:$branch") -TimeoutSec (Get-GitPushTimeoutSec))
