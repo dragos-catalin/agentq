@@ -2167,6 +2167,14 @@ function Resolve-Placement($repo, [string]$res, [string]$cmdLine) {
   $down = Get-CloudDown $ws
   $strict = Test-CloudStrict $cfg
   if ($down -and -not $strict) { return @{ where = 'local'; ws = $ws; why = "cloud:$ws down until $($down.until) ($($down.reason))" } }
+  # The pool is LINUX; a Windows-only command can never run there and the runner answers 64 in ~10 s
+  # having executed nothing (measured 2026-12-01: a `cargo tauri build` of the Windows NSIS bundle was
+  # sent to ws-codai and died with exit 64). Keep it local WITHOUT the round-trip. An EXPLICIT -Where
+  # cloud / AGENTQ_WHERE=cloud still wins (the guard is skipped when $explicit): only the machine
+  # default and `auto` are protected from a placement that cannot possibly work.
+  if (-not $explicit -and $cmdLine -match '(?i)\b(tauri|msbuild|msiexec|makensis|signtool|nuget|wix)\b') {
+    return @{ where = 'local'; ws = $ws; why = 'windows-only command stays local (the pool is Linux)' }
+  }
   if ($want -eq 'cloud') { return @{ where = 'cloud'; ws = $ws; why = '-Where cloud' } }
   # auto: which kinds/resources are cloud-eligible, from config (defaults = today's values)
   $kind = Get-CmdKind $cmdLine
@@ -2228,10 +2236,13 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   $all = @($a) + @('--') + @($cmdArgs)
   & $tool @all
   $rc = $LASTEXITCODE
-  # 4 = nothing was submitted: run it here instead of failing the caller's hook/commit.
-  if ($rc -eq 4 -and -not (Test-CloudStrict)) {
-    [Console]::Error.WriteLine("agentq: cloud:$($placement.ws) unavailable, running locally")
-    Write-Journal @{ event = 'placement'; resource = 'cloud-fallback'; repo = $(if ($repo) { $repo.Name } else { '' }); where = 'local'; ws = "$($placement.ws)"; reason = 'cloud unavailable (exit 4), fell back to local'; purpose = $Purpose }
+  # 4 = nothing was submitted; 64 = the runner COULD NOT execute the work at all (EX_USAGE - e.g. a
+  # Windows-only build handed to the Linux pool answered 64 in ~10 s having built nothing, 2026-12-01).
+  # Neither is a verdict about the WORK, so run it here instead of failing the caller's hook/commit.
+  # 64 is the same family the land already treats as INFRA (agentq-v2 `$infraCodes[64]`).
+  if ($rc -in 4, 64 -and -not (Test-CloudStrict)) {
+    [Console]::Error.WriteLine("agentq: cloud:$($placement.ws) did not run the work (exit $rc), running locally")
+    Write-Journal @{ event = 'placement'; resource = 'cloud-fallback'; repo = $(if ($repo) { $repo.Name } else { '' }); where = 'local'; ws = "$($placement.ws)"; reason = "cloud did not run the work (exit $rc), fell back to local"; purpose = $Purpose }
     return
   }
   exit $rc
