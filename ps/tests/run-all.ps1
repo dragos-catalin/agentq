@@ -580,7 +580,16 @@ $hashAtStart = Get-SourceHash
 # red. VERIFIED: it is GREEN alone (`-Only 'agentq v3'` exit 0, pass=21) and was RED only when pooled
 # (exit 1, pass=19 fail=2 in a `-Parallel 4` run) - a flaky gate blocks a land spuriously, which is worse
 # than the ~2 min the barrier costs.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3')
+# `land precheck` joined 2026-12-01 for the same reason as `agentq v3`: its (c) cases drive the LAND-SHARE
+# wait (a competing lease is created, the land must ENTER the wait and then be admitted), and under pool
+# contention the probe sees the caller's OWN session as the only holder, so no share refusal happens and it
+# reads `land: NO GATE ... -> landed` instead of the wait - 6 checks red. VERIFIED: `-Only 'land precheck'`
+# exit 0 pass=37 alone, exit 1 pass=31 fail=6 pooled in the same run.
+# `lease spawns` joined 2026-12-01 too: it leases scratch slots and asserts both the grant and the 180s
+# bound; pooled, the other suites hold the scratch pool and its child sat at the bound (`AQ child exceeded
+# the 180s bound and was KILLED`) - 2 checks red, 202s. VERIFIED: `-Only 'lease spawns'` exit 0 pass=15 in
+# 8 s. A suite that competes for the SAME pool it measures cannot run beside suites that take from it.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
