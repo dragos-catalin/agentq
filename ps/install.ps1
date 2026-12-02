@@ -800,4 +800,23 @@ if ($isTask -and "$($isTask.Actions[0].Execute)" -notmatch 'wscript') {
   $isNow = "$((Get-ScheduledTask -TaskName 'agentq-install-sync').Actions[0].Execute)"
   if ($isNow -match 'wscript') { 'task agentq-install-sync -> hidden-run.vbs --wait (no window)' } else { "WARNING: agentq-install-sync still launches '$isNow' - wrap it by hand" }
 }
+# Same class (2026-12-02): these were also registered with a bare `pwsh -File`, so each flashed a window
+# per tick. Keep the exact -File and its trailing args; only swap the launcher for the hidden wrapper.
+$vbsH = 'E:\gh\vmui\scripts\hidden-run.vbs'
+foreach ($tn in 'codai-mirror-drift', 'codai-stop-report') {
+  $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+  if (-not $task) { continue }
+  $a0 = $task.Actions | Select-Object -First 1
+  if ("$($a0.Execute)" -match 'wscript') { continue }
+  $arg = "$($a0.Arguments)"
+  $mf = [regex]::Match($arg, '-File\s+"?([^"]+?)"?(\s|$)')
+  if (-not $mf.Success) { continue }
+  $tail = $arg.Substring($arg.IndexOf('-File'))
+  $newArg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass $tail"
+  $act = if (Test-Path $vbsH) { New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbsH`" --wait `"$((Get-Command pwsh).Source)`" $newArg" } else { New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-WindowStyle Hidden $newArg" }
+  $st = $task.Settings; $st.Hidden = $true
+  Set-ScheduledTask -TaskName $tn -Action $act -Settings $st | Out-Null
+  $now = "$((Get-ScheduledTask -TaskName $tn).Actions[0].Execute)"
+  if ($now -match 'wscript') { "task $tn -> hidden-run.vbs --wait (no window)" } else { "WARNING: $tn still launches '$now' - wrap it by hand" }
+}
 "install: $($drift.Count) file(s); backup in $bk"
