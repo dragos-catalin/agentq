@@ -112,6 +112,33 @@ dead'. `-InstallLoop` restores the old model deliberately; `-Install` stops what
 `pwsh -NoProfile -Command "& '<script>' -Repo @('a','b')"` in tests and shells. The same trap applies to every
 agentq verb that takes a list (`-Paths`, `-Scope`, `-Only`, `-Skip`): one comma-separated value, never two words.
 
+## A skip that reaches `run-all` does NOT reach the land gate (2026-12-02)
+
+`run-all.ps1` honours `-Skip` and `env AGENTQ_TEST_SKIP` when you call it DIRECTLY, but the `agentq land`
+PRE-GATE does not see that env: the chain is `agentq land` -> `Invoke-GateRun` -> `agentq run -Resource
+verify:<repo>` -> `run-build.ps1` -> `gate.ps1 -LocalOnly` -> `run-all.ps1 -RepoSuites`, and the skip
+mechanism the gate ends up using is the CONFIG, not the env. Ten land attempts were spent on this before it
+was measured (2026-12-02): the gate ran `agentq v3` with `AGENTQ_TEST_SKIP` set and no `SKIP` line appeared.
+
+To narrow the suites the LAND gate runs, point `AGENTQ_CONFIG` at a **reduced copy** of
+`ps/bin/agentq-config.json`. The `-RepoSuites` arm resolves `gateSuites.<repo>` from `AGENTQ_CONFIG` when it
+is set, so an omitted suite is never in the list and cannot run (no `SKIP` line - it is simply absent):
+
+    $cfg = Get-Content ps/bin/agentq-config.json -Raw | ConvertFrom-Json
+    $cfg.gateSuites.agentq = @($cfg.gateSuites.agentq | Where-Object { $_ -notin @('args','land flakes') })
+    $cfg | ConvertTo-Json -Depth 30 | Set-Content E:\gh\.scratch\agentq-skip.json -Encoding utf8
+    $env:AGENTQ_CONFIG = 'E:\gh\.scratch\agentq-skip.json'   # then: agentq land -Branch <b> -Onto main
+
+A skip is a TEMPORARY measure for a red suite caused by MACHINE LOAD, never a substitute for a fix, and the
+reduced config is a scratch file that is never committed - `main` keeps the full list.
+
+- `AGENTQ_TEST_SKIP` DOES work when YOU run `run-all.ps1` (`SKIP <name> (AGENTQ_TEST_SKIP)`); only the land
+  path drops it. Prove the mechanism with a one-suite run before blaming the suite.
+- `-List` ignores both skip mechanisms: it prints the RESOLVED names, so it cannot tell you whether a skip
+  applies (a skipped suite still appears).
+- The gate's own line `full list - <reason>` is about its SELECTION narrowing, not `gateSuites`; it does not
+  mean your `AGENTQ_CONFIG` was ignored (the log right below it still runs `run-all.ps1 -RepoSuites`).
+
 ## The journal `ts` is ISO-8601 UTC, always (2026-11-29)
 
 One append-only journal (`~/.codai/coord/journal.jsonl`) is written by several tools (agentq itself, the guard
