@@ -113,4 +113,18 @@ Check '(b) the pre-filter derives $healFirstMin from the helper (wired, not just
 Check '(b) the pre-filter actually uses $healFirstMin' ($src.Contains('-FirstMin $healFirstMin')) ''
 Check '(c) the wake-shortened first interval defaults to 0.5 min and is configurable' (($src.Contains('$WakeFirstHealMin = 0.5')) -and ($src.Contains("'wakefirsthealmin'")) -and ($src.Contains('cloudWakeFirstHealMin'))) ''
 
+# ---- the bundle-base claim HEAL (AL-244): a VM that lost commits must not keep a claim it cannot prove
+# The client reads ws/<ws>/repos/<repo>.json to pick a bundle base. A VM recreated, rebaked or reset keeps a
+# checkout with FEWER commits than the claim still names, so the client picks an unusable base and dies with
+# "Repository lacks these prerequisite commits", re-sending the same thin bundle on every retry. healKnownClaims
+# drops the shas this disk cannot prove, in place; a healthy workspace writes NOTHING. TEXT pins, like the
+# runner pins above (the module is a single-file daemon that awaits the metadata server at load, so it is not
+# importable in a test). What these do NOT pin: the GCS read/rewrite round-trip.
+Check '(AL-244) healKnownClaims is defined' ($runnerSrc.Contains('async function healKnownClaims()')) 'not defined'
+Check '(AL-244) it proves each sha with cat-file -e <sha>^{commit} before keeping it' ($runnerSrc.Contains('"cat-file", "-e",')) 'no cat-file probe'
+Check '(AL-244) a HEALTHY claim makes it write nothing (the zero-write guard)' ($runnerSrc.Contains('if (present.length === shas.length) continue;')) 'unconditional rewrite'
+Check '(AL-244) it rewrites the claim with only the provable shas' ($runnerSrc.Contains('shas: present')) 'no rewrite'
+Check '(AL-244) it is actually CALLED in the run (not orphaned)' ($runnerSrc.Contains('await healKnownClaims()')) 'never called'
+Check '(AL-244) it heals the ws/<ws>/repos/ claim path the client reads' ($runnerSrc.Contains('ws/${cfg.ws}/repos/')) 'wrong path'
+
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
