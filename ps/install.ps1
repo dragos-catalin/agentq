@@ -784,4 +784,20 @@ if ($pwTask) {
     } else { "WARNING: task codai-workspace-prewarm names no -File, so it could not be re-pointed: $pwArgs" }
   }
 }
+# install-sync task (registered ad-hoc 2026-12-01): keeps the LIVE installed agentq in step with ps\.
+# It must run HEADLESS - the first registration launched `pwsh -NoProfile -Command ...` directly, so a
+# blank PowerShell window flashed every 10 minutes (owner complaint 2026-12-02). Re-point it to the hidden
+# wrapper, KEEPING the source-checkout script (its Repo defaults to the checkout; the installed copy would
+# look one level above ~\.copilot) and leaving the trigger/cadence untouched.
+$isTask = Get-ScheduledTask -TaskName 'agentq-install-sync' -ErrorAction SilentlyContinue
+if ($isTask -and "$($isTask.Actions[0].Execute)" -notmatch 'wscript') {
+  $isScript = Join-Path $src 'bin\agentq-install-sync.ps1'
+  $isArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$isScript`" -Apply"
+  $vbsIS = 'E:\gh\vmui\scripts\hidden-run.vbs'
+  $isAction = if (Test-Path $vbsIS) { New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbsIS`" --wait `"$((Get-Command pwsh).Source)`" $isArgs" } else { New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-WindowStyle Hidden $isArgs" }
+  $isSet = $isTask.Settings; $isSet.Hidden = $true
+  Set-ScheduledTask -TaskName 'agentq-install-sync' -Action $isAction -Settings $isSet | Out-Null
+  $isNow = "$((Get-ScheduledTask -TaskName 'agentq-install-sync').Actions[0].Execute)"
+  if ($isNow -match 'wscript') { 'task agentq-install-sync -> hidden-run.vbs --wait (no window)' } else { "WARNING: agentq-install-sync still launches '$isNow' - wrap it by hand" }
+}
 "install: $($drift.Count) file(s); backup in $bk"
