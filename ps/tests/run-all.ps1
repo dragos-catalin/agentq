@@ -54,14 +54,12 @@ $suites = [ordered]@{
   # 2026-11-29: the release slot is ONE worktree shared by every deploy TARGET of a repo (their
   # deploy:<repo>:<target> tickets do not exclude each other), so lease -Role release -Exclusive is what
   # keeps a second deploy from reusing (and resetting) the slot its sibling is running in.
-  # UNREGISTERED 2026-12-01 (agentq consolidation): `test-release-slot-exclusive.ps1` was swept into the
-  # tree by commit 9497659 as another agent's UNTRACKED WIP and went red in every gate. It asserts a
-  # feature that is only HALF-BUILT: `agentq.ps1` parses `-Exclusive` and `deploy-clean.ps1` passes it,
-  # but `agentq-v2.ps1` implements neither `-Exclusive` nor `-OwnerPid` (no D5-reuse guard, no alive
-  # guard in New-Lease), so no run can pass it. The file is KEPT (not deleted - it is someone's work) and
-  # must be re-registered here once the two guards are implemented; see the handoff note
-  # `agentq-consolidation-and-gate-cloud-regression` for the exact 5 touch points.
-  # 'release slot exclusive' = @('-File', (Join-Path $PSScriptRoot 'test-release-slot-exclusive.ps1'), '-Bin', $bin, '-Hooks', $hooks)
+  # RE-REGISTERED 2026-12-02 (agentq consolidation follow-up): both guards are now implemented in
+  # `agentq-v2.ps1` - the D5-reuse guard in `Invoke-Lease` (`-and -not $Exclusive`) and the idle-but-ALIVE
+  # guard in `New-Lease` (`$exclusiveLive`), so an exclusive lease never reuses a slot this session holds
+  # and never takes a slot whose holder pid is still alive. The suite is ALL PASS (13 assertions) since
+  # that change, so it is registered here again (and in gateSuites.agentq beside it).
+  'release slot exclusive' = @('-File', (Join-Path $PSScriptRoot 'test-release-slot-exclusive.ps1'), '-Bin', $bin, '-Hooks', $hooks)
   'repo-migrate'   = @('-File', (Join-Path $PSScriptRoot 'test-repo-migrate.ps1'), '-Tool', (Join-Path $bin 'repo-migrate.ps1'))
   'guard'          = @('-File', (Join-Path $PSScriptRoot 'test-guard-v2.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
