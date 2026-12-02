@@ -146,12 +146,12 @@ function Get-UntrackedKeys([string[]]$MapKeys, $Tracked, [string[]]$Except = @()
 # entry had shipped in 9541a44 while the file stayed untracked - so `install` threw in EVERY clean
 # checkout (the land gate's slot included) and the new gate found it on its first run, before the entry
 # was committed with this slice. The table and its stale notice stay, so a genuinely in-flight file can
-# be excepted-and-printed - which is the case now: the release-slot suite below is delivered UNCOMMITTED
-# (the owner asked for no commit this turn), and its map entry must exist for check 11.
-$trackExcept = @{
-  'tests\test-release-slot-exclusive.ps1' = 'in flight: delivered uncommitted 2026-11-29 (release-slot -Exclusive) - drop this except in the commit that adds the file'
-  'tests\test-agentq-priority.ps1' = 'in flight: delivered uncommitted 2026-11-30 (priority classes) - drop this except in the commit that adds the file'
-}
+# be excepted-and-printed. EMPTY again since 2026-12-02: both files the last two entries named
+# (`test-release-slot-exclusive.ps1`, `test-agentq-priority.ps1`) are now TRACKED and on main, so keeping
+# an exception for them would be a STALE hole the guard reports on every run. Each is dropped in the same
+# commit that tracks the file it names - that commit is this one for the release-slot suite, whose feature
+# (`-Exclusive`/`-OwnerPid`) is now implemented and registered in run-all.ps1 + gateSuites.agentq.
+$trackExcept = @{}
 
 # A WIRING exception: a file that is registered in run-all.ps1 while its install map key is still missing,
 # so checks 1, 4 and 11 skip it and NAME IT on every run (a deliberate hole must never be silent). The
