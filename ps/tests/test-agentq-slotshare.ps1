@@ -99,6 +99,16 @@ try {
   # only defect was the display. The line must name repo/slot.
   Check 'A10 the SLOT SHARE line names repo/slot, not a bare slot' ($src -match '\$\(\$_\.repo\)/\$\(\$_\.slot\)')
 
+# Owner 2026-12-02 (reuse fixes): source-text locks. Reuse used to print the MAIN clone's head, so an agent
+# believed an OLD-base slot was at origin/main. The slot's OWN head must be read instead, and a foreign
+# reuse (another chat's slot) must be journalled, named and its base refreshed when it has no local commit.
+$src2 = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $Aq) 'agentq-v2.ps1') -Raw
+Check 'A11 reuse reads the slot OWN HEAD, not the main clone sha' (($src2 -match "Join-Path \`$gd 'HEAD'") -and -not ($src2 -match 'head = "\$\(P \$repo'))
+Check 'A12 a foreign reuse is journalled (slot-reuse-foreign)' ($src2 -match 'slot-reuse-foreign')
+Check 'A13 a no-commit slot is reset to the upstream (slot-reuse-freshbase)' ($src2 -match 'slot-reuse-freshbase')
+Check 'A14 a foreign reuse names the bound chat' ($src2 -match 'bound chat\(s\)')
+Check 'A15 Get-SlotReuse does not hand back another FRESH chat slot' ($src -match 'reuseFreshChatGuard')
+
   # ---- D6: the share key is the CHAT (see the header). The measured case, as data: ONE session ('me') with
   # three chats, each 1 slot, beside another session's chat. Session-keyed this is "me holds 3 of a share of
   # 3" -> refused; chat-keyed it is "chatX holds 1 of a share of 2" -> allowed. That difference IS the fix.
