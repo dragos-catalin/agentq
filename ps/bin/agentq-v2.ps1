@@ -1321,7 +1321,13 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
           $grace = [double](P $cfg 'leaseChatGraceMin' 30)
           $chatBoundElsewhere = ($null -eq $ci) -or ([double]$ci -le $grace)
         }
-        if ($cur -and $cur.stale) { if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }; $cur = $null }
+        # `-Exclusive` (2026-11-29): NEVER take over a slot whose holder is still ALIVE, however idle - an
+        # idle holder has not GONE. The release slot is ONE worktree shared by every deploy target of a
+        # repo, so a deploy that took a sibling's idle-but-live slot would `git reset --hard` the tree it is
+        # deploying from (the ~25 min race won back only by luck on 2026-11-29). The provably-dead-owner
+        # takeover below is untouched, so an exclusive lease still reclaims a slot whose pid is gone.
+        $exclusiveLive = [bool]($Exclusive -and $cur -and (P $cur 'alive' $false))
+        if ($cur -and $cur.stale -and -not $exclusiveLive) { if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }; $cur = $null }
         # DEAD-OWNER INLINE TAKEOVER (2026-11-29): a lease whose owner pid is PROVABLY dead is reclaimed by
         # the very `lease` call that needs the slot, in seconds - not only by the 1-minute reaper. The stale
         # model above makes a dead owner wait deadIdle (~45 min task) before `$stale`, and `$cur.unsaved` is
@@ -1565,7 +1571,12 @@ function Invoke-Lease {
   # pre-gate tree and the second would `git reset --hard origin/<onto>` a tree the first is gating, judging
   # commits that are not the topic's. `-Role pregate` is exclusive by nature, so the reuse path is skipped
   # for it and the candidate loop below hands out the next free index (pregate-2, ...) instead.
-  if (-not $Wait -and $Role -ne 'pregate') {
+  # `-Exclusive` (2026-11-29) is the CALLER's version of the same rule: a release slot is ONE worktree
+  # shared by every deploy target of a repo (their deploy:<repo>:<target> tickets do not exclude each
+  # other), so a deploy that reused the clean slot it already holds would `git reset --hard` the tree its
+  # sibling is deploying from - the ~25 min race of 2026-11-29. Refusing reuse makes the candidate loop
+  # hand out ANOTHER release slot (release-2) or wait, and the refusal names the holder.
+  if (-not $Wait -and $Role -ne 'pregate' -and -not $Exclusive) {
     $reuseRole = $Role
     if ($Slot -and -not $reuseRole) { $reuseRole = Get-SlotRole $repo.Name $Slot }
     $reuse = if ($script:ReuseMine) { $script:ReuseMine } elseif ($Slot) { Get-SlotReuse $repo.Name $reuseRole $Slot } else { Get-SlotReuse $repo.Name $Role }
@@ -1695,6 +1706,45 @@ function Invoke-Unlease {
   catch { [Console]::Error.WriteLine("agentq: NOT released - backup failed: $($_.Exception.Message)"); exit 3 }
   Remove-LeaseRecord $l $(if ($foreign) { 'lease-break' } else { 'unlease' }) $why $ref
   Write-Output "released $repoName/$Slot$(if ($ref) { " (unsaved state backed up to $ref)" } else { ' (clean, nothing to back up)' })"
+}
+
+# `agentq reap` (owner 2026-12-01): release the leases `status` ALREADY LISTS under REAPABLE - the ones that
+# are STALE (`$l.stale`), or (with `-All`) merely IDLE past the idle bound - in ONE step, and LOSSLESSLY:
+# every release goes through the SAME `Backup-Slot` + `Remove-LeaseRecord` path `unlease` uses, so an
+# unsaved tree is published to `refs/backup/wt/<repo>/<slot>/<ts>` first and a failed backup keeps the lease.
+# DRY RUN unless `-Apply` (the same flag `recover` reuses). A lease whose bound chat is still LIVE is SKIPPED
+# - breaking it is exactly the `slotsLostLiveChat` loss the SLO drives to 0 - unless `-Force -Reason '<why>'`.
+function Invoke-Reap {
+  $only = if ($RepoArg) { $r0 = Get-RepoInfo $RepoArg; if ($r0) { $r0.Name } } else { $null }
+  $idleMin = [double](P (Get-Config) 'leaseIdleMin' 45)
+  $rows = @(Read-Leases $only | Where-Object { $_.stale -or ($All -and ([double]$_.idleMin -ge $idleMin)) } | Sort-Object -Property idleMin -Descending)
+  if (-not $rows.Count) { Write-Output $(if ($only) { "nothing to reap in $only" } else { 'nothing to reap' }); return }
+  if ($Json) {
+    $rows | ForEach-Object { [pscustomobject]@{ repo = $_.repo; slot = $_.slot; leaseId = $_.leaseId; session = $_.session; purpose = $_.purpose; idleMin = $_.idleMin; stale = $_.stale; alive = $_.alive } } | ConvertTo-Json -Compress
+    return
+  }
+  $n = 0; $skipped = 0
+  foreach ($l in $rows) {
+    $f = Get-LeaseChatFacts $l
+    if ($f.live -and -not $Force) {
+      $skipped++
+      $who = if ($f.chats.Count) { @($f.chats) -join ', ' } else { '(unknown)' }
+      Write-Output "SKIP $($l.repo)/$($l.slot): holder chat was active $($f.idle) min ago ($who) - a break would be a slotsLostLiveChat; re-run with -Force -Reason '<why>' if the holder is genuinely gone"
+      continue
+    }
+    if (-not $Apply) {
+      Write-Output "reapable $($l.repo)/$($l.slot) ($($l.session) '$($l.purpose)', idle $($l.idleMin)m, stale=$($l.stale), alive=$($l.alive))"
+      Write-Output "  release: agentq unlease -Repo `"$(P $l 'path')`" -LeaseId $($l.leaseId)$(if (-not (Test-LeaseMine $l)) { " -Force -Reason 'reap idle/stale'" })"
+      continue
+    }
+    $why = if ($Reason) { $Reason } else { 'reap idle/stale (agentq reap -Apply)' }
+    try { $ref = Backup-Slot (P $l 'path') $l.repo $l.slot $why -CommitsOnly:((P $l 'role') -eq 'release') }
+    catch { Write-Output "KEPT $($l.repo)/$($l.slot): backup failed - $($_.Exception.Message) (journal: lease-expire-failed)"; continue }
+    Remove-LeaseRecord $l 'lease-reap' $why $ref
+    Write-Output "reaped $($l.repo)/$($l.slot)$(if ($ref) { " (unsaved state backed up to $ref)" } else { ' (clean, nothing to back up)' })"
+    $n++
+  }
+  Write-Output "reap: released=$n skipped=$skipped$(if (-not $Apply) { ' (dry run - pass -Apply to release)' })"
 }
 
 function Invoke-Renew {
