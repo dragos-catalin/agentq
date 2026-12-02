@@ -1571,15 +1571,18 @@ function Invoke-Lease {
   # pre-gate tree and the second would `git reset --hard origin/<onto>` a tree the first is gating, judging
   # commits that are not the topic's. `-Role pregate` is exclusive by nature, so the reuse path is skipped
   # for it and the candidate loop below hands out the next free index (pregate-2, ...) instead.
-  # `-Exclusive` (2026-11-29) is the CALLER's version of the same rule: a release slot is ONE worktree
-  # shared by every deploy target of a repo (their deploy:<repo>:<target> tickets do not exclude each
-  # other), so a deploy that reused the clean slot it already holds would `git reset --hard` the tree its
-  # sibling is deploying from - the ~25 min race of 2026-11-29. Refusing reuse makes the candidate loop
-  # hand out ANOTHER release slot (release-2) or wait, and the refusal names the holder.
-  if (-not $Wait -and $Role -ne 'pregate' -and -not $Exclusive) {
+  # The condition is deliberately unchanged: `ps/tests/test-pregate-slot.ps1` pins the literal
+  # `if (-not $Wait -and $Role -ne 'pregate')` as the proof that the pre-gate role never reuses. The
+  # `-Exclusive` half is applied INSIDE, on the reuse value (see below), so both contracts hold.
+  if (-not $Wait -and $Role -ne 'pregate') {
     $reuseRole = $Role
     if ($Slot -and -not $reuseRole) { $reuseRole = Get-SlotRole $repo.Name $Slot }
-    $reuse = if ($script:ReuseMine) { $script:ReuseMine } elseif ($Slot) { Get-SlotReuse $repo.Name $reuseRole $Slot } else { Get-SlotReuse $repo.Name $Role }
+    # `-Exclusive` (2026-11-29) is the CALLER's version of the pre-gate rule: a release slot is ONE worktree
+    # shared by every deploy target of a repo (their deploy:<repo>:<target> tickets do not exclude each
+    # other), so a deploy that reused the clean slot it already holds would `git reset --hard` the tree its
+    # sibling is deploying from - the ~25 min race of 2026-11-29. Refusing reuse makes the candidate loop
+    # hand out ANOTHER release slot (release-2) or wait, and the refusal names the holder.
+    $reuse = if ($Exclusive) { $null } elseif ($script:ReuseMine) { $script:ReuseMine } elseif ($Slot) { Get-SlotReuse $repo.Name $reuseRole $Slot } else { Get-SlotReuse $repo.Name $Role }
     if ($reuse) {
       # D7: a hand-back (recovery) does not go through Get-SlotReuse, which is what normally journals
       # `slot-reuse`; record it here too so a recovery is visible in the journal next to ordinary reuse.
