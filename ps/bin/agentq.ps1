@@ -243,7 +243,7 @@ $i = 0
 # not know a verb exists must be able to ask in ONE step. Before this there was no `help` verb at all,
 # so `agentq help` fell into `default` (dump the whole comment block, exit 2 = "failed" to an agent)
 # and an agent looking for `land` burned 7 turns guessing verb names (2026-11-20).
-if ($argv.Count -and "$($argv[0])".ToLowerInvariant() -in @('help', '-h', '--help', '-?', '/?')) {
+if ($argv.Count -and "$($argv[0])".ToLowerInvariant() -in @('help', '-h', '--help', '-help', '-?', '/?')) {
   $Verb = 'help'
   if ($argv.Count -gt 1 -and "$($argv[1])" -notlike '-*') { $Sub = "$($argv[1])".ToLowerInvariant() }
   $argv = @()
@@ -399,6 +399,14 @@ while ($i -lt $argv.Count) {
     'trend' { $Trend = $true }
     'refreshbaseline' { $RefreshBaseline = $true }
     'failonregression' { $FailOnRegression = $true }
+    # `agentq <verb> -h|-help|--help|-?` is THE habit an agent has ("how do I call this verb?"); it must
+    # print that verb's usage + example and exit 0, not the bad-flag error. Owner 2026-12-02: an agent
+    # tried `-help`/`--help` on a verb and it did not exist. `-h`/`--help`/`-?` as the FIRST token are
+    # already the index (handled above); this covers the flag AFTER a verb. The handler runs at dispatch
+    # time, where Show-AgentqHelp exists (defined below, after this parser).
+    'h' { $script:VerbHelp = $true }
+    'help' { $script:VerbHelp = $true }
+    '?' { $script:VerbHelp = $true }
     default {
       # `agentq trackers push [...]` (agentq-trackers.ps1 §push) is the ONE positional a tracker verb
       # takes, and the flags after it (-Hub/-KeyFile/-DryRun/-Repo) belong to push, not to agentq. The
@@ -1219,6 +1227,22 @@ function Get-SlotReuse([string]$repoName, [string]$role, [string]$slot) {
     # while its holder is still writing in it would silently lose that work.
     $recover = Test-LeaseChatMine $l
     if (-not $recover -and -not (Test-GitClean $p)) { continue }
+    # Owner 2026-12-02: do NOT hand back a slot bound to ANOTHER chat of my session that is still FRESH.
+    # D5 reuse is by SESSION, so without this a sibling chat silently inherits another chat's slot - its
+    # base, its branch and its committed-but-unpushed work (measured: codai/scratch-1 reused for two
+    # unrelated purposes by two chat ids). `chatIdleMin` is the bound chat's last call; FRESH means it may
+    # still be on the slot. Escape hatch: `reuseFreshChatGuard: false` restores the old session-only
+    # matching, needed if a fan-out of SUBAGENTS carries chat ids distinct from the lead's - which is the
+    # exact case D5 exists for, so it must stay switchable.
+    if (-not $recover -and [bool](P (Get-Config) 'reuseFreshChatGuard' $true)) {
+      $meChat = "$(Get-CurrentChatId)"
+      if ($meChat) {
+        $bound = @(); try { $bound = @((Read-LeaseChat "$(P $l 'file' '')").chats) } catch {}
+        $cAge = P $l 'chatIdleMin' $null
+        $cWin = [double](P (Get-Config) 'leaseChatGraceMin' 30)
+        if ($bound.Count -gt 0 -and -not ($bound -contains $meChat) -and $null -ne $cAge -and [double]$cAge -le $cWin) { continue }
+      }
+    }
     $jr = @{ event = 'slot-reuse'; resource = "slot:${repoName}:$($l.slot)"; ticket = "$(P $l 'leaseId' '')"; session = $Session; role = $role; slot = "$($l.slot)"; repo = $repoName; purpose = "$(P $l 'purpose' '')" }
     if ($recover) { $jr.recovery = $true }
     Write-Journal $jr
@@ -3324,57 +3348,57 @@ if ($script:SessionUnstable -and -not $script:SessionUnstableLogged) {
 # <verb>` is the usage. This is why `run` is the only verb an agent needs to remember.
 $script:AqHelp = [ordered]@{
   'run' = @{ g = 'Queue & run'; u = 'run -Resource <build|install|commit|deploy:<target>|slot:<repo>:<slot>|any name> -Purpose "why" [-- <cmd>] [-Lane interactive|quick|gate|heavy|batch] [-Priority -50..50] [-MinFreeGB 12] [-TimeoutMin n] [-Where local|cloud|auto] [-Ws <ws>] [-NoWait]'; d = 'queue for a resource, hold it, run the command, release; a cloud run also leaves runs/<jobid>.log and one row in the repo run journal (docs/RUNS.md or RUNS.md), idempotent by job id'; e = 'agentq run -Resource build -Purpose "typecheck" -- pnpm typecheck' }
-  'acquire' = @{ g = 'Queue & run'; u = 'acquire -Resource R [-Purpose p] [-Capacity n] [-NoWait]'; d = 'low-level: take one ticket and print its id (scripting; `run` does this for you)' }
-  'release' = @{ g = 'Queue & run'; u = 'release -Resource R -Id <ticket> [-Reason "..."]'; d = 'low-level: give back a ticket taken with `acquire`' }
+  'acquire' = @{ g = 'Queue & run'; u = 'acquire -Resource R [-Purpose p] [-Capacity n] [-NoWait]'; d = 'low-level: take one ticket and print its id (scripting; `run` does this for you)'; e = 'agentq acquire -Resource build:codai' }
+  'release' = @{ g = 'Queue & run'; u = 'release -Resource R -Id <ticket> [-Reason "..."]'; d = 'low-level: give back a ticket taken with `acquire`'; e = 'agentq release -Resource build:codai -Id 93f6512f' }
   'status' = @{ g = 'Queue & run'; u = 'status [<repo>] [-All] [-Json]'; d = 'who holds what, waiters, stale, marks, leases, releases, load'; e = 'agentq status --json | ConvertFrom-Json' }
   'identity' = @{ g = 'Queue & run'; u = 'identity [-All] [-Json]'; d = 'MY identity tuple (session, chat, subagent) and everything my session holds: each slot with the CHAT bound to it, each lane with the chat waiting in it. Session = the WINDOW (shared by every terminal, chat and subagent), chat = the conversation. Read-only; -All prints every session so a foreign holder can be attributed'; e = 'agentq identity -All' }
-  'log' = @{ g = 'Queue & run'; u = 'log [-Last 30] [-All] [-Json]'; d = 'recent journal: queued/start/done/fail/break/mark/note/commit' }
-  'since' = @{ g = 'Queue & run'; u = 'since [-Hours 12] [-Json]'; d = 'what changed in this repo: journal + git log' }
+  'log' = @{ g = 'Queue & run'; u = 'log [-Last 30] [-All] [-Json]'; d = 'recent journal: queued/start/done/fail/break/mark/note/commit'; e = 'agentq log -Last 20' }
+  'since' = @{ g = 'Queue & run'; u = 'since [-Hours 12] [-Json]'; d = 'what changed in this repo: journal + git log'; e = 'agentq since -Hours 4' }
   'journal-fsck' = @{ g = 'Queue & run'; u = 'journal-fsck [-Json]'; d = 'scan the whole coord journal for a line with a malformed `ts` (the 2026-11-29 crash class): groups the offenders by event/tool and prints the repair rule. Read-only; exits 1 when any line is malformed (a cron/gate can watch it)'; e = 'agentq journal-fsck -Json' }
   'prewarm' = @{ g = 'Queue & run'; u = 'prewarm [-Ws <ws>] [-Repo <r>] [-All] [-ActivityMin n] [-MaxResumesPerDay n] [-MaxTickSec n] [-Report] [-ReportDays n] [-Off] [-Quiet]'; d = 'resume a suspended warm workspace BEFORE the job that needs it, so the ~41 s resume is not paid by the first cloud gate; only SUSPENDED acts, only while this repo is working, capped per workspace per day; -All ticks every workspace (one describe each, newest activity first), -MaxTickSec stops a tick that is over budget, -Report reads the journal and says what the wakes bought'; e = 'agentq prewarm -All   |   agentq prewarm -Report' }
-  'note' = @{ g = 'Queue & run'; u = 'note -Message "..." [-Repo <r>]'; d = 'free-form journal entry: handoff, "do not touch X"' }
+  'note' = @{ g = 'Queue & run'; u = 'note -Message "..." [-Repo <r>]'; d = 'free-form journal entry: handoff, "do not touch X"'; e = 'agentq note -Message "handoff: do not touch apps/x until the migration lands"' }
   'lesson' = @{ g = 'Queue & run'; u = 'lesson -Message "..." [-Repo <r>] [-Kind <class>]'; d = 'record a durable, reusable lesson (symptom -> what you believed -> what proved it -> the fix) so future agents in this repo do not relearn it'; e = 'agentq lesson -Message "vertex 400s on lone surrogates after JSON.stringify: strip them post-stringify"' }
-  'lessons' = @{ g = 'Queue & run'; u = 'lessons [-Repo <r>] [-Limit 30] [-Json]'; d = 'list recorded lessons, newest first (read-only)' }
+  'lessons' = @{ g = 'Queue & run'; u = 'lessons [-Repo <r>] [-Limit 30] [-Json]'; d = 'list recorded lessons, newest first (read-only)'; e = 'agentq lessons -Repo codai -Limit 10' }
   'timings' = @{ g = 'Queue & run'; u = 'timings [-Limit 5] [-Json] [-LogDir <dir>] [-AllSlots] [-Top n]'; d = 'per-suite gate wall times, slowest LAST run first (read-only; it reads the gate build logs, so it costs ~18 s on codai). The default dir is the CURRENT repo''s .copilot-tmp\build-logs; a repo whose real logs live in a leased slot needs -LogDir or -AllSlots'; e = 'agentq timings -LogDir "E:\gh\.wt\codai\land\.copilot-tmp\build-logs" -Top 10' }
   'approve' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'approve -Paths a,b -Purpose "why" [-Hours 2] [-MaxMin 10] [-Json]'; d = 'ask the OWNER to approve an edit ticket: a window states exactly which paths it unlocks, and Approve mints it here (exit 0 approved, 3 denied, 4 recorded for the hub/phone with -MaxMin 0, 5 the mint failed, 7 no answer)'; e = 'agentq approve -Paths "packages/x/**" -Purpose "fix the guard"' }
   'ask' = @{ g = 'Queue & run'; u = 'ask -To <repo:<name>|session:<term-id>|slot:<repo>:<slot>|any|owner> -Message "..." [-Resource <r>] [-Repo <r>]'; d = 'ask another LIVE agent a question; prints how many agents the address reaches, and a negative answer is not silent'; e = 'agentq ask -To repo:agentq -Message "is ps/bin/agentq.ps1 free to edit for 20 min?"' }
-  'reply' = @{ g = 'Queue & run'; u = 'reply -Id <msg id> -Message "..."'; d = 'answer an ask (the asker replying again reopens the thread)' }
-  'inbox' = @{ g = 'Queue & run'; u = 'inbox [-All] [-Id <msg id>] [-Json]'; d = 'the open messages addressed to me (repo/session/slot/any); -Id prints the whole thread' }
-  'bump' = @{ g = 'Fairness & overrides (v3)'; u = 'bump [-Id <ticket> | -Session <id>] -By 20 -Reason "..."'; d = 'raise a waiting ticket in the scheduler order (MY ticket by default; -Session/-Id name one explicitly; cap bumpMax)' }
-  'burst' = @{ g = 'Fairness & overrides (v3)'; u = 'burst [-Resource build:machine] [-By 1] [-Minutes 30] -Reason "..."'; d = 'temporary extra slot, refused when RAM/commit headroom is under 2x the gate' }
-  'propose' = @{ g = 'Fairness & overrides (v3)'; u = 'propose [-Reason "..."]'; d = 'diagnose my wait and APPLY safe remedies (break dead/STALE >2x, bump long waits, short burst)' }
-  'metrics' = @{ g = 'Fairness & overrides (v3)'; u = 'metrics [-Hours 24] [-Json]'; d = 'wait/hold p50/p90 per resource x lane x kind' }
+  'reply' = @{ g = 'Queue & run'; u = 'reply -Id <msg id> -Message "..."'; d = 'answer an ask (the asker replying again reopens the thread)'; e = 'agentq reply -Id 01JCK2KB7XM0Q0YA3V6M9RPSKH -Message "yes, free to edit ps/bin/agentq.ps1 for 20 min"' }
+  'inbox' = @{ g = 'Queue & run'; u = 'inbox [-All] [-Id <msg id>] [-Json]'; d = 'the open messages addressed to me (repo/session/slot/any); -Id prints the whole thread'; e = 'agentq inbox -Json' }
+  'bump' = @{ g = 'Fairness & overrides (v3)'; u = 'bump [-Id <ticket> | -Session <id>] -By 20 -Reason "..."'; d = 'raise a waiting ticket in the scheduler order (MY ticket by default; -Session/-Id name one explicitly; cap bumpMax)'; e = 'agentq bump -By 20 -Reason "my land is starving"' }
+  'burst' = @{ g = 'Fairness & overrides (v3)'; u = 'burst [-Resource build:machine] [-By 1] [-Minutes 30] -Reason "..."'; d = 'temporary extra slot, refused when RAM/commit headroom is under 2x the gate'; e = 'agentq burst -By 1 -Minutes 30 -Reason "gate at the ceiling"' }
+  'propose' = @{ g = 'Fairness & overrides (v3)'; u = 'propose [-Reason "..."]'; d = 'diagnose my wait and APPLY safe remedies (break dead/STALE >2x, bump long waits, short burst)'; e = 'agentq propose' }
+  'metrics' = @{ g = 'Fairness & overrides (v3)'; u = 'metrics [-Hours 24] [-Json]'; d = 'wait/hold p50/p90 per resource x lane x kind'; e = 'agentq metrics -Hours 24' }
   'probe' = @{ g = 'Fairness & overrides (v3)'; u = 'probe [-Force] [-Json]'; d = 'take a load sample now (start latency + seconds since input) -> == LOAD / == AGENTS'; e = 'agentq probe -Force' }
-  'rotate' = @{ g = 'Fairness & overrides (v3)'; u = 'rotate'; d = 'archive the journal now (sweep does it above journalRotateMB)' }
-  'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry' }
+  'rotate' = @{ g = 'Fairness & overrides (v3)'; u = 'rotate'; d = 'archive the journal now (sweep does it above journalRotateMB)'; e = 'agentq rotate' }
+  'commit' = @{ g = 'Commit'; u = 'commit -Purpose "why" -Message "type(scope): msg" -Paths a,b [-NoPush]'; d = 'add+commit ONLY those paths under commit:<repo>, trailers, fetch+merge+push with retry'; e = 'agentq commit -Purpose "fix the parser" -Message "fix(agentq): accept -help" -Paths ps/bin/agentq.ps1' }
   'mark' = @{ g = 'Marks'; u = 'mark -Resource R -State frozen|blocked|clear -Reason "..."'; d = 'freeze/block a resource: run and acquire refuse it and print the reason'; e = 'agentq mark -Resource deploy:codai:gateway -State frozen -Reason "incident: 500s since 08:12Z"' }
-  'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)' }
+  'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
   'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
-  'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)' }
-  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force' }
-  'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)' }
+  'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)'; e = 'agentq claim -LeaseId 489096df -Claims "ps/bin/**,ps/tests/**"' }
+  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
+  'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)'; e = 'agentq renew -LeaseId 489096df' }
   'recover' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'recover [-Repo r] [-Slot s] [-Ref <ref|sha|slot/stamp>] [-To <my slot path>] [-Apply]'; d = 'list the backups taken before a slot was reset / restore one; a take-over also notifies the previous holder'; e = 'agentq recover -Repo codai -Slot task-3' }
-  'sweep' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'sweep [-WhatIf] [-Json]'; d = 'reap dead/stale tickets and leases, rotate the journal, prune state' }
+  'sweep' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'sweep [-WhatIf] [-Json]'; d = 'reap dead/stale tickets and leases, rotate the journal, prune state'; e = 'agentq sweep -WhatIf' }
   'reap' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'reap [<repo>] [-All] [-Apply] [-Force [-Reason "..."] ] [-Json]'; d = 'release the REAPABLE leases (stale, or with -All idle past the idle bound) in one step, LOSSLESSLY (backup first, fails closed); dry run unless -Apply'; e = 'agentq reap -All -Apply -Reason "idle slots"  |  agentq reap  (dry run)' }
-  'who' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'who [<repo>] [-Json]'; d = 'one line per lease: is this slot really in use, by whom, is the holder alive' }
+  'who' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'who [<repo>] [-Json]'; d = 'one line per lease: is this slot really in use, by whom, is the holder alive'; e = 'agentq who codai' }
   'eval' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'eval -Resource <build:repo|install:repo|commit:repo|deploy:repo:target|slot:repo:slot> [-Sample] [-Json]'; d = 'instant verdict on preemption: PREEMPT-OK | WAIT | NEVER + the exact command to run'; e = 'agentq eval -Resource build:codai' }
-  'feedback' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'feedback -Kind note|idea|bug|anomaly|praise -Message "..."'; d = 'tell the owner what worked or broke (journaled, shown on the hub)' }
-  'lease-check' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease-check [-Json]'; d = 'diagnose my own lease binding (chat/session -> slot, liveness clock, work clock)' }
-  'backup' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'backup -Path <worktree> [-Slot <name>] -Reason "..."'; d = 'proof-of-work snapshot of a slot -> refs/backup/... plus a bundle' }
+  'feedback' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'feedback -Kind note|idea|bug|anomaly|praise -Message "..."'; d = 'tell the owner what worked or broke (journaled, shown on the hub)'; e = 'agentq feedback -Kind bug -Message "land queue hit p90 8h today"' }
+  'lease-check' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease-check [-Json]'; d = 'diagnose my own lease binding (chat/session -> slot, liveness clock, work clock)'; e = 'agentq lease-check' }
+  'backup' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'backup -Path <worktree> [-Slot <name>] -Reason "..."'; d = 'proof-of-work snapshot of a slot -> refs/backup/... plus a bundle'; e = 'agentq backup -Path "E:\gh\.wt\codai\scratch-1" -Slot scratch-1 -Reason "before a reset"' }
   'land' = @{ g = 'Land & release (ADR 0001)'; u = 'land -Branch <topic> -Onto <dev|main> -Purpose "why" [-Gate "<cmd>"] [-Also a,b] [-Force] [-RebaseOnConflict]'; d = 'land my branch: pre-gate the rebased result (my slot, or a scratch slot when started from the shared clone), then serialized merge+push (exit 5 conflict, 6 pre-gate)'; e = 'agentq land -Branch feat/x -Onto main -Purpose "ship" -Gate "pnpm typecheck"' }
-  'publish' = @{ g = 'Land & release (ADR 0001)'; u = 'publish -Paths a,b -Message "type(scope): msg" -Purpose "why" [-Onto main] [-Base <ref>] [-Land] [-NoPush]'; d = 'commit my paths and, with -Land, land them in one step' }
-  'release-begin' = @{ g = 'Land & release (ADR 0001)'; u = 'release-begin -Repo <r> -Target <t> -Sha <sha> [-Ref r] [-Follow branch] [-OwnerPid n]'; d = 'deploy-clean opens a release run (supersede-aware; see ADR 0001)' }
-  'release-phase' = @{ g = 'Land & release (ADR 0001)'; u = 'release-phase -Phase <name> [-Unsafe]'; d = 'checkpoint of a release; a landing during a SAFE phase makes the next one exit 4 superseded' }
-  'release-end' = @{ g = 'Land & release (ADR 0001)'; u = 'release-end -State done|failed|superseded'; d = 'close the release run' }
-  'release-cancel' = @{ g = 'Land & release (ADR 0001)'; u = 'release-cancel -Target <t> -Reason "..."'; d = 'abandon a release record, with a reason' }
-  'notify-landing' = @{ g = 'Land & release (ADR 0001)'; u = 'notify-landing -Repo <r> -Branch <b> [-Sha <sha>] [-Target <t>]'; d = 'tell running releases that a commit landed (called by commit/land)' }
-  'workspace' = @{ g = 'Cloud workspaces (devcloud F2)'; u = 'workspace take|release|list -Name <ws>'; d = 'register or look up a warm cloud workspace used by run -Where cloud' }
-  'prune' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'prune [-WhatIf] [-Days n] [-All] [-Json]'; d = 'remove state nobody needs any more (sweep runs it too)' }
+  'publish' = @{ g = 'Land & release (ADR 0001)'; u = 'publish -Paths a,b -Message "type(scope): msg" -Purpose "why" [-Onto main] [-Base <ref>] [-Land] [-NoPush]'; d = 'commit my paths and, with -Land, land them in one step'; e = 'agentq publish -Paths ps/bin/agentq.ps1 -Message "fix(agentq): accept -help" -Purpose "why" -Onto main -Land' }
+  'release-begin' = @{ g = 'Land & release (ADR 0001)'; u = 'release-begin -Repo <r> -Target <t> -Sha <sha> [-Ref r] [-Follow branch] [-OwnerPid n]'; d = 'deploy-clean opens a release run (supersede-aware; see ADR 0001)'; e = 'agentq release-begin -Repo codai -Target gateway -Sha <sha>' }
+  'release-phase' = @{ g = 'Land & release (ADR 0001)'; u = 'release-phase -Phase <name> [-Unsafe]'; d = 'checkpoint of a release; a landing during a SAFE phase makes the next one exit 4 superseded'; e = 'agentq release-phase -Phase migrate' }
+  'release-end' = @{ g = 'Land & release (ADR 0001)'; u = 'release-end -State done|failed|superseded'; d = 'close the release run'; e = 'agentq release-end -State done' }
+  'release-cancel' = @{ g = 'Land & release (ADR 0001)'; u = 'release-cancel -Target <t> -Reason "..."'; d = 'abandon a release record, with a reason'; e = 'agentq release-cancel -Target gateway -Reason "superseded by the new deploy"' }
+  'notify-landing' = @{ g = 'Land & release (ADR 0001)'; u = 'notify-landing -Repo <r> -Branch <b> [-Sha <sha>] [-Target <t>]'; d = 'tell running releases that a commit landed (called by commit/land)'; e = 'agentq notify-landing -Repo codai -Branch main -Sha <sha>' }
+  'workspace' = @{ g = 'Cloud workspaces (devcloud F2)'; u = 'workspace take|release|list -Name <ws>'; d = 'register or look up a warm cloud workspace used by run -Where cloud'; e = 'agentq workspace list' }
+  'prune' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'prune [-WhatIf] [-Days n] [-All] [-Json]'; d = 'remove state nobody needs any more (sweep runs it too)'; e = 'agentq prune -WhatIf' }
   'doctor' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'doctor [-All] [-Src <checkout>/ps] [-Json] [-Only <check[,check]>] [-Quiet]'; d = 'health report read-only; exit 1 when a check fails. -Only runs just those checks (an unknown name exits 2 and prints the valid list), -Quiet prints the findings only. checks: stale-index-lock, empty-package-store, install-drift, config-drift, install-proof, stale-install, dead-owner, lease-hygiene, dead-keeper, marks, machine-memory, state-size, scheduled-tasks, git-autosync, daemons, cloud-lanes'; e = 'agentq doctor -Only cloud-lanes,install-drift -Quiet' }
-  'slo' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'slo [-Hours 168] [-Json] [-Track]'; d = 'queue time, waits over 10 min, hook cost per day, slots lost with a live chat' }
+  'slo' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'slo [-Hours 168] [-Json] [-Track]'; d = 'queue time, waits over 10 min, hook cost per day, slots lost with a live chat'; e = 'agentq slo -Hours 168' }
   'scale' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'scale [-Json]'; d = 'why N/N is not a small pool: the machine-wide slot room, its formula and the live numbers'; e = 'agentq scale' }
-  'flakes' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'flakes [-Id <test key or substring> -Reason "why"]'; d = 'quarantine report; -Id lifts a quarantine' }
-  'store' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'store [-State status|sync|query|rebuild] [-Id <event>] [-Repo <name>] [-Hours N]'; d = 'SQLite index of the journal + job registry (the JSONL stays the source of truth)' }
+  'flakes' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'flakes [-Id <test key or substring> -Reason "why"]'; d = 'quarantine report; -Id lifts a quarantine'; e = 'agentq flakes' }
+  'store' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'store [-State status|sync|query|rebuild] [-Id <event>] [-Repo <name>] [-Hours N]'; d = 'SQLite index of the journal + job registry (the JSONL stays the source of truth)'; e = 'agentq store -State status' }
   # 2026-11-28: per-run lane timing. The RECORDER has no verb of its own - it is called from the six
   # ticket-removal sites in this file and agentq-v2.ps1 - so `perf` is the READER, plus the one writing
   # form, -RefreshBaseline. Read-only otherwise, which is why 'perf' is in $script:ReadOnly above.
@@ -3520,6 +3544,10 @@ function Show-AgentqHelp([string]$For) {
   Write-Output 'DESIGN: 4 ADRs in docs/adr (0001 slots/leases/land, 0002 v3 scheduler, 0007 system store, 0009 orchestrator)'
 }
 
+  # `agentq <verb> -h|-help|--help|-?` (the flag parsed above): show that verb's usage + example and exit 0.
+  # Here, not in the parser, because Show-AgentqHelp is defined BELOW the parser. A verb with no help entry
+  # still exits 2, like `agentq help <bogus>`.
+  if ((Get-Variable -Name VerbHelp -Scope Script -ErrorAction SilentlyContinue) -and $script:VerbHelp) { Show-AgentqHelp $Verb; if (-not $script:AqHelp.Contains($Verb)) { exit 2 }; exit 0 }
 switch ($Verb.ToLowerInvariant()) {
   # Agent-facing discovery mirror of $AqHelp. Keep the two in step (test-agentq-help.ps1 asserts it).
   'help' { Show-AgentqHelp $Sub; if ($Sub -and -not $script:AqHelp.Contains($Sub)) { exit 2 }; exit 0 }
