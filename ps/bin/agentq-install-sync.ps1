@@ -56,8 +56,11 @@ $head = ("$(& git -C $Repo rev-parse --short HEAD 2>$null)").Trim()
 $onRemote = $false
 try { $onRemote = (@(& git -C $Repo branch -r --contains $head 2>$null | Where-Object { $_ }) -join ',') -ne '' } catch { }
 
-# 2. Does the LIVE tree match the source? test-install-drift is the one detector; it exits 1 on DRIFT.
-$out = @(& pwsh -NoProfile -File $drift 2>&1 | ForEach-Object { "$_" })
+# 2. Does the LIVE tree match the source? test-install-drift is the one detector - and it MUST be called with
+# `-Strict`: without it the suite is ADVISORY by design (the land pool runs it that way so it can never block
+# a land), so it WARNS and exits 0 while drift>0, and a caller that trusted the exit code would read "in sync"
+# on a drifted tree (measured 2026-12-02: non-strict said drift=0/exit 0 while -Strict said drift=11/exit 1).
+$out = @(& pwsh -NoProfile -File $drift -Strict 2>&1 | ForEach-Object { "$_" })
 $code = $LASTEXITCODE
 $checked = ''; $nDrift = ''
 foreach ($l in $out) {
