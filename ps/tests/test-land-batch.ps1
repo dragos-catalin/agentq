@@ -50,7 +50,7 @@ function Start-Land([string]$branch, [string]$session) {
   $script:procs += $p
   @{ p = $p; out = $outF; branch = $branch }
 }
-function Wait-Queued([int]$n) { for ($i = 0; $i -lt 120; $i++) { if (@(Events 'queued').Count -ge $n) { return $true }; Start-Sleep -Milliseconds 500 }; $false }
+function Wait-Queued([int]$n) { for ($i = 0; $i -lt 1200; $i++) { if (@(Events 'queued').Count -ge $n) { return $true }; Start-Sleep -Milliseconds 500 }; $false }
 # 600 s: the bisection case runs several gates; 240 s timed out under machine load (run-all 2026-10-19 22:00, all -1).
 function Finish($l) { if (-not $l.p.WaitForExit(600000)) { try { $l.p.Kill($true) } catch {} ; return -1 }; $l.p.ExitCode }
 function Run-Scenario([string]$tag, [string[]]$files) {
@@ -59,10 +59,10 @@ function Run-Scenario([string]$tag, [string[]]$files) {
   $b = Start-Land "blocker$tag" "s-blk$tag"
   $q0 = @(Events 'queued').Count
   [void](Wait-Queued ($q0 + 1))
-  for ($i = 0; $i -lt 120 -and -not (Select-String -LiteralPath $env:FAKE_GATE_LOG -Pattern "blocker$tag" -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+  for ($i = 0; $i -lt 1200 -and -not (Select-String -LiteralPath $env:FAKE_GATE_LOG -Pattern "blocker$tag" -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
   $ls = @()
   $k = 0
-  foreach ($f in $files) { $k++; Topic "t$tag$k" $f; $ls += Start-Land "t$tag$k" "s-$tag$k"; [void](Wait-Queued ($q0 + 1 + $k)) }
+  foreach ($f in $files) { $k++; Topic "t$tag$k" $f; $ls += Start-Land "t$tag$k" "s-$tag$k"; if (-not (Wait-Queued ($q0 + 1 + $k))) { Write-Host "FAIL waiter $k never reached the queue (tag $tag)" -ForegroundColor Red; $script:fail++ } }
   Start-Sleep -Seconds 2
   Remove-Item $env:FAKE_GATE_HOLD -Force
   $rb = Finish $b
