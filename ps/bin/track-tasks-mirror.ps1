@@ -155,6 +155,26 @@ if (-not (Test-Path -LiteralPath $AgentqPath)) {
     exit 2
 }
 
+# LAND HOLD (2026-12-02, measured): an in-flight `agentq land` RE-GATES every time origin/main moves, and each
+# re-gate is a full repo gate (~15-20 min). A mirror tick that pushes a new commit DURING that gate therefore
+# restarts it - and because the tick fires every 15 min the land could NEVER converge: five successive gates,
+# all green (1131/1144/988/912 s), and origin/main moved under every one ("retry round 3" and counting).
+# The mirror is idempotent and carries no deadline, so it simply WAITS: while this repo's cap-1 `land:agentq`
+# queue has a HELD ticket, the file is written and the commit is deferred to the next tick after the land.
+# Read the queue directly (no agentq spawn - this tick must stay cheap and must not queue behind the land).
+$landDir = Join-Path $env:USERPROFILE '.codai\coord\queues\land_agentq'
+$landBusy = $false
+try {
+    foreach ($lf in @(Get-ChildItem -LiteralPath $landDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $rec = Get-Content -LiteralPath $lf.FullName -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
+        if ($rec -and ($rec.held -eq $true)) { $landBusy = $true; break }
+    }
+} catch { }
+if ($landBusy) {
+    Write-Output 'track-tasks-mirror: a land is in flight (land:agentq is held) - the mirror is written but NOT committed this tick, so the land gate can settle'
+    exit 3
+}
+
 # Pathspec-only commit, so a sibling's uncommitted work in this clone can never ride along. `agentq
 # commit` also pushes; a busy queue (exit 3) is expected and is not an error - the next tick retries.
 $rel = '.agentq/state.json'
