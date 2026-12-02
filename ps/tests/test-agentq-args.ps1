@@ -47,7 +47,12 @@ try {
   $p5 = Start-Process pwsh -ArgumentList $a5 -WorkingDirectory $repo -PassThru -WindowStyle Hidden
   $q5 = Join-Path $env:AGENTQ_HOME 'queues'
   $t5 = @()
-  for ($k = 0; $k -lt 40 -and -not $t5.Count; $k++) {
+  # LOAD BUDGET (2026-12-02): the ticket is written by the CHILD `agentq run` - a fresh pwsh that parses the
+  # config, takes the queue mutex and journals - and on a loaded machine that reliably takes longer than the
+  # old 40 x 400 ms = 16 s budget. The suite then read `tickets=0` and went RED on every land gate while
+  # being perfectly green in isolation (measured 2026-12-02: pass alone, FAIL 5 in the pooled gate). Raise it
+  # to 150 x 400 ms = 60 s and stop early once the child has EXITED (no ticket can arrive after that).
+  for ($k = 0; $k -lt 150 -and -not $t5.Count -and -not $p5.HasExited; $k++) {
     Start-Sleep -Milliseconds 400
     $t5 = @(Get-ChildItem $q5 -Recurse -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'flags-probe' })
   }

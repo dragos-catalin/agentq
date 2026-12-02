@@ -3355,6 +3355,7 @@ $script:AqHelp = [ordered]@{
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)' }
   'recover' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'recover [-Repo r] [-Slot s] [-Ref <ref|sha|slot/stamp>] [-To <my slot path>] [-Apply]'; d = 'list the backups taken before a slot was reset / restore one; a take-over also notifies the previous holder'; e = 'agentq recover -Repo codai -Slot task-3' }
   'sweep' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'sweep [-WhatIf] [-Json]'; d = 'reap dead/stale tickets and leases, rotate the journal, prune state' }
+  'reap' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'reap [<repo>] [-All] [-Apply] [-Force [-Reason "..."] ] [-Json]'; d = 'release the REAPABLE leases (stale, or with -All idle past the idle bound) in one step, LOSSLESSLY (backup first, fails closed); dry run unless -Apply'; e = 'agentq reap -All -Apply -Reason "idle slots"  |  agentq reap  (dry run)' }
   'who' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'who [<repo>] [-Json]'; d = 'one line per lease: is this slot really in use, by whom, is the holder alive' }
   'eval' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'eval -Resource <build:repo|install:repo|commit:repo|deploy:repo:target|slot:repo:slot> [-Sample] [-Json]'; d = 'instant verdict on preemption: PREEMPT-OK | WAIT | NEVER + the exact command to run'; e = 'agentq eval -Resource build:codai' }
   'feedback' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'feedback -Kind note|idea|bug|anomaly|praise -Message "..."'; d = 'tell the owner what worked or broke (journaled, shown on the hub)' }
@@ -3638,6 +3639,7 @@ switch ($Verb.ToLowerInvariant()) {
   'renew' { Invoke-Renew }
   'recover' { Invoke-Recover }
   'sweep' { Invoke-Sweep }
+  'reap' { Invoke-Reap }
   'who' { Invoke-Who }
   'eval' { Invoke-Eval }
   'feedback' { Invoke-Feedback }
