@@ -17,6 +17,9 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqlc-" + [guid]::NewGuid().ToStrin
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
 $env:CODAI_GH_ROOT = Join-Path $tmp 'gh'
+# NO_FETCH (2026-12-02): this suite pins the CHAT binding of a lease, not the fetch; the per-lease
+# `git fetch origin` (~0.7-1.8 s) is pure contention here. Same opt-out `test-slot-budget.ps1` sets.
+$env:AGENTQ_NO_FETCH = '1'
 $env:AGENTQ_NO_SIGNAL = '1'; $env:AGENTQ_NO_REGISTRY = '1'; $env:AGENTQ_NO_ENV_COPY = '1'; $env:AGENTQ_NO_PREP = '1'; $env:AGENTQ_NO_ADMISSION = '1'; $env:AGENTQ_NO_PRUNE = '1'
 # The lease's recorded owner is the HARNESS process (Get-DefaultOwner -> -OwnerPid / AGENTQ_OWNER_PID /
 # Get-AgentHostPid), and its being GONE is what tells a returning chat its slot is free (D7). A test run
