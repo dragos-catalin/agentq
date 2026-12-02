@@ -7,6 +7,11 @@ $Aq = (Resolve-Path $Aq).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqv2-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
 $env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
+# NO_FETCH (2026-12-02): the lease path runs `git fetch origin` once per lease (~0.7-1.8 s, measured
+# 2026-11-27) and this suite pins lease BOOKKEEPING (status / relayout / reap), never the fetch itself - the
+# same opt-out `test-slot-budget.ps1` already sets. Production keeps the fetch. `agentq v2` is one of the
+# four heaviest suites of the gate (153 s pooled), and the spawn is pure contention on a loaded machine.
+$env:AGENTQ_NO_FETCH = '1'
 $env:AGENTQ_NO_SIGNAL = '1'
 $env:AGENTQ_SESSION = 'test-A'
 $cfg = Join-Path $tmp 'cfg.json'

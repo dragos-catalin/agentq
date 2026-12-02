@@ -4,6 +4,9 @@ $ErrorActionPreference = 'Stop'
 $aq = Join-Path $PSScriptRoot 'agentq.ps1'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("agentq-test-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
+# NO_FETCH (2026-12-02): bookkeeping-only suite - never asserts the per-lease `git fetch origin`. Same
+# opt-out `test-slot-budget.ps1` sets; production keeps the fetch.
+$env:AGENTQ_NO_FETCH = '1'
 $env:AGENTQ_NO_SIGNAL = '1'
 # These cases assert the queue's order, whatever the machine load is; admission by load has its own suite.
 $env:AGENTQ_NO_ADMISSION = '1'
