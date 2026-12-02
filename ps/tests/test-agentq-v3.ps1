@@ -29,7 +29,11 @@ function Start-Run([string]$dir, [string]$purpose, [string]$lane, [string]$body,
   $a = @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', $purpose, '-Lane', $lane, '-Priority', "$prio", '-MinFreeGB', '0', '-TimeoutMin', '3', '--', 'pwsh', '-NoProfile', '-Command', $body)
   Start-Process pwsh -ArgumentList $a -WorkingDirectory $dir -PassThru -WindowStyle Hidden
 }
-function Wait-For([scriptblock]$cond, [int]$sec = 30) { $t = 0; while ($t -lt ($sec * 4) -and -not (& $cond)) { Start-Sleep -Milliseconds 250; $t++ }; & $cond }
+# The default poll budget is 90 s, not 30 s (2026-12-02): every condition here waits for a CHILD `agentq run`
+# to reach a state, and on a loaded machine (the gate runs 58 suites at -Parallel 4 beside ~130-215 other
+# pwsh processes) a single pwsh startup alone can exceed 30 s. The bound is a tolerance, not an assertion of
+# speed - a caller that DOES assert speed still passes an explicit -sec.
+function Wait-For([scriptblock]$cond, [int]$sec = 90) { $t = 0; while ($t -lt ($sec * 4) -and -not (& $cond)) { Start-Sleep -Milliseconds 250; $t++ }; & $cond }
 # Wait until a ticket for $Purpose exists in the machine queue AND is NOT held (i.e. it is genuinely
 # WAITING). A plain "the ticket exists" wait is a race: the ticket can appear after the holder has
 # already released, and the scheduler then admits the wrong waiter (measured 2026-11-29). Returns
