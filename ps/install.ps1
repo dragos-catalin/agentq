@@ -62,6 +62,14 @@ $map = [ordered]@{
   # stub functions (Test-FormatterConfigured -> $false) and the rule was inert in production while its
   # suite was green in the checkout - "configured" is not "installed".
   'hooks\lib\FormatterConfig.ps1' = 'hooks\lib\FormatterConfig.ps1'
+  # 2026-12-03: the owner command-ticket - the ONLY override for a HARD destructive command
+  # (object-storage delete / destructive SQL / force-push). guard-tooluse.ps1 dot-sources the lib
+  # (with a fail-closed stub, so a missing lib keeps the hard block); the minting tool is owner-only;
+  # the suite proves the no-ticket block still holds. Paired with the run-all.ps1 entry in the same
+  # slice - 'install wiring' pins the two.
+  'hooks\lib\CommandTicket.ps1' = 'hooks\lib\CommandTicket.ps1'
+  'hooks\command-ticket.ps1' = 'hooks\command-ticket.ps1'
+  'tests\test-command-ticket.ps1' = 'hooks\test-command-ticket.ps1'
   # 2026-11-25: the other half of the rule - a file CREATED into a repo that owns formatter settings is
   # formatted FOR the agent (PostToolUse), instead of the agent being refused later.
   'hooks\post-create-format.ps1' = 'hooks\post-create-format.ps1'
