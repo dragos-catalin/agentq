@@ -260,6 +260,22 @@ function To-UtcInstant($value) {
     return $null
 }
 
+# A journal line carries only the fields ITS OWN event kind has. `session-unstable`, `mark`, `note`,
+# `burst`, `slot-fair-share` and dozens of other events have no `repo` - only the work events do - so
+# reading `.repo` as a property is correct only on a line that has it. Under Set-StrictMode (agentq.ps1
+# sets it and `& $tool` inherits it) a MISSING property is a THROW, not $null, so the FIRST repo-less
+# line killed the tick: measured 2026-12-02 on the ws-agentq pool VM, where agentq writes
+# `session-unstable` (no agent host in the ancestor chain) into the same journal the tick reads, and
+# `agentq prewarm -Ws ...` died with "The property 'repo' cannot be found on this object" instead of
+# warming anything. Every OPTIONAL journal field is read through here: it answers $null for an absent
+# property on any JSON shape, so a new event kind can never take the tick down.
+function Field($e, [string]$name) {
+    if ($null -eq $e) { return $null }
+    $prop = $e.PSObject.Properties[$name]
+    if ($prop) { return $prop.Value }
+    return $null
+}
+
 # An unattended tick has no terminal, so -Log is where a quiet no-op becomes visible. The file is
 # trimmed rather than left to grow: a tick every 20 minutes is 26,000 lines a year, and the useful
 # part of that record is the end of it.
@@ -353,7 +369,7 @@ if ($Report) {
     if (-not "$line".Trim()) { continue }
     try { $e = $line | ConvertFrom-Json } catch { continue }
     if ("$($e.event)" -ne 'cloud-queued') { continue }
-    $r = "$($e.repo)"
+    $r = "$(Field $e 'repo')"
     if (-not $r) { continue }
     $ts = To-UtcInstant $e.ts
     if (-not $ts) { continue }
@@ -430,7 +446,7 @@ if ($All -and -not $Ws) {
       if (-not "$line".Trim()) { continue }
       try { $e = $line | ConvertFrom-Json } catch { continue }
       $ts = To-UtcInstant $e.ts
-      $r = "$($e.repo)"
+      $r = "$(Field $e 'repo')"
       if (-not $ts -or -not $r) { continue }
       if (-not $lastAt.ContainsKey($r) -or $ts -gt $lastAt[$r]) { $lastAt[$r] = $ts }
     }
@@ -575,7 +591,7 @@ foreach ($line in Read-Lines $journal $MaxJournalLines) {
     try { $e = $line | ConvertFrom-Json } catch { continue }
     $ts = To-UtcInstant $e.ts
     if (-not $ts -or $ts -lt $since) { continue }
-    if ($served -contains "$($e.repo)") { $active++; if (-not $newest -or $ts -gt $newest) { $newest = $ts } }
+    if ($served -contains "$(Field $e 'repo')") { $active++; if (-not $newest -or $ts -gt $newest) { $newest = $ts } }
 }
 if ($active -eq 0) {
   Say "no $($served -join '/') activity in the last ${ActivityMin} min$ext (last $MaxJournalLines journal lines); nothing to warm for"

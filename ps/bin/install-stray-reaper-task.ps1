@@ -23,7 +23,7 @@ $ErrorActionPreference = 'Stop'
 
 $reaper = Join-Path $env:USERPROFILE '.copilot\bin\stray-reaper.ps1'
 $helper = Join-Path $env:USERPROFILE '.copilot\bin\scratch-dir.ps1'
-$vbs = 'E:\gh\vmui\scripts\hidden-run.vbs'
+$vbs = @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
 if (-not $pwsh) { $pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe' }
 
