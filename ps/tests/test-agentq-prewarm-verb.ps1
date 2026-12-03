@@ -369,6 +369,18 @@ $r = Invoke-JobsSurface $jobsScript @('list')
 Check 'a local-only registry costs no cloud call' (-not (Contains $script:Calls 'describe')) "calls=$($script:Calls)"
 Check 'a local-only registry gets no hint' (-not (Contains $r.Out 'SUSPENDED')) "out=$($r.Out)"
 
+# 10. A repo-less journal line must not break the tick (2026-12-02). The journal carries dozens of
+#     event kinds with no `repo` (`session-unstable`, `mark`, `note`, `burst`), and under Set-StrictMode
+#     reading a missing property THROWS - so on a box with no agent host (the pool VM) agentq writes
+#     `session-unstable` and `agentq prewarm` died with "The property 'repo' cannot be found on this
+#     object" instead of warming. This is the exact shape agentq writes: no `repo`, no `ws`. Without the
+#     Field() reader the repo-less line throws and this check fails.
+Reset-State
+Active
+Add-Content -LiteralPath (Join-Path $coord 'journal.jsonl') -Value (@{ ts = [DateTime]::UtcNow.ToString('o'); event = 'session-unstable'; resource = 'session:x'; session = 'x'; reason = 'no agent host found in the ancestor chain' } | ConvertTo-Json -Compress) -Encoding utf8
+$r = Invoke-Agentq @('prewarm', '-Ws', 'vitals-win')
+Check '10 a repo-less journal line does not break the tick' (($r.Exit -eq 0) -and ((Resumes 'ws-vitals-win') -eq 1)) "exit=$($r.Exit); out=$($r.Out)"
+
 # One temp root per run (config, fake gcloud, fake repos, call log) and this suite runs inside EVERY land
 # gate and EVERY agentq install gate: measured 2026-11-26, that left 1 115 empty `prewarm-verb-test-*`
 # directories in %TEMP% in 48 h. Whoever runs the suite owns cleaning it up - the stray-reaper should not

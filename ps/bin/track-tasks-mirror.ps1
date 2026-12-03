@@ -71,7 +71,7 @@ if ($Register -or $Unregister) {
     # (WScript.Shell.Run with window style 0) - the same wrapper agentq-sync / git-autosync /
     # shared-clone-janitor use. -WorkingDirectory pins the repo root so `agentq commit` resolves
     # `.agentq/state.json` against THIS checkout, not the task's default CWD (%SystemRoot%\System32).
-    $hidden = 'E:\gh\vmui\scripts\hidden-run.vbs'
+    $hidden = @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (Test-Path -LiteralPath $hidden) {
         $action = New-ScheduledTaskAction -Execute 'wscript.exe' `
             -Argument ('"{0}" "{1}" -NoProfile -ExecutionPolicy Bypass -File "{2}"' -f $hidden, (Join-Path $PSHOME 'pwsh.exe'), $self) `

@@ -480,7 +480,7 @@ if ($Status) {
   exit 0
 }
 if ($Install) {
-  $vbs = 'E:\gh\vmui\scripts\hidden-run.vbs'
+  $vbs = @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
   if (-not (Test-Path $vbs)) { throw "missing $vbs (hidden launcher; a bare pwsh task flashes a console)" }
   $pwsh = (Get-Command pwsh).Source
   # Replace whichever model is live, including a -Loop started OUTSIDE the task: an old -Loop keeps the

@@ -71,7 +71,7 @@ WHAT ONE PASS DOES, per repo whose config marks it `sharedCloneMode=refuse` and 
   on the same tick git-autosync uses — 15 min since 2026-11-30 (it was 2 min when this header was first
   written), one pass per tick, hidden launcher, IgnoreNew, a 30-minute cap so a wedged pass cannot block
   every later tick — register it the way `git-autosync.ps1 -Install` registers its own task:
-    $vbs  = 'E:\gh\vmui\scripts\hidden-run.vbs'; $pwsh = (Get-Command pwsh).Source    # optional hidden launch
+    $vbs = @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; $pwsh = (Get-Command pwsh).Source    # optional hidden launch
     $act  = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`" `"$pwsh`" -NoProfile -ExecutionPolicy Bypass -File `"<this script>`" -Apply"
     $trg  = @((New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
               (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 15)))
