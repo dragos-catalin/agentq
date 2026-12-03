@@ -59,6 +59,31 @@ if (-not $gateList.Count) {
 "AGENTQ-POOL-SUITES: gateSuites.$RepoKey = $($gateList.Count) suites: $($gateList -join ', ')"
 if ($List) { exit 0 }
 
+# ---- the ledger engine the tracking suites consume (@codwen/standard) -----------------------------
+# FOUR suites in this list (tracker lint, tracker schema, trackers, install) run tools that REUSE the
+# @codwen/standard ledger engine (readLedger/fold) instead of re-implementing it: tracker-lint.mjs,
+# validate-registry.mjs and track.mjs resolve it, and install.ps1 refuses to install unless every
+# installed tool IMPORTS. A developer checkout finds the sibling E:\gh\standard; a pool checkout is
+# shipped ALONE and a fresh VM has neither the sibling nor a global install, so those four suites
+# failed for a missing DEPENDENCY (measured 2026-12-02, ws-agentq: 'tracker-lint: cannot resolve the
+# @codwen/standard ledger engine'). Provision it ONCE per VM and point the tools at it through
+# CODWEN_STANDARD - a seam the tool ALREADY reads (its first candidate). This is environment
+# preparation, NOT a gate relaxation: every suite still runs and still asserts. A provisioning failure
+# is LOUD (exit 2), so the gate can never pass by quietly skipping a suite it could not run.
+$stdPrefix = Join-Path $HOME '.codwen-standard'
+$stdRoot = Join-Path $stdPrefix 'node_modules\@codwen\standard'
+$stdEngine = Join-Path $stdRoot 'src\ledger.mjs'
+if (-not (Test-Path -LiteralPath $stdEngine)) {
+    "AGENTQ-POOL-SUITES: @codwen/standard (the ledger engine 4 suites consume) is absent - provisioning it into $stdPrefix ..."
+    New-Item -ItemType Directory -Force -Path $stdPrefix | Out-Null
+    $npm = (Get-Command npm -ErrorAction SilentlyContinue).Source
+    if (-not $npm) { "AGENTQ-POOL-SUITES: npm is not on PATH - cannot provision @codwen/standard, and tracker lint / tracker schema / trackers / install cannot pass without it. Refusing to run a gate that must fail."; exit 2 }
+    & $npm install --prefix $stdPrefix --no-save --no-audit --no-fund --loglevel=error '@codwen/standard' 2>&1 | ForEach-Object { "AGENTQ-POOL-SUITES: npm $_" }
+    if (-not (Test-Path -LiteralPath $stdEngine)) { "AGENTQ-POOL-SUITES: @codwen/standard installed no engine at $stdEngine - refusing (tracker lint / tracker schema / trackers / install cannot pass)."; exit 2 }
+}
+$env:CODWEN_STANDARD = $stdRoot
+"AGENTQ-POOL-SUITES: CODWEN_STANDARD=$stdRoot (ledger engine present)"
+
 $runAll = Join-Path $root 'ps/tests/run-all.ps1'
 if (-not (Test-Path -LiteralPath $runAll)) { "AGENTQ-POOL-SUITES: no $runAll - refusing."; exit 2 }
 # -LogDir: run-all.ps1 writes one FULL log per suite under this dir. Without it they go to a

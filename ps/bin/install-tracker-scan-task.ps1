@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $runner = Join-Path $env:USERPROFILE '.copilot\bin\tracker-scan-task.ps1'
-$vbs = 'E:\gh\vmui\scripts\hidden-run.vbs'
+$vbs = @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
 if (-not $pwsh) { $pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe' }
 $taskName = 'codai-tracker-scan'
