@@ -2906,6 +2906,12 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   # '(^|,)build:'`). Without a repo name (or without agentq) the old path is used unchanged.
   $agentqExe = Join-Path $PSScriptRoot 'agentq.ps1'
   $prevHeld = $env:AGENTQ_HELD
+  # A gate CHILD must not inherit the caller's fair-share override (measured 2026-12-02). With
+  # AGENTQ_NO_FAIRSHARE=1 the gate's own `land precheck` suite admits its inner land immediately, so no
+  # `land-share-admitted` event is ever journaled and two of its assertions fail - the catch-22 that made
+  # a GREEN topic unable to land for hours. The override is the CALLER's business, never the gate's.
+  $prevNoFairshare = $env:AGENTQ_NO_FAIRSHARE
+  Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue
   $viaVerify = [bool]($repoName -and (Test-Path $agentqExe))
   if ($viaVerify) { $env:AGENTQ_HELD = (@($prevHeld, "build:$repoName") | Where-Object { $_ }) -join ',' }
   try {
@@ -2920,6 +2926,7 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   } finally {
     if ($prevHeld) { $env:AGENTQ_HELD = $prevHeld } else { Remove-Item Env:AGENTQ_HELD -ErrorAction SilentlyContinue }
     if ($prevWhere) { $env:AGENTQ_WHERE = $prevWhere } else { Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue }
+    if ($prevNoFairshare) { $env:AGENTQ_NO_FAIRSHARE = $prevNoFairshare } else { Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue }
   }
   $script:GateExit = [int]$LASTEXITCODE
   $script:GateSec = [int][math]::Round($sw.Elapsed.TotalSeconds)
