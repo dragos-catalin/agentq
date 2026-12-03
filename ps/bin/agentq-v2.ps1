@@ -2500,6 +2500,17 @@ function Get-LandWaitMin {
   if ($c -and $c.ContainsKey('landWaitMin') -and [int]$c['landWaitMin'] -gt 0) { return [int]$c['landWaitMin'] }
   360
 }
+# How long a LAND waits for the per-repo `land` slot before giving up (exit 3). The bound used to be a
+# literal 10 minutes, which lost the race whenever a sibling chat of the same window held the slot:
+# measured 2026-12-03 a MUX-0024 flip waited exactly 10 min for slot:brivio:land, exited 3 with "no free
+# land slot in brivio", and the ticket went to the next waiter. A land is already bounded end-to-end by
+# landWaitMin (the ticket) and landMergeWaitMin (the merge mutex), so this bound only has to outlast a
+# neighbour's hold. Config `landSlotWaitMin` (default 30); an explicit value <= 0 falls back to 30.
+function Get-LandSlotWaitMin {
+  $c = Get-Config
+  if ($c -and $c.ContainsKey('landSlotWaitMin') -and [int]$c['landSlotWaitMin'] -gt 0) { return [int]$c['landSlotWaitMin'] }
+  30
+}
 # ---- land batching (ADR 0003 W2-5) ----------------------------------------------------------------
 # Opt-in per repo (config landBatch { repo: true }; defaults codai + brivio; AGENTQ_LAND_BATCH=0 off).
 # The land holder absorbs up to landBatchMax-1 waiting land tickets for the same -Onto and the same
@@ -3283,6 +3294,25 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       if ($moved) {
         if ($branchNow) { & git -C $sp checkout -q $branchNow 2>$null } else { & git -C $sp checkout -q --detach $head 2>$null }
         if ($LASTEXITCODE -or "$(& git -C $sp rev-parse HEAD 2>$null)".Trim() -ne $head) {
+          # The usual cause is the gate's OWN ledger row (2026-12-03). The cloud runner appends one row to
+          # the repo's run journal after the run; that file is tracked, so the checkout above refuses to
+          # discard the modification. A bare "could not put the slot back" reads as a broken slot, and the
+          # row is the one artefact of the gate nobody can reproduce afterwards - so name the file, say why
+          # it cannot ride into THIS land, and journal it under its own event.
+          # Why it cannot ride: the land publishes exactly the tree the gate judged (that is what makes
+          # Set-GreenTree sound). Adding the row changes that tree, and the gate would then have to judge
+          # the row-bearing tree - whose own run appends one more row. The ledger is therefore always
+          # exactly one gate row behind, by construction, and the fix is to fold the row into a later
+          # docs-only commit, not to publish an ungated tree.
+          $jRow = ''
+          foreach ($jc in @((Join-Path $sp 'docs/RUNS.md'), (Join-Path $sp 'RUNS.md'))) {
+            if (-not (Test-Path -LiteralPath $jc)) { continue }
+            if (@(& git -C $sp status --porcelain -- $jc 2>$null | Where-Object { $_ }).Count) { $jRow = $jc; break }
+          }
+          if ($jRow) {
+            Write-Journal @{ event = 'land-pregate-journal-row-stranded'; resource = $res; branch = $Branch; slot = "$(P $slot 'slot')"; file = $jRow; reason = 'the gate appended its own ledger row; it cannot ride into the published tree because the land publishes exactly the tree the gate judged'; repo = $repo.Name }
+            [Console]::Error.WriteLine("land: the gate wrote its OWN ledger row to '$jRow' in $sp and left it uncommitted - that is also why the slot could not be put back. It cannot ride into THIS land by design: the land publishes exactly the tree the gate judged, and adding the row would change that tree. Fold it into your branch as a docs-only commit in a later land if you want it in the ledger; the journal file is the only thing that changed.")
+          }
           Write-Journal @{ event = 'land-pregate-restore-failed'; resource = $res; branch = $Branch; sha = $head; reason = "slot $sp was left on the pre-gate commit"; repo = $repo.Name }
           [Console]::Error.WriteLine("land: WARNING could not put $sp back on $(if ($branchNow) { $branchNow } else { $head }). Run: git -C `"$sp`" checkout $(if ($branchNow) { $branchNow } else { "--detach $head" })")
         }
@@ -4188,7 +4218,7 @@ function Invoke-Land {
       Write-Journal @{ event = 'land-merge-enter'; resource = $res; branch = $Onto; ticket = $t.id; repo = $repo.Name }
     }
     if ($hbTicket) { Stop-Job $hbTicket -ErrorAction SilentlyContinue; Remove-Job $hbTicket -Force -ErrorAction SilentlyContinue; $hbTicket = $null }
-    $lease = New-Lease $repo 'land' 'land' $why '' $PID 10 $false
+    $lease = New-Lease $repo 'land' 'land' $why '' $PID (Get-LandSlotWaitMin) $false
     $hb = Start-ThreadJob -ArgumentList (, @("$($t.file).hb", "$($lease.file).hb")) -ScriptBlock { param($fs) while ($true) { foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; Start-Sleep -Seconds 20 } }
     $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $res) | Where-Object { $_ }) -join ','
     $wt = $lease.path
