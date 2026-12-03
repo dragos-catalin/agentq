@@ -13,8 +13,15 @@ WHAT TRAVELS (git delta, never the whole tree)
   base  = HEAD of the local repo. The workspace publishes the shas it has (ws/<ws>/repos/<repo>.json);
           the newest one that is an ancestor of HEAD is the bundle prerequisite, so only the commits it
           lacks travel (`git bundle create <id> <known>..HEAD`). No usable known sha -> full HEAD bundle.
+          That claim is a CACHE, never data: a workspace recreated, rebaked or reset keeps a checkout with
+          FEWER commits than the claim still names, so the thin bundle cannot apply and the runner dies in
+          its sync step with "Repository lacks these prerequisite commits: <sha>". -FullBundle ignores the
+          claim and ships the whole history - the manual remedy, and what the automatic retry below uses.
   patch = working tree vs HEAD, untracked included, built in a TEMP index (GIT_INDEX_FILE) so the
           shared index is never touched: read-tree HEAD; add -A; diff --cached --binary HEAD.
+RETRY The unusable-base failure is recovered from, not reported: the claim loses the one sha this run
+  proved unapplicable and the job is re-submitted ONCE with a FULL bundle (see the RETRY note at the
+  failure path). -FullBundle asks for the same thing up front, without spending the failed attempt.
 FLOW  resume VM if SUSPENDED/TERMINATED -> upload bundle/patch -> queue spec (written LAST) ->
   stream jobs/<id>/log -> result.json -> exit with the remote exit code.
   With -AsyncResume (cloudAsyncResume) the wake is FILED without waiting and the bundle/patch/upload
@@ -65,6 +72,9 @@ $Status = $false; $Suspend = $false; $Json = $false; $Project = $null; $Zone = $
 # (workspace unavailable), the same contract the submit path already uses.
 $Prewake = $false; $PrewakeWaitSec = 300
 $StaleClaimMin = 3; $NoHeal = $false
+# Ship the whole history and ignore ws/<ws>/repos/<repo>.json (see WHAT TRAVELS): the manual remedy for a
+# claim that names commits the workspace no longer holds, and what the automatic retry re-invokes with.
+$FullBundle = $false
 # The first heal wait when THIS run performed the wake (see the HEAL note in the header). Only the base
 # of the doubling changes, so the attempts still pace 30 s, 1 min, 2 min instead of 3, 6, 12 min.
 $WakeFirstHealMin = 0.5
@@ -84,6 +94,7 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
   switch ($n) {
     'ws' { $Ws = & $val } 'purpose' { $Purpose = & $val } 'lane' { $Lane = (& $val).ToLowerInvariant() }
     'timeoutmin' { $TimeoutMin = [int](& $val) } 'repo' { $RepoArg = & $val } 'nopatch' { $NoPatch = $true }
+    'fullbundle' { $FullBundle = $true }
     'noinstall' { $NoInstall = $true } 'status' { $Status = $true } 'suspend' { $Suspend = $true } 'json' { $Json = $true }
     'prewake' { $Prewake = $true } 'prewakewaitsec' { $PrewakeWaitSec = [int](& $val) }
     'staleclaimmin' { $StaleClaimMin = [int](& $val) } 'noheal' { $NoHeal = $true }
@@ -684,6 +695,49 @@ function Get-PatchDecision {
   return @{ build = $true; reason = 'dirty-tree' }
 }
 
+function Test-StaleBundleBase {
+  # Pure: does this FAILED run prove the workspace advertised a bundle base it could not apply?
+  # True only when a THIN bundle was sent (a full one has no base to blame), the run actually FAILED, this
+  # run did not already force a full bundle - that is what bounds the retry to ONE attempt - and the log
+  # carries the runner's own words. Those strings are the runner's (`git fetch` stderr and its own
+  # sentence), not a paraphrase: a match means the sync step really refused the bundle. A command's failure
+  # cannot produce them, because the sync step runs BEFORE the command ever starts.
+  param([int]$ExitCode, [string]$Log, [bool]$HadThinBundle, [bool]$AlreadyFull = $false)
+  if ($AlreadyFull) { return $false }
+  if ($ExitCode -eq 0) { return $false }
+  if (-not $HadThinBundle) { return $false }
+  $t = "$Log"
+  return ($t.Contains('lacks these prerequisite commits') -or $t.Contains('bundle fetch failed'))
+}
+
+function Repair-StaleBundleClaim {
+  # Best effort, NEVER fatal. Drop ONE sha from the workspace's bundle-base claim - the one this run just
+  # proved unapplicable - so the next client of this repo does not pick it and pay the same failed job.
+  # The object is re-read immediately before the write to shrink the window against the runner's own
+  # publishKnown (which writes the same object after every job). Losing that race can only resurrect an
+  # older sha, and a SHORTER claim can only ever make a client ship a BIGGER bundle, so this cannot turn a
+  # working job into a failing one - the same direction the runner's own healKnownClaims relies on.
+  param([string]$Ws, [string]$Repo, [string]$Bucket, [string]$BadSha)
+  try {
+    if (-not $BadSha) { return $false }
+    $name = "ws/$Ws/repos/$Repo.json"
+    $raw = Read-Gcs "$Bucket/$name"
+    if (-not $raw) { return $false }
+    $doc = $raw | ConvertFrom-Json
+    if (-not $doc.PSObject.Properties['shas']) { return $false }
+    $shas = @($doc.shas)
+    if ($shas -notcontains $BadSha) { return $false }
+    $keep = @($shas | Where-Object { "$_" -ne $BadSha })
+    $host0 = ''
+    if ($doc.PSObject.Properties['host']) { $host0 = "$($doc.host)" }
+    $body = @{ repo = $Repo; shas = $keep; at = [DateTime]::UtcNow.ToString('o'); host = $host0; dropped = $BadSha } | ConvertTo-Json -Compress
+    $f = Join-Path ([IO.Path]::GetTempPath()) ("agentq-claim-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
+    [IO.File]::WriteAllText($f, $body, (New-Object System.Text.UTF8Encoding($false)))
+    try { Write-Obj $name $f 'application/json' } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }
+    return $true
+  } catch { return $false }
+}
+
 # ---- repo + delta ---------------------------------------------------------------------------
 $repoDir = if ($RepoArg) { $RepoArg } else { (Get-Location).Path }
 $top = (& git -C $repoDir rev-parse --show-toplevel 2>$null); if (-not $top) { [Console]::Error.WriteLine("agentq-cloud: $repoDir is not a git repo"); exit 2 }
@@ -718,8 +772,13 @@ try {
   elseif ($st -eq 'SUSPENDING') { Out-Line "[agentq-cloud] $Vm is SUSPENDING; will resume when it settles" }
 
   # 2. bundle: newest known sha that is an ancestor of HEAD
-  $known = @(); $kj = Read-Gcs "$Bucket/ws/$Ws/repos/$repoName.json"
-  if ($kj) { try { $known = @(($kj | ConvertFrom-Json).shas) } catch {} }
+  $known = @()
+  if ($FullBundle) {
+    Out-Line "[agentq-cloud] -FullBundle: ignoring the workspace's advertised shas, sending the whole history"
+  } else {
+    $kj = Read-Gcs "$Bucket/ws/$Ws/repos/$repoName.json"
+    if ($kj) { try { $known = @(($kj | ConvertFrom-Json).shas) } catch {} }
+  }
   $base = $null
   foreach ($k in $known) { & git -C $top merge-base --is-ancestor $k $head 2>$null; if ($LASTEXITCODE -eq 0) { $base = $k; break } }
   $hasBundle = $base -ne $head
@@ -907,6 +966,25 @@ try {
       $ev = Save-CloudEvidence -RepoDir $top -JobId $id -Log $logTxt -ExitCode 3 -TotalSec (($end - $t0).TotalSeconds) -Purpose $Purpose -Lane $Lane -Region "$Vm, $Project $Zone" -Command $cmd
       Out-Line ("[agentq-cloud] evidence {0} ({1} bytes) -> {2}" -f $ev.logRelative, $ev.logBytes, $(if ($ev.journalAdded) { "$($ev.journalPath) (row appended)" } else { $ev.journalSkipped }))
     } catch { [Console]::Error.WriteLine("agentq-cloud: evidence not written ($($_.Exception.Message))") }
+    # RETIRE the queue entry (2026-12-03). The runner deletes a spec the instant it CLAIMS it, so an
+    # unclaimed entry survives indefinitely: the next VM to boot picks it up and runs a job whose client
+    # has already given up - on a stale sha, and contradicting the "no result" row this client just wrote
+    # into the repo's ledger (measured: job 20261126-081241-fda408 was left exactly like this, and its
+    # absence from the bucket is indistinguishable from a job that never existed).
+    # MARKING, not deleting: an object delete is irreversible, this is a shared bucket, and the runner
+    # already has the delete-on-claim path that retires the entry. A failure here must never mask the
+    # real one, so it is reported and swallowed.
+    try {
+      if (Test-Path -LiteralPath $sf) {
+        $marked = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+        $marked | Add-Member -NotePropertyName 'abandonedAt' -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+        $mf = Join-Path $tmp 'spec-abandoned.json'
+        [IO.File]::WriteAllText($mf, ($marked | ConvertTo-Json -Compress), (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
+        Write-Obj "ws/$Ws/queue/$id.json" $mf 'application/json'
+        Write-Journal @{ event = 'cloud-abandoned'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; reason = 'the client gave up before any runner claimed it; the spec is marked so a later runner retires it without running it' }
+        Out-Line "[agentq-cloud] marked $id abandoned in the queue - a later runner retires it without running it"
+      }
+    } catch { [Console]::Error.WriteLine("agentq-cloud: could not mark $id abandoned ($($_.Exception.Message))") }
     [Console]::Error.WriteLine("agentq-cloud: no result for $id within $($TimeoutMin + 15) min (log: $Bucket/jobs/$id/log)"); exit 3
   }
   $claimRef = if ($claimedAt) { $claimedAt } else { $end }
@@ -931,6 +1009,23 @@ try {
     Out-Line ("[agentq-cloud] evidence {0} ({1} bytes) -> {2}" -f $ev.logRelative, $ev.logBytes, $(if ($ev.journalAdded) { "$($ev.journalPath) (row appended)" } else { $ev.journalSkipped }))
     if ($ev.runsIgnored) { Out-Line "[agentq-cloud] $($ev.logRelative) is gitignored - the log stays local (no .gitignore edit made)" }
   } catch { [Console]::Error.WriteLine("agentq-cloud: evidence not written ($($_.Exception.Message))") }
+  # RETRY: a run whose bundle the workspace could not apply is re-submitted ONCE with a FULL bundle. The
+  # claim the base came from is a cache (see WHAT TRAVELS), and re-sending the same thin bundle would die
+  # identically - the runner's own message says so ("the client re-sends a full bundle on retry"), and
+  # nothing implemented it, so every such job cost a full round trip and reported a bare exit 1.
+  # BOUNDED BY CONSTRUCTION: the retry passes -FullBundle, and a -FullBundle run never enters this branch
+  # (Test-StaleBundleBase refuses on AlreadyFull), so at most ONE extra job is ever added, and only for the
+  # failure this exists to fix. The failed attempt keeps its own journal row and its own evidence row: it
+  # really ran, and hiding it would be the kind of silence that costs a later reader an hour.
+  if (Test-StaleBundleBase -ExitCode ([int]$result.exit) -Log $logTxt -HadThinBundle ([bool]($hasBundle -and $base)) -AlreadyFull $FullBundle) {
+    Out-Line ("[agentq-cloud] the workspace advertised $($base.Substring(0,9)) but could not apply the thin bundle - re-submitting ONCE with a full bundle")
+    Write-Journal @{ event = 'cloud-fullbundle-retry'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; sha = $head; droppedBase = $base; retrySec = [math]::Round(([DateTime]::UtcNow - $t0).TotalSeconds, 1); reason = 'the workspace advertised a bundle base it could not apply; retrying with a full bundle' }
+    # Repair the cache first, best effort, so the NEXT client of this repo does not pay the same failed job.
+    $repaired = Repair-StaleBundleClaim -Ws $Ws -Repo $repoName -Bucket $Bucket -BadSha $base
+    Out-Line ("[agentq-cloud] claim dropped $($base.Substring(0,9)): $repaired")
+    & pwsh -NoProfile -File $PSCommandPath @argv '-FullBundle' '--' @Rest
+    exit $LASTEXITCODE
+  }
   exit ([int]$result.exit)
 } catch {
   $ErrorActionPreference = $prevEap

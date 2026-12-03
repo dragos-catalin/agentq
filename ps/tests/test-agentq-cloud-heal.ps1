@@ -22,7 +22,7 @@ function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
 # ---- the policy helpers, straight out of the production file --------------------------------------
 $tok = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tok, [ref]$errs)
-$fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match '(?i)CloudHeal|HealBackoff|HealFirstInterval|CloudPeerBusy' }, $true))
+$fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match '(?i)CloudHeal|HealBackoff|HealFirstInterval|CloudPeerBusy|StaleBundle' }, $true))
 Check 'the heal-policy helpers are defined in agentq-cloud.ps1' ($fns.Count -ge 3) "found $($fns.Count) in $Source"
 if ($fns.Count) { . ([scriptblock]::Create((($fns | ForEach-Object { $_.Extent.Text }) -join "`n"))) }
 if (-not (Get-Command Get-CloudHealDecision -ErrorAction SilentlyContinue)) {
@@ -126,5 +126,30 @@ Check '(AL-244) a HEALTHY claim makes it write nothing (the zero-write guard)' (
 Check '(AL-244) it rewrites the claim with only the provable shas' ($runnerSrc.Contains('shas: present')) 'no rewrite'
 Check '(AL-244) it is actually CALLED in the run (not orphaned)' ($runnerSrc.Contains('await healKnownClaims()')) 'never called'
 Check '(AL-244) it heals the ws/<ws>/repos/ claim path the client reads' ($runnerSrc.Contains('ws/${cfg.ws}/repos/')) 'wrong path'
+
+# ---- the full-bundle RETRY (the other half of AL-244): the client's own recovery --------------------
+# The runner-side heal above repairs the claim at startup, but it cannot help the client that is ALREADY
+# holding a stale claim: that client picks an unusable base, the runner dies in its sync step with
+# "Repository lacks these prerequisite commits", and the runner's own message promises a remedy nobody
+# implemented ("the client re-sends a full bundle on retry"). Measured 2026-12-03: every frontier-kit
+# cloud run died this way in ~4 s on every attempt. The client now repairs the claim AND re-submits once
+# with -FullBundle. The detector is pure, so it is DRIVEN here rather than merely pinned by text - the
+# opposite of the AL-244 block, which had to be text because the runner module is not importable.
+Check '(retry) a failed run that shipped a THIN bundle is retried' ((Test-StaleBundleBase -ExitCode 1 -Log 'error: Repository lacks these prerequisite commits: 47b9f775bfd9a8e0' -HadThinBundle $true) -eq $true) 'not detected'
+Check '(retry) the runner''s own "bundle fetch failed" also triggers it' ((Test-StaleBundleBase -ExitCode 1 -Log '[devcloud] ERROR: bundle fetch failed (prerequisite missing? the client re-sends a full bundle on retry)' -HadThinBundle $true) -eq $true) 'not detected'
+Check '(retry) exit 0 is never retried' ((Test-StaleBundleBase -ExitCode 0 -Log 'lacks these prerequisite commits' -HadThinBundle $true) -eq $false) 'retried a green run'
+Check '(retry) a FULL bundle that failed is NOT retried (no base to blame)' ((Test-StaleBundleBase -ExitCode 1 -Log 'lacks these prerequisite commits' -HadThinBundle $false) -eq $false) 'retried without a base'
+Check '(retry) THE BOUND: an already-full run cannot retry again' ((Test-StaleBundleBase -ExitCode 1 -Log 'lacks these prerequisite commits' -HadThinBundle $true -AlreadyFull $true) -eq $false) 'unbounded'
+Check '(retry) an unrelated failure is left alone' ((Test-StaleBundleBase -ExitCode 1 -Log 'E   assert 0.5 != 0.125' -HadThinBundle $true) -eq $false) 'retried a real failure'
+Check '(retry) a missing log is not a match' ((Test-StaleBundleBase -ExitCode 1 -Log '' -HadThinBundle $true) -eq $false) 'matched an empty log'
+# wiring, and the two properties that keep the recovery honest: it asks for the FULL bundle, and the
+# claim is repaired (removal only) so the next client does not repeat the wasted job.
+Check '(retry) the script re-invokes ITSELF with -FullBundle' ($src.Contains('$PSCommandPath @argv')) 'no re-invocation'
+Check '(retry) -FullBundle is a parsed flag, not prose' ($src.Contains('$FullBundle = $true')) 'flag not parsed'
+Check '(retry) -FullBundle skips reading the claim (a full bundle cannot have an unusable base)' ($src.Contains('ignoring the workspace')) 'claim still read'
+Check '(retry) the retry is what bounds it (Test-StaleBundleBase is asked with AlreadyFull)' ($src.Contains('AlreadyFull $FullBundle')) 'bound not wired'
+Check '(retry) the claim is repaired before the re-submission' ($src.Contains('Repair-StaleBundleClaim -Ws')) 'claim not repaired'
+Check '(retry) the repair only ever REMOVES one sha (a shorter claim is always safe)' ($src.Contains('Where-Object { "$_" -ne $BadSha }')) 'not a removal'
+Check '(retry) the repair is best effort, never fatal' ($src.Contains('} catch { return $false }')) 'not fail-safe'
 
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
