@@ -106,6 +106,10 @@ $suites = [ordered]@{
   'guard shared'   = @('-File', (Join-Path $PSScriptRoot 'test-guard-shared.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   'shared commit'  = @('-File', (Join-Path $PSScriptRoot 'test-agentq-shared-commit.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'guard cloud'    = @('-File', (Join-Path $PSScriptRoot 'test-guard-cloud.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
+  # 2026-12-03: the owner command-ticket - the ONLY override for a HARD destructive command. Its
+  # negative checks (no ticket / wrong command / expired / tampered => still hard-denied) are the
+  # point, each pinned by a mutation control. Paired with the install.ps1 map entry in this slice.
+  'command ticket' = @('-File', (Join-Path $PSScriptRoot 'test-command-ticket.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   # 2026-11-26: three guard suites were runnable by hand and by NOTHING else - no gate ever executed them,
   # so a hole in the LIVE guard could ship green. Each is registered here and in install.ps1 in the same
   # slice. 'guard forms' tests the forms people actually TYPE against the registered hook; it has caught

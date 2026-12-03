@@ -35,8 +35,25 @@ if (-not $script:FmtLibLoaded) {
   function Add-FormatterAudit { param([string]$event, [string]$repo, [string]$tool, [string]$detail) }
 }
 
+# ---- owner command-ticket (lib\CommandTicket.ps1) --------------------------------------------
+# The ONE sanctioned override for a HARD destructive command (object-storage delete, destructive
+# SQL, force-push): a valid, unexpired owner ticket whose -Match regex matches the exact command.
+# FAIL-CLOSED: with the lib unreachable the stub returns $false, so the hard block stands -- losing
+# the lib must never turn a hard block into a silent allow.
+$script:CtLibLoaded = $false
+try {
+  $ctLib = Join-Path $PSScriptRoot 'lib\CommandTicket.ps1'
+  if (Test-Path -LiteralPath $ctLib) { . $ctLib; $script:CtLibLoaded = $true }
+} catch { }
+if (-not $script:CtLibLoaded) {
+  function Test-CommandTicketCovers { param([string]$Command, [string]$Reason = '') return $false }
+}
+
 try { $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { Flush-Stderr; exit 0 }
 $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.name)"
+# Single source of truth for "this block is HARD" (no agent override). Deny-Exit and the blocked-
+# rules loop both read it; keeping one copy means a mutation to the list cannot desync the two.
+$script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete'
 # VS Code reports an exit-2 hook as "NonBlockingError" and RUNS the tool (verified 2026-09-27:
 # 21 real blocks executed; a harmless probe string with a destructive pattern ran twice). It only
 # honours a JSON PreToolUse decision on stdout with EXIT 0. So every block goes through Deny-Exit:
@@ -61,7 +78,7 @@ function Deny-Exit {
   # deploy from a DIRTY tree stays hard (owner, 2026-10-19): an image built in the shared clone ships
   # other agents' half-finished files under a tag that names content it does not contain (2026-09-22).
   # Destructive SQL and object-storage deletes stay hard too (owner, 2026-10-19): no undo.
-  $hard = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete'
+  $hard = $script:HardBlockPat
   # A raw `worktree remove` is soft, but a FORCED one follows junctions (irreversible) -> hard.
   if ($cmd -match '\bgit\b[^;|&]*\bworktree\s+remove\b[^;|&]*(--force|-f\b)') { $text += "`n'git worktree remove --force' follows Windows junctions and deletes their targets." }
   if (-not $HardBlock -and $text -notmatch $hard) {
@@ -733,9 +750,34 @@ $blocked = [ordered]@{
 
 foreach ($pat in $blocked.Keys) {
   if ($cmd -match $pat) {
-    [Console]::Error.WriteLine("BLOCKED by guard-command hook: $($blocked[$pat])")
+    $msg = $blocked[$pat]
+    $isHard = ("BLOCKED by guard-command hook: $msg") -match $script:HardBlockPat
+    # Owner command-ticket: the ONE sanctioned override, and only for a HARD rule (a soft rule is
+    # already allowed). A valid, unexpired ticket whose -Match regex matches this exact command lets
+    # it through and journals the use; absent/expired/non-matching leaves the hard block in place.
+    if ($isHard) {
+      $covered = $false
+      try { $covered = [bool](Test-CommandTicketCovers -Command $cmd -Reason $msg) } catch { $covered = $false }
+      if ($covered) {
+        try {
+          $jt = Join-Path $script:CoordG 'command-ticket-uses.jsonl'
+          [IO.File]::AppendAllText($jt, (@{ ts = (Get-Date).ToString('o'); tool = $tool; why = $msg; cmd = $cmd; session = "$($payload.session_id)" } | ConvertTo-Json -Compress) + "`n")
+        } catch { }
+        $script:RealStderr.Write("ALLOWED by owner command-ticket: $msg" + [Environment]::NewLine)
+        continue
+      }
+    }
+    [Console]::Error.WriteLine("BLOCKED by guard-command hook: $msg")
     [Console]::Error.WriteLine("Command: $cmd")
-    Signal-Blocked $blocked[$pat]
+    if ($isHard) {
+      # Owner-only: echo the exact command AND how the owner authorises it, so the block is
+      # actionable instead of a dead end. The ticket is the only override; there is no agent one.
+      $ct = Join-Path $env:USERPROFILE '.copilot\hooks\command-ticket.ps1'
+      [Console]::Error.WriteLine('OWNER-ONLY (no agent override; the owner authorises it, then the agent may run it):')
+      [Console]::Error.WriteLine("  & `"$ct`" -Issue -Hours 1 -Reason '<why>' -Match '<regex matching THIS command>'")
+      [Console]::Error.WriteLine("  then run:  $cmd")
+    }
+    Signal-Blocked $msg
     Deny-Exit
   }
 }
