@@ -261,6 +261,11 @@ $map = [ordered]@{
   # for why the registration lives in the repo: a hand-typed schtasks definition is not recoverable).
   'bin\tracker-scan-task.ps1' = 'bin\tracker-scan-task.ps1'
   'bin\install-tracker-scan-task.ps1' = 'bin\install-tracker-scan-task.ps1'
+  # 2026-12-03: the hidden launcher, shipped WITH agentq. Every scheduled-task registrar in ps\bin
+  # routes its action through wscript + hidden-run.vbs so a task never flashes a console; that file
+  # lived ONLY in another repository (E:\gh\vmui), so on any box without that checkout - the devcloud
+  # pool VM - the registrars fell back to a bare console host. `recipes` measured it (FAIL 7b, 2026-12-02).
+  'bin\hidden-run.vbs' = 'bin\hidden-run.vbs'
   # The hook itself: without this line the module and its suites install and the resume hook never does,
   # so the installed suite went red looking for a file nobody shipped (found 2026-11-28).
   'hooks\user-prompt-resume.ps1' = 'hooks\user-prompt-resume.ps1'

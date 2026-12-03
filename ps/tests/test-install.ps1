@@ -243,7 +243,12 @@ try {
   #    so the live source is provably a strict ancestor of it (the exact regression shape).
   $srcHead9 = "$(& git -C $liveSrc rev-parse HEAD 2>$null)".Trim()
   if ($srcHead9) {
-    $desc9 = "$(& git -C $liveSrc commit-tree "$srcHead9^{tree}" -p $srcHead9 -m tmp-descendant 2>$null)".Trim()
+    # -c identity ON THE COMMAND LINE: `commit-tree` needs an author and a committer, and a bare CI box
+    # or the devcloud pool VM has NO global git identity, so there it exits 128 with NO output -> $desc9
+    # came back EMPTY, the fabricated manifest named no commit, the guard could not fire, and this arm
+    # read as an INSTALLER failure instead of a refusal (measured 2026-12-02, ws-agentq: exit=1, want 2).
+    $desc9 = "$(& git -C $liveSrc -c user.name=agentq-test -c user.email=agentq-test@example.invalid commit-tree "$srcHead9^{tree}" -p $srcHead9 -m tmp-descendant 2>$null)".Trim()
+    Check '9 the fixture names a descendant commit (git identity pinned)' ([bool]$desc9) 'commit-tree produced nothing'
     [IO.File]::WriteAllText((Join-Path $dst 'bin\agentq-install.json'), (@{ src = $liveSrc; sha = $desc9; dirty = $false; at = '2026-12-01T00:00:00Z'; files = @{} } | ConvertTo-Json -Depth 4))
     $o9 = Install $liveSrc @('-SkipTests')
     Check '9 a source BEHIND the installed copy is refused (no regression)' ($script:code -eq 2 -and $o9 -match 'REFUSED.*BEHIND') "exit=$($script:code) :: $o9"

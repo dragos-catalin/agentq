@@ -293,7 +293,7 @@ function Get-RecipeTaskName([string]$name) { "agentq-recipe-$name" }
 # `wscript.exe hidden-run.vbs --wait <pwsh> ...`. The `--wait` makes LastTaskResult the runner's exit code.
 function Get-RecipeHiddenRunVbs {
   if ($env:AGENTQ_HIDDEN_RUN_VBS -and (Test-Path -LiteralPath $env:AGENTQ_HIDDEN_RUN_VBS)) { return $env:AGENTQ_HIDDEN_RUN_VBS }
-  foreach ($p in 'E:\gh\vmui\scripts\hidden-run.vbs') { if (Test-Path -LiteralPath $p) { return $p } }
+  foreach ($p in @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs')) { if ($p -and (Test-Path -LiteralPath $p)) { return $p } }
   $null
 }
 
