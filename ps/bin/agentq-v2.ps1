@@ -3289,8 +3289,18 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
     }
     Write-Output "land: pre-gate round $round - '$Gate' on $Branch rebased onto origin/$Onto @ $(Short $tip) (tree $tree) in $sp, before the land ticket"
     $script:GateExit = 1; $script:GateSec = 0
+    # Ask the cloud client to ALSO write the gate's own ledger row into the tree the caller stands in
+    # (2026-12-03). The land publishes exactly the tree the gate judged, so that row cannot be part of
+    # this land and would otherwise strand in the rented slot. Only a WORKTREE (`.git` is a FILE) is
+    # eligible: writing an uncommitted file into the SHARED CLONE is what git-autosync reclaims, and the
+    # whole point is that the agent can fold the row in with a docs-only commit from its own slot.
+    $also = ''
+    if ($cwdN -and (Test-Path -LiteralPath (Join-Path $cwdN '.git') -PathType Leaf) -and (Norm-Dir $cwdN) -ne (Norm-Dir $sp)) { $also = $cwdN }
+    $prevAlso = $env:AGENTQ_JOURNAL_ALSO
+    if ($also) { $env:AGENTQ_JOURNAL_ALSO = $also }
     try { Invoke-GateRun $sp "land pregate $Branch" $repo.Name }
     finally {
+      if ($also) { if ($prevAlso) { $env:AGENTQ_JOURNAL_ALSO = $prevAlso } else { Remove-Item Env:AGENTQ_JOURNAL_ALSO -ErrorAction SilentlyContinue } }
       if ($moved) {
         if ($branchNow) { & git -C $sp checkout -q $branchNow 2>$null } else { & git -C $sp checkout -q --detach $head 2>$null }
         if ($LASTEXITCODE -or "$(& git -C $sp rev-parse HEAD 2>$null)".Trim() -ne $head) {

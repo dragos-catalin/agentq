@@ -314,7 +314,8 @@ function Save-CloudEvidence {
     [Parameter(Mandatory = $true)][string]$RepoDir,
     [Parameter(Mandatory = $true)][string]$JobId,
     [string]$Log = '', [int]$ExitCode = 0, [double]$TotalSec = 0, [string]$Purpose = '',
-    [string]$Lane = '', [string]$Region = '', [string]$Command = '', [string]$Date = ''
+    [string]$Lane = '', [string]$Region = '', [string]$Command = '', [string]$Date = '',
+    [string]$AlsoDir = ''
   )
   if (-not (Test-Path -LiteralPath $RepoDir)) { throw "cloud evidence: $RepoDir does not exist" }
   if (-not $JobId) { throw 'cloud evidence: a job id is required' }
@@ -357,6 +358,29 @@ function Save-CloudEvidence {
   $add = Add-RunJournalRow $journal $JobId $res.journalRow
   $res.journalAdded = $add.Added
   $res.journalSkipped = $add.Reason
+  # A SECOND journal target (2026-12-03). The land's pre-gate runs the repo gate inside a slot it RENTS,
+  # and the land publishes exactly the tree the gate judged - so the gate's own row is written into the
+  # rented slot and is one land behind by construction. When the caller names its own tree here, the same
+  # row is written there too, so the agent can fold it in with a docs-only commit instead of it being
+  # stranded in a slot nobody reads. Same row text, same helper: it is the same job. Never fatal.
+  if (-not $AlsoDir) { $AlsoDir = "$env:AGENTQ_JOURNAL_ALSO" }
+  $res | Add-Member -NotePropertyName journalAlsoPath -NotePropertyValue '' -Force
+  $res | Add-Member -NotePropertyName journalAlsoAdded -NotePropertyValue $false -Force
+  $res | Add-Member -NotePropertyName journalAlsoSkipped -NotePropertyValue '' -Force
+  if ("$AlsoDir".Trim()) {
+    $aj = ''
+    foreach ($cand in @((Join-Path $AlsoDir 'docs\RUNS.md'), (Join-Path $AlsoDir 'RUNS.md'))) {
+      if (Test-Path -LiteralPath $cand) { $aj = (Resolve-Path -LiteralPath $cand).Path; break }
+    }
+    if (-not $aj) { $res.journalAlsoSkipped = "no docs\RUNS.md or RUNS.md in $AlsoDir" }
+    elseif ($aj -eq (Resolve-Path -LiteralPath $journal).Path) { $res.journalAlsoSkipped = 'the second journal target is the one already written' }
+    else {
+      $a2 = Add-RunJournalRow $aj $JobId $res.journalRow
+      $res.journalAlsoPath = $aj
+      $res.journalAlsoAdded = $a2.Added
+      $res.journalAlsoSkipped = $a2.Reason
+    }
+  }
   $res
 }
 # ---- heal policy (pure: ps/tests/test-agentq-cloud-heal.ps1 drives these directly) ----------------

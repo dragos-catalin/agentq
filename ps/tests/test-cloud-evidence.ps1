@@ -110,5 +110,23 @@ Check 'its cell count is the table''s (2 cells), not a fixed shape' ((Get-RowCel
 Check 'it is still inside that table (after the old last row), before the prose' ($idxD -gt 0 -and $linesD[$idxD - 1] -match '^\| 2026-11-24 \|' -and $linesD[$idxD + 1] -eq '' -and $linesD[$linesD.Count - 2] -eq 'Prose below the table that must survive.') "idx=$idxD"
 Check 'a value containing a pipe cannot split the row open' ($(Save-CloudEvidence -RepoDir $repoD -JobId '20261125-000000-pipe' -Log 'z' -ExitCode 0 -TotalSec 1 -Purpose 'left | right').journalRow.Contains('left \| right')) 'pipe not escaped'
 
+# ---- F: a SECOND journal target (the land pre-gate runs the gate in a slot it rents, and the land
+#         publishes exactly the tree the gate judged, so the gate's own row would strand there) --------
+$repoE = New-FakeRepo 'repo-e' 'docs\RUNS.md' @('date', 'job id', 'region', 'expected cost', 'actual', 'state', 'purpose')
+$repoF = New-FakeRepo 'repo-f' 'docs\RUNS.md' @('date', 'job id', 'region', 'expected cost', 'actual', 'state', 'purpose')
+$jobF = '20261203-112227-b2fa34'
+$rF = Save-CloudEvidence -RepoDir $repoE -JobId $jobF -Log 'gate ok' -ExitCode 0 -TotalSec 142.7 -Purpose 'land pre-gate' -Lane 'gate' -Region 'ws-frontiers' -AlsoDir $repoF
+$jE = Join-Path $repoE 'docs\RUNS.md'; $jF = Join-Path $repoF 'docs\RUNS.md'
+$linesF = Get-JournalLines $jF
+$idxF = Get-RowIndex $linesF $jobF
+$rowE = @(Get-JournalLines $jE | Where-Object { $_.Contains($jobF) })[0]
+$rowF = if ($idxF -ge 0) { $linesF[$idxF] } else { '' }
+Check '(f) the second journal target receives the row too' ($rF.journalAdded -and $rF.journalAlsoAdded -and $idxF -gt 0) "added=$($rF.journalAdded) also=$($rF.journalAlsoAdded) idx=$idxF skip=$($rF.journalAlsoSkipped)"
+Check '(f) it lands at the second repo''s own table, before its prose' ($idxF -gt 0 -and $linesF[$idxF - 1] -match '^\| 2026-11-24 \|' -and $linesF[$idxF + 1] -eq '') "idx=$idxF"
+Check '(f) both journals carry the SAME row text - one job, one row' ($rowE -and $rowF -and ($rowE -ceq $rowF)) "$rowE / $rowF"
+Check '(f) a second target that IS the first file is not written twice' ($(Save-CloudEvidence -RepoDir $repoE -JobId '20261203-000000-abcdef' -Log 'x' -ExitCode 0 -TotalSec 1 -Purpose 'p' -AlsoDir $repoE).journalAlsoSkipped -match 'already written') ''
+Check '(f) a second target with no journal is announced, never fatal' ($(Save-CloudEvidence -RepoDir $repoE -JobId '20261203-000001-abcdef' -Log 'x' -ExitCode 0 -TotalSec 1 -Purpose 'p' -AlsoDir (Join-Path $tmp 'repo-absent')).journalAlsoSkipped -match 'no docs') ''
+Check '(f) with no second target nothing is claimed' ($(Save-CloudEvidence -RepoDir $repoE -JobId '20261203-000002-abcdef' -Log 'x' -ExitCode 0 -TotalSec 1 -Purpose 'p').journalAlsoPath -eq '') ''
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL OK'; exit 0 }
