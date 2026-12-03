@@ -42,6 +42,13 @@ Objects under `jobs/` expire after 7 days (bucket lifecycle).
 
 - `id` = `yyyyMMdd-HHmmss-<6 hex>`; queue order is lexical, i.e. FIFO by submit time.
 - `repo` = name of the common git dir's parent, lowercased (same key as agentq resources).
+- `abandonedAt` is OPTIONAL, and written by the CLIENT rather than the runner. When a client gives up
+  before any runner claimed the job (no `result.json` within `timeoutSec + 15 min`) it REWRITES the queue
+  entry with this field instead of deleting it. A runner that reads a spec carrying it retires the entry
+  through the ordinary delete-on-claim path and runs NOTHING, so an abandoned job can never be picked up
+  later by another VM on a stale sha while the client's ledger already says "no result". A spec without
+  the marker is a real job; marking rather than deleting is deliberate, because the delete is
+  irreversible and this is a shared bucket.
 - `cmd` runs under `bash -lc` in the checkout with `CI=1`, `FORCE_COLOR=0`, and
   `TURBO_API/TURBO_TEAM/TURBO_TOKEN` for the devcloud turbo remote cache.
 

@@ -11,6 +11,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+// A spec the client retired before any runner claimed it (2026-12-03); see the module for why marking
+// replaced this runner's habit of simply never seeing it.
+import { isAbandonedSpec } from "./spec-marker.mjs";
 
 const MD = "http://metadata.google.internal/computeMetadata/v1";
 const isWin = process.platform === "win32";
@@ -641,6 +644,13 @@ async function main() {
         if (items.length) {
             const it = items[0];
             const raw = await gs.get(cfg.bucket, it.name).catch(() => null);
+            if (raw && isAbandonedSpec(raw)) {
+                // Retire it through the normal path (delete-on-claim, so no second runner can also take
+                // it) and run nothing: the client has already recorded this job as result-less.
+                await gs.claim(cfg.bucket, it.name, it.generation);
+                log("abandoned, retired without running", it.name);
+                continue;
+            }
             if (raw && (await gs.claim(cfg.bucket, it.name, it.generation))) {
                 const spec = JSON.parse(raw.toString());
                 log("claimed", spec.id, spec.cmd);

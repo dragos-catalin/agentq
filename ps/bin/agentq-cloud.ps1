@@ -907,6 +907,25 @@ try {
       $ev = Save-CloudEvidence -RepoDir $top -JobId $id -Log $logTxt -ExitCode 3 -TotalSec (($end - $t0).TotalSeconds) -Purpose $Purpose -Lane $Lane -Region "$Vm, $Project $Zone" -Command $cmd
       Out-Line ("[agentq-cloud] evidence {0} ({1} bytes) -> {2}" -f $ev.logRelative, $ev.logBytes, $(if ($ev.journalAdded) { "$($ev.journalPath) (row appended)" } else { $ev.journalSkipped }))
     } catch { [Console]::Error.WriteLine("agentq-cloud: evidence not written ($($_.Exception.Message))") }
+    # RETIRE the queue entry (2026-12-03). The runner deletes a spec the instant it CLAIMS it, so an
+    # unclaimed entry survives indefinitely: the next VM to boot picks it up and runs a job whose client
+    # has already given up - on a stale sha, and contradicting the "no result" row this client just wrote
+    # into the repo's ledger (measured: job 20261126-081241-fda408 was left exactly like this, and its
+    # absence from the bucket is indistinguishable from a job that never existed).
+    # MARKING, not deleting: an object delete is irreversible, this is a shared bucket, and the runner
+    # already has the delete-on-claim path that retires the entry. A failure here must never mask the
+    # real one, so it is reported and swallowed.
+    try {
+      if (Test-Path -LiteralPath $sf) {
+        $marked = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+        $marked | Add-Member -NotePropertyName 'abandonedAt' -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+        $mf = Join-Path $tmp 'spec-abandoned.json'
+        [IO.File]::WriteAllText($mf, ($marked | ConvertTo-Json -Compress), (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
+        Write-Obj "ws/$Ws/queue/$id.json" $mf 'application/json'
+        Write-Journal @{ event = 'cloud-abandoned'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; reason = 'the client gave up before any runner claimed it; the spec is marked so a later runner retires it without running it' }
+        Out-Line "[agentq-cloud] marked $id abandoned in the queue - a later runner retires it without running it"
+      }
+    } catch { [Console]::Error.WriteLine("agentq-cloud: could not mark $id abandoned ($($_.Exception.Message))") }
     [Console]::Error.WriteLine("agentq-cloud: no result for $id within $($TimeoutMin + 15) min (log: $Bucket/jobs/$id/log)"); exit 3
   }
   $claimRef = if ($claimedAt) { $claimedAt } else { $end }
