@@ -4542,6 +4542,17 @@ function Invoke-Publish {
   $remote = "$((Invoke-GitNet @('-C', $top, 'ls-remote', 'origin', "refs/heads/$topic")) -join "`n").Trim()" -split '\s+' | Select-Object -First 1
   if ($remote -ne $sha) { $out | Select-Object -Last 10 | ForEach-Object { [Console]::Error.WriteLine($_) }; throw "publish: push of $topic not verified on origin (got '$remote')" }
   Write-Output "publish: pushed origin/$topic = $(Short $sha 12)"
+  # DR3 (owner 2026-12-04): a publish FROM THE SHARED CLONE leaves its local HEAD behind origin, so the
+  # just-published files linger as "dirty" until the next 15-min autosync tick (the 2026-12-04 pile).
+  # Best-effort, detached: advance THIS clone's HEAD now. NEVER in a linked worktree (an agent's lease
+  # slot) - there the tree belongs to the agent. A clean clone is a fast no-op.
+  try {
+    $gd = (@(& git -C $top rev-parse --git-dir 2>$null) -join '')
+    if ($gd -and ($gd -notmatch 'worktrees[\\/]') -and -not $env:AGENTQ_NO_AUTOSYNC_NUDGE) {
+      $as = Join-Path $HOME '.copilot\bin\git-autosync.ps1'
+      if (Test-Path $as) { Start-Process pwsh -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $as, '-Repo', $top -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null }
+    }
+  } catch { }
   if (-not $DoLand) { Write-Output "publish: land it with: agentq land -Branch $topic -Onto $onto -Purpose `"$Purpose`""; return }
   $script:Branch = $topic; $script:Onto = $onto
   Invoke-Land
