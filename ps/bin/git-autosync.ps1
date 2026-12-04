@@ -900,7 +900,13 @@ function Sync-Repo([string]$r) {
     if ($res.kind -eq 'park' -and -not $ParkNow) {
       $full = Join-Path $r $p
       if ((Test-Path -LiteralPath $full) -and ((Get-Date) - (Get-Item -LiteralPath $full).LastWriteTime).TotalHours -lt $ParkIdleHours) { $hold += "$c [$($res.why), edited <$($ParkIdleHours)h ago]"; continue }
-      if (Test-ActiveOwner $r $p) { $hold += "$c [$($res.why), a live agent session touched it <6 h ago]"; continue }
+      # DR1 (owner 2026-12-04): a file merely TOUCHED (read) by any active session in the always-busy
+      # shared window used to hold the WHOLE repo for hours (codai: one hot file refused every 15-min
+      # pass, so the published-but-unadvanced pile grew without bound). The mtime check above is the
+      # honest "actively edited" signal, so the touch check now also needs the file MODIFIED recently -
+      # a draft left by an interrupted agent parks once its mtime ages past -ParkIdleHours. Set
+      # GIT_AUTOSYNC_LIVE_OWNER=on to restore the touch-only hold.
+      if ($env:GIT_AUTOSYNC_LIVE_OWNER -eq 'on' -and (Test-ActiveOwner $r $p)) { $hold += "$c [$($res.why), a live agent session touched it <6 h ago]"; continue }
     }
     $resolved += [pscustomobject]@{ p = $p; untracked = $isU; kind = $res.kind; why = $res.why; bytes = $res.bytes }
   }
@@ -1251,7 +1257,7 @@ if ($Superseded.Count) {
   exit $rcDrop
 }
 if ($Install) {
-  $vbs = @((Join-Path $PSScriptRoot 'hidden-run.vbs'), 'E:\gh\vmui\scripts\hidden-run.vbs') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  $vbs = 'E:\gh\vmui\scripts\hidden-run.vbs'
   if (-not (Test-Path $vbs)) { throw "missing $vbs (hidden launcher)" }
   $pwsh = (Get-Command pwsh).Source
   # Replace whichever model is live, including a loop started OUTSIDE the task: an old -Loop keeps the

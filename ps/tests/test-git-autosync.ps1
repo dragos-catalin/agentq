@@ -225,10 +225,12 @@ W "$($r.a)\t.md" "row: mine`n"; W "$($r.a)\x.txt" "mine-x`n"; git -C $r.a add -A
 git -C $r.b pull -q 2>$null; W "$($r.b)\t.md" "row: theirs`n"; git -C $r.b add -A; git -C $r.b commit -qm 'feat: L-37 thing' --date '2026-01-01T00:00:00'; git -C $r.b push -q origin main 2>$null
 Ok ((Run $r) -eq 3) '10b refused'; Ok ((git -C $r.a rev-parse HEAD) -eq $h) '10b HEAD unchanged'
 
-# 11 conflicting draft idle 2 h (> 1 h default) but a live session owns it -> held, not parked
+# 11 conflicting draft idle 2 h (> 1 h default) but a live session owns it -> held, not parked.
+# DR1 (owner 2026-12-04): the touch-only hold is now OPT-IN (in the always-busy shared window it held
+# every repo forever); this case exercises it with GIT_AUTOSYNC_LIVE_OWNER=on, 11-DR1 pins the default.
 $own = Join-Path $root 'owner-active.ps1'; [IO.File]::WriteAllText($own, 'exit 3')
 $r = Fresh; Push-B $r 'x.txt' "theirs`n"; W "$($r.a)\x.txt" "ours`n"; (Get-Item "$($r.a)\x.txt").LastWriteTime = (Get-Date).AddHours(-2); $h = git -C $r.a rev-parse HEAD
-$env:GIT_AUTOSYNC_OWNER_CHECK = $own
+$env:GIT_AUTOSYNC_LIVE_OWNER = 'on'; $env:GIT_AUTOSYNC_OWNER_CHECK = $own
 Ok ((Run $r) -eq 3) '11 held (active owner)'; Ok ((git -C $r.a rev-parse HEAD) -eq $h) '11 HEAD unchanged'; Ok ((Get-Content "$($r.a)\x.txt" -Raw) -eq "ours`n") '11 edit intact'
 Ok ((Get-Content $env:GIT_AUTOSYNC_LOG -Raw) -match 'live agent session touched it') '11 reason logged'
 # 11b owner check crashes / missing -> treated as active
@@ -240,7 +242,12 @@ Ok ((Run $r) -eq 0) '11c parked + moved'; Ok ((git -C $r.a rev-parse HEAD) -eq (
 # 11d edited 20 min ago -> held by the idle gate even with nobody active
 $r = Fresh; Push-B $r 'x.txt' "theirs`n"; W "$($r.a)\x.txt" "ours`n"; (Get-Item "$($r.a)\x.txt").LastWriteTime = (Get-Date).AddMinutes(-20)
 Ok ((Run $r) -eq 3) '11d held (<1 h idle)'
-$env:GIT_AUTOSYNC_OWNER_CHECK = 'off'
+# 11-DR1 (owner 2026-12-04): the DEFAULT no longer holds on a mere touch - the same idle draft parks
+$env:GIT_AUTOSYNC_LIVE_OWNER = ''; $env:GIT_AUTOSYNC_OWNER_CHECK = $own
+$r = Fresh; Push-B $r 'x.txt' "theirs`n"; W "$($r.a)\x.txt" "ours`n"; (Get-Item "$($r.a)\x.txt").LastWriteTime = (Get-Date).AddHours(-2)
+Ok ((Run $r) -eq 0) '11-DR1 a merely-touched idle draft parks by default'
+Ok ((git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main)) '11-DR1 moved to origin by default'
+$env:GIT_AUTOSYNC_OWNER_CHECK = 'off'; $env:GIT_AUTOSYNC_LIVE_OWNER = ''
 
 # 12 the status snapshot drops keys for repos no longer in the list on a FULL pass, but a single-repo run
 #    keeps the rest of the table (2026-11-19: a phantom repo "a" rendered as a live verdict for weeks, and
