@@ -320,7 +320,9 @@ try {
                 "exhausted or the owner says stop."
             if ($rcLatch.reason) { $rcReason += " Latch reason on record: $($rcLatch.reason)" }
             try { Write-BlockNote -Kind 'research-continue' -Pattern 'latch' -Streak 0 } catch { }
-            [Console]::Error.WriteLine($rcReason)
+            # 2026-12-04 fix: do NOT also write the reason to stderr -- Write-StopBlock emits the
+            # one JSON document the harness reads, and a second channel surfaced the same text twice
+            # to the user ("CONTINUE THE RESEARCH LOOP..." appeared duplicated on every block).
             Write-StopBlock $rcReason
             exit 0
         }
