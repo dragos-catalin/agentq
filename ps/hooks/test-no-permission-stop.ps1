@@ -66,6 +66,14 @@ $script:PreviousStopStateDir = $env:CODAI_STOP_STATE_DIR
 $env:CODAI_STOP_STATE_DIR = Join-Path ([IO.Path]::GetTempPath()) "codai-stop-state-test-$PID"
 New-Item -ItemType Directory -Force -Path $env:CODAI_STOP_STATE_DIR | Out-Null
 
+# 2026-12-04: a LIVE armed research-continue latch makes the REAL hook block every
+# "should not block" case (measured: the owner arms it for the research loop, and this
+# suite then went 143/19 for a reason that had nothing to do with the classifier).
+# Point it at a fresh, absent temp path so the suite is immune to what the owner armed.
+$script:PreviousResearchLatch = $env:CODAI_RESEARCH_LATCH
+$env:CODAI_RESEARCH_LATCH = Join-Path ([IO.Path]::GetTempPath()) "codai-research-latch-test-$PID.json"
+if (Test-Path $env:CODAI_RESEARCH_LATCH) { Remove-Item $env:CODAI_RESEARCH_LATCH -Force -ErrorAction SilentlyContinue }
+
 $script:Pass = 0; $script:Fail = 0
 # Evidence from the last hook invocation, so a failure line can distinguish
 # "wrong verdict" from "machine was busy" (see Invoke-Hook).
@@ -204,6 +212,16 @@ Write-TrkFixture -Todo 0
 Assert-Case 'done-claim, repo all closed' $doneClaim $false -RepoRoot $trkRepo
 # No RepoRoot (the pre-change call shape) keeps the old behaviour.
 Assert-Case 'done-claim, no repo root passed' $doneClaim $false
+# 2026-12-02: markdown emphasis and a bare "Done." must not defeat the claim. The user's
+# own ending was "Goal **complete**." -- the literal "goal (is )?(done|complete)" did not
+# match through the bold, so the tracker fact was never consulted and no prompt was ever
+# required. Both shapes are pinned here so the fix cannot silently revert.
+Write-TrkFixture -Todo 4
+Assert-Case 'done-claim with markdown emphasis + repo open rows' 'Goal **complete**. Other trackers remain open (codai-frontier-launch 161).' $true -Kind closure -RepoRoot $trkRepo
+Assert-Case 'bare Done + repo open rows' 'Done. Other trackers remain open (codai-frontier-launch 161, codai-student-frontier 96).' $true -Kind closure -RepoRoot $trkRepo
+Assert-Case 'bold Gata + repo open rows' '**Gata.** Alte trackere raman deschise.' $true -Kind closure -RepoRoot $trkRepo
+Write-TrkFixture -Todo 0
+Assert-Case 'emphasis claim, repo all closed -> not blocked' 'Goal **complete** and verified on every point.' $false -RepoRoot $trkRepo
 if ($prevTrkIndex) { $env:CODAI_TRACKER_INDEX = $prevTrkIndex } else { Remove-Item Env:CODAI_TRACKER_INDEX -ErrorAction SilentlyContinue }
 
 
@@ -697,6 +715,33 @@ if ("$o" -match '"decision":"block"' -and "$o" -match 'background job is not a p
 else { $script:Fail++; Write-Host "  FAIL  wait + open todos reason (got: $o)" -ForegroundColor Red }
 Remove-Item (Join-Path $HOME ".codai\stop-state\$sidW.txt") -Force -EA SilentlyContinue
 Test-Transcript 'legit wait, all todos complete -> not blocked' (New-Transcript -Todos $doneList -Ending $waitEnding) $false
+
+# 2026-12-02: the PLUMBING, not just the classifier. Every earlier repo-tracker case calls
+# Test-TurnEndsBadly DIRECTLY with a hand-supplied -RepoRoot, so the LIVE path (Stop payload
+# -> $payload.cwd -> the index read -> a block naming the repo rows) was never exercised --
+# and it had never fired live (the state's REPO TRACKER count was 0). This drives the REAL
+# hook with cwd set, so a broken cwd read is RED here instead of silently dead in production.
+$trkDir2 = Join-Path $env:CODAI_STOP_STATE_DIR 'repo-tracker2'
+$trkRepo2 = Join-Path $trkDir2 'codai'
+New-Item -ItemType Directory -Force -Path $trkRepo2 | Out-Null
+$trkIndex2 = Join-Path $trkDir2 'index.json'
+$idx2 = [pscustomobject]@{ version = 1; generatedAt = '2026-12-02T00:00:00Z'
+    repos = @([pscustomobject]@{ repo = 'codai'; root = $trkRepo2; git = $null; rootIssue = $null
+            trackers = @([pscustomobject]@{ id = 'codai'; file = 'plan/codai-CANONICAL.csv'; countsByStatus = [pscustomobject]@{ done = 200; todo = 31; 'in-progress' = 21 } })
+            drift = $null }) }
+[IO.File]::WriteAllText($trkIndex2, ($idx2 | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+$env:CODAI_TRACKER_INDEX = $trkIndex2
+$pipeSid = "pipe-$([guid]::NewGuid())"
+$pipeT = New-Transcript -Ending 'Goal **complete**. The burn-down landed; other trackers remain open.'
+$pipeOut = Invoke-Hook @{ hook_event_name = 'Stop'; stop_hook_active = $false; session_id = $pipeSid; transcript_path = $pipeT; cwd = $trkRepo2 }
+if (-not $script:LastHookTimedOut) {
+    if ("$pipeOut" -match '"decision":"block"' -and "$pipeOut" -match 'REPO TRACKER' -and "$pipeOut" -match 'codai') {
+        $script:Pass++; Write-Host '  PASS  payload cwd reaches the repo-tracker fact (plumbing)' -ForegroundColor DarkGreen
+    }
+    else { $script:Fail++; Write-Host "  FAIL  the Stop payload cwd never reached the tracker fact (got: $($pipeOut.Substring(0,[Math]::Min(160,"$pipeOut".Length))))" -ForegroundColor Red }
+}
+Remove-Item (Join-Path $HOME ".codai\stop-state\$pipeSid.txt") -Force -EA SilentlyContinue
+if ($prevTrkIndex) { $env:CODAI_TRACKER_INDEX = $prevTrkIndex } else { Remove-Item Env:CODAI_TRACKER_INDEX -ErrorAction SilentlyContinue }
 
 # A real AXIOM session had its last todo write 1,259 events before the stop.
 $longPlan = New-Transcript -Todos $openList -Ending $clean

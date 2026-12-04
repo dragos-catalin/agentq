@@ -299,6 +299,35 @@ if ($payload.PSObject.Properties.Name -contains 'transcript_path' -and
 
 if (-not $text) { exit 0 }
 
+# 2026-12-04 (owner request, rules ticket 2026-12-04T02:36Z): the continuous-RESEARCH latch.
+# While it is armed, a turn may NOT end with a summary -- the hook forces another turn and says
+# so. This is an explicit owner request, so it deliberately BYPASSES the runaway counter below;
+# its only bounds are the expiry stamped in the latch file and a plain -Clear
+# (hooks\research-continue.ps1 -Clear). It never fires for a subagent (bailed out above).
+try {
+    $rcLib = Join-Path $PSScriptRoot 'lib\ResearchContinue.ps1'
+    if (Test-Path $rcLib) {
+        . $rcLib
+        $rcLatch = Get-ResearchContinueLatch
+        if ($rcLatch) {
+            $rcReason = "CONTINUE THE RESEARCH LOOP. The continuous-research latch is ARMED " +
+                "(owner request; expiring $($rcLatch.expires)): do NOT end the turn with a summary, a hand-off or a question. " +
+                "Take the NEXT problem from research/problems.jsonl, attack it honestly, record what you learned in " +
+                "research/notes/<date>-<slug>.md, regenerate the atlas (node scripts/research-atlas.mjs --check), tell the other " +
+                "agents anything useful (agentq ask/note), and go straight on to the problem after that. " +
+                "This block bypasses the usual runaway guard ON PURPOSE. Clear the latch with " +
+                "-NoProfile -File `"$HOME\.copilot\hooks\research-continue.ps1`" -Clear `"<why>`" ONLY when the registry is genuinely " +
+                "exhausted or the owner says stop."
+            if ($rcLatch.reason) { $rcReason += " Latch reason on record: $($rcLatch.reason)" }
+            try { Write-BlockNote -Kind 'research-continue' -Pattern 'latch' -Streak 0 } catch { }
+            [Console]::Error.WriteLine($rcReason)
+            Write-StopBlock $rcReason
+            exit 0
+        }
+    }
+}
+catch { }
+
 # The open-todo count goes INTO the classifier: a wait stop with open todos is
 # Kind 'wait' (Block) and must get the wait-specific reason below, not the
 # generic todo message.
