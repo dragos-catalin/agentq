@@ -3531,6 +3531,19 @@ function Write-LandConflictNote([hashtable]$bad, [string]$branch, [string]$onto,
   [Console]::Error.WriteLine("    git -C $q$slot$q rebase origin/$onto")
   [Console]::Error.WriteLine("    agentq land -Branch $branch -Onto $onto -Purpose $q<why>$q")
   [Console]::Error.WriteLine("  (or re-run land with -RebaseOnConflict and it tries that rebase in its own slot and retries the pick once)")
+  # A third cause, and the one that recurred four times on 2026-12-04: the topic's RANGE CONTAINS A MERGE
+  # COMMIT (a sibling topic earned on an OLD base merged in instead of linearised). land picks commits ONE
+  # BY ONE, so the merge is replayed onto a base it was never computed against - and -RebaseOnConflict
+  # cannot help either, because rebasing a range that contains a merge conflicts the same way. Name the
+  # flatten recipe: it is the only repair that always applies and it never force-pushes anything.
+  $merges = @(& git -C $wt rev-list --merges "origin/$onto..$branch" 2>$null)
+  if ($LASTEXITCODE -eq 0 -and $merges.Count -gt 0) {
+    [Console]::Error.WriteLine("  $branch carries $($merges.Count) MERGE commit(s) in origin/${onto}..${branch}. FLATTEN it (the tree is kept, a NEW branch name is published, nothing is force-pushed):")
+    [Console]::Error.WriteLine("    git -C $q$slot$q rev-parse $branch^{tree}")
+    [Console]::Error.WriteLine("    git -C $q$slot$q commit-tree <tree> -p origin/$onto -F <message-file>   # prints the new sha")
+    [Console]::Error.WriteLine("    git -C $q$slot$q push origin <sha>:refs/heads/$branch-flat")
+    [Console]::Error.WriteLine("    agentq land -Branch $branch-flat -Onto $onto -Purpose $q<why>$q")
+  }
 }
 # -RebaseOnConflict: rebase the topic's tip onto origin/<onto> in the LAND slot on a throwaway branch, so
 # the topic branch itself is never checked out or moved and nothing is ever force-pushed. Clean -> HEAD is
