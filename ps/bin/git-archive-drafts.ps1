@@ -107,7 +107,20 @@ foreach ($r in $Repo) {
   foreach ($p in $paths) {
     $full = Join-Path $r $p
     if (-not (Test-Path -LiteralPath $full)) {
-      if (RGitOk $r @('cat-file', '-e', "HEAD:$p")) { $restore += $p }
+      if (-not (RGitOk $r @('cat-file', '-e', "HEAD:$p"))) { continue }
+      # A live agent removing files updates the PARENT directory's mtime within seconds (a missing file
+      # has no mtime of its own, hence the parent probe). A fresh parent therefore means an in-progress
+      # deletion: report it and do NOT fight it - codai 2026-12-05, a restore raced the repo's own
+      # active session and deleted the same four paths again minutes later.
+      $par = Split-Path $full -Parent
+      if ($par -and (Test-Path -LiteralPath $par)) {
+        $parAge = ((Get-Date) - (Get-Item -LiteralPath $par).LastWriteTime).TotalHours
+        if ($parAge -lt $TouchedWithinHours) {
+          Write-Output "[$name] HOLD  $p  (missing, but its folder changed $([int]$parAge)h ago: looks like a live deletion)"
+          continue
+        }
+      }
+      $restore += $p
       continue
     }
     $age = ((Get-Date) - (Get-Item -LiteralPath $full).LastWriteTime).TotalHours
@@ -169,8 +182,11 @@ foreach ($r in $Repo) {
   if ($bad.Count) { Write-Output "[$name] FAIL content verification, worktree UNTOUCHED: $($bad -join ', ')"; $total.failed++; continue }
 
   if ($Push) {
-    $url = (RGit $r @('remote', 'get-url', 'origin') | Select-Object -First 1)
-    if (-not $url) {
+    $url = [string](RGit $r @('remote', 'get-url', 'origin') | Select-Object -First 1)
+    # RGit merges stderr, so a MISSING remote yields git's error text here rather than an empty string
+    # ("error: No such remote 'origin'"). Only a real remote URL counts: anything else leaves the ref
+    # strictly local instead of pushing it somewhere the repo never asked for.
+    if ($url -notmatch '^(https?://|ssh://|git@|[A-Za-z0-9_.-]+@[^:]+:)') {
       Write-Output "[$name] no origin remote: $ref kept locally (durable in this clone)"
     } else {
       # A drafts branch carries UNPUBLISHED work, so it may never land on a public repo
