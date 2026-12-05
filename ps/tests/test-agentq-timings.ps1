@@ -143,6 +143,50 @@ Check 'codai gate-run lines parse (one row, shape gate-run)' (@($rows2).Count -e
 Check 'gate-run noise (slowest member / total wall / OK) makes no row' (@(Compare-Object -ReferenceObject @('gate:distill-objective') -DifferenceObject @($rows2 | ForEach-Object { "$($_.Suite)" })).Count -eq 0) "suites=$(($rows2 | ForEach-Object { $_.Suite }) -join ',')"
 Check 'a truncated result line is REPORTED, not silently dropped, and does not take the run down' ($full.Exit -eq 0 -and "$($full.Err)" -match 'unparsable result line' -and "$($full.Err)" -match ': 1') "exit=$($full.Exit) err=$($full.Err)"
 
+# --- 5b. the SLOT logs (the defect this change fixes) -------------------------------------------------
+# A land/release writes its gate output into the SLOT it leased (ADR 0001: <parent>\.wt\<repo leaf>\
+# <slot>), NOT into the shared clone, so `agentq timings` run from the repo used to answer "nothing
+# recorded" exactly when there WAS something to profile (measured 2026-12-05 on brivio: the 125-member
+# gate log sat in E:\gh\.wt\brivio\land). This fixture has an EMPTY shared clone and the gate log only
+# in the slot: the pre-change reader (shared clone only) prints "no timings recorded" and exits 3, the
+# post-change reader reads the slot. The slot holds the SAME run in BOTH build-logs and <name>-gate,
+# which must be counted ONCE. The `?` prefix stands in for the box-drawing glyph a redirected console
+# write mangles - the matcher keys on 'output' + the '(<sec>s, exit <n>)' tail, never on the glyph.
+$slotRepo = Join-Path $fx 'slotrepo'
+New-Item -ItemType Directory -Force -Path (Join-Path $slotRepo '.copilot-tmp\build-logs') | Out-Null
+$slotBase = Join-Path $fx '.wt\slotrepo\land\.copilot-tmp'
+$slotGate = Join-Path $slotBase 'brivio-cloud-gate'
+$slotBl   = Join-Path $slotBase 'build-logs'
+New-Item -ItemType Directory -Force -Path $slotGate, $slotBl | Out-Null
+$gateLines = @(
+    '$ node scripts/land-gate.mjs --base abc'
+    'land-gate: 3 guards, 2 at a time'
+    '?? output Build design tokens (0.4s, exit 0)'
+    '$ pnpm tokens:build'
+    'ok      0.0s  Site token coverage [2/2 changed files in scope]'   # noise: no 'output' tail
+    '?? output Site token coverage (2.5s, exit 0)'
+    '?? output i18n parity (1.0s, exit 1)'
+    '=== exit 1 after 3.9s'
+)
+Set-Content -LiteralPath (Join-Path $slotGate '20261206-090000-land.log') -Value $gateLines -Encoding utf8
+# the SAME run, captured a few seconds earlier in build-logs: a different file, the same members.
+Set-Content -LiteralPath (Join-Path $slotBl '20261206-085952-pwsh-File-gate.log') -Value $gateLines -Encoding utf8
+
+$slotRun = Invoke-Timings $module @('-Root', $slotRepo, '-Json', '-NoLastGreen')
+$slotRows = @()
+try { $slotRows = @(ConvertFrom-Json -InputObject $slotRun.Out) } catch { }
+$slotRes = [pscustomobject]@{ Exit = $slotRun.Exit; Raw = $slotRun.Out; Err = $slotRun.Err; Rows = $slotRows }
+Check 'the slot gate log is read with an EMPTY shared clone (the defect: was "no timings recorded")' ($slotRes.Exit -eq 0 -and @($slotRes.Rows).Count -eq 3) "exit=$($slotRes.Exit) out=$($slotRun.Out -replace "`r?`n", ' / ')"
+$sbt = Row 'Build design tokens' $slotRes
+Check "the 'output' shape is parsed: name/sec/exit" ("$($sbt.Suite)" -eq 'Build design tokens' -and $sbt.LastSec -eq 0.4 -and $sbt.LastExit -eq 0 -and "$($sbt.Shape)" -eq 'output') "row=$($sbt | ConvertTo-Json -Compress)"
+Check 'the same run in build-logs AND the gate dir is counted ONCE (no double count)' ($sbt.Runs -eq 1 -and $sbt.TotalSec -eq 0.4) "runs=$($sbt.Runs) total=$($sbt.TotalSec)"
+Check 'a failing member (exit 1) is recorded and the rows are ordered slowest-last-run first' ("$($slotRes.Rows[0].Suite)" -eq 'Site token coverage' -and (Row 'i18n parity' $slotRes).LastExit -eq 1) "order=$(($slotRes.Rows | ForEach-Object { "$($_.Suite):$($_.LastSec)" }) -join ' > ')"
+# Prove the fixture really is slot-only, so the check above cannot pass on the shared clone.
+Check 'the shared clone carries no log (the fixture is genuinely slot-only)' (@(Get-ChildItem -LiteralPath (Join-Path $slotRepo '.copilot-tmp\build-logs') -File -Filter '*.log').Count -eq 0)
+# And -NoSlots restores the old shared-clone-only behaviour: nothing recorded (exit 3).
+$slotNo = Invoke-Timings $module @('-Root', $slotRepo, '-NoSlots', '-NoLastGreen')
+Check '-NoSlots reads only the shared clone (the empty one): nothing recorded, exit 3' ($slotNo.Exit -eq 3 -and "$($slotNo.Out)" -match 'no timings recorded') "exit=$($slotNo.Exit)"
+
 # --- 6. degrading ------------------------------------------------------------------------------------
 $empty = Invoke-Timings $module @('-LogDir', $logs3, '-NoLastGreen')
 Check 'an empty log directory says so and exits 3' ($empty.Exit -eq 3 -and "$($empty.Out)" -match 'no timings recorded') "exit=$($empty.Exit) out=$($empty.Out)"

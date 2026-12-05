@@ -26,6 +26,24 @@
          gate-run:      0.17s  gate:distill-objective   pass
      'gate-run: slowest member: ..', 'gate-run: total wall ..' and 'gate-run: OK' are noise and are
      NOT rows - only '<sec>s <name> <verdict>' is.
+     A log that ran through brivio's land-gate driver (scripts/land-gate.mjs) uses a THIRD shape:
+         ── output <name> (<sec>s, exit <code>)      e.g.  ── output Site token coverage (0.0s, exit 0)
+     The '──' prefix is a box-drawing glyph that a redirected console write may mangle to '??', so the
+     matcher keys on the word 'output' and the '(<sec>s, exit <n>)' tail - never on the glyphs. Only
+     that tail shape is a row: the captured program stdout that follows it is not.
+
+     WHICH LOG DIRECTORIES ARE READ
+     The CURRENT repo's own <root>\.copilot-tmp\build-logs AND every leased worktree slot of that repo
+     (<parent of the repo>\.wt\<repo leaf>\<slot>\.copilot-tmp\{build-logs,<name>-gate}\*.log). A land
+     or release writes its gate output into the SLOT it leased (ADR 0001), so a repo whose shared clone
+     carries no gate log still has its newest timings in a slot: reading only the shared clone answered
+     'nothing recorded' exactly when there WAS something to profile (measured 2026-12-05 on brivio -
+     the 125-member gate log sat in E:\gh\.wt\brivio\land). -NoSlots restores the old shared-clone-only
+    fast path; -LogDir overrides the whole set. A reused slot accumulates hundreds of gate logs
+    (measured 2026-12-05: 1135 files / 786 MB across brivio's 8 slots, minutes to read in full), so a
+    slot directory is read NEWEST-FIRST up to -MaxLogsPerDir files (default 15); an explicit -LogDir is
+    never capped. A log reachable through two scan paths (or the SAME run recorded in both build-logs
+    and a <name>-gate dir) is counted once.
 
   2. <root>\.copilot-tmp\last-green.json - written by run-all.ps1 on a fully green run:
        {"hash":"..","at":"2026-11-26T18:34:22","suites":74,"sec":1924,"psver":"7.6.10","machine":"DRAGOS"}
@@ -49,7 +67,8 @@
     TotalSec   the SUM of every recorded run's seconds (all runs, not just the window)
     LastAt     the start timestamp of the most recent run, ISO sortable; '' when the file name carries
                no timestamp and the file has none
-    Shape      'suite' (run-all.ps1) or 'gate-run' (codai's driver) - which line shape matched
+    Shape      'suite' (run-all.ps1), 'gate-run' (codai's driver) or 'output' (brivio's land-gate
+               driver: '── output <name> (<sec>s, exit <n>)') - which line shape matched
     Source     the log file leaf name of the most recent run
 
   ORDER  LastSec descending, then Suite ascending (ordinal). A tie is broken by NAME, never by
@@ -86,11 +105,18 @@ param(
     [int]$Top = 0,
     # Emit a clean JSON array of row objects instead of the table.
     [switch]$Json,
-    # Also scan <WorktreeRoot>\*\ .copilot-tmp\build-logs (leased slots). Off by default: this must
-    # never depend on the real lease state.
+    # Kept for compatibility. Slot scanning is now the DEFAULT: the shared clone AND every leased slot
+    # of the repo are read, because a land/release writes its gate log into its slot. This flag is
+    # accepted (a no-op) so an existing `-AllSlots` invocation keeps working.
     [switch]$AllSlots,
     # Parent of the worktree slots (default E:\gh\.wt\<repo leaf> when it exists).
     [string]$WorktreeRoot,
+    # Read ONLY the shared clone's build-logs - do not scan the leased slots. The opt-out from the
+    # (now default) slot scan; use it for a fast, bounded read on a repo with very many gate logs.
+    [switch]$NoSlots,
+    # Per-slot-directory cap on the newest log files read (0 = read every log in every slot - minutes on
+    # brivio, whose 8 slots hold 1135 logs / 786 MB). An explicit -LogDir is never capped.
+    [int]$MaxLogsPerDir = 15,
     # Count only runs whose suite exited 0. A failed or aborted run attributes the whole remaining wall
     # clock to whichever member was in flight when it died (measured: gate:knip 1045.98s, gate:docs
     # 336.58s in runs that aborted), so a suite that takes 11s green reads as a 68s MEDIAN once a
@@ -131,6 +157,13 @@ function Read-AgentqLogText([string]$Path) {
 $script:SuiteRx = [regex]::new('^\s*(?<name>.+?)\s+exit=(?<exit>-?\d+)\s+pass=(?<pass>\d+)\s+fail=(?<fail>\d+)\s+sec=(?<sec>\d+(?:[.,]\d+)?)\s*$')
 # codai's gate-run driver: 'gate-run:      0.17s  gate:distill-objective   pass'
 $script:GateRunRx = [regex]::new('^gate-run:\s+(?<sec>\d+(?:[.,]\d+)?)s\s+(?<name>\S+)\s+(?<verdict>\S+)\s*$')
+# brivio's land-gate driver (scripts/land-gate.mjs): '── output <name> (<sec>s, exit <code>)'.
+# The '──' box-drawing prefix may be mangled to '??' by a redirected console write, so this is NOT
+# anchored at the start; it keys on 'output' + the '(<sec>s, exit <n>)' tail (the name may itself carry
+# parentheses, e.g. 'Security activity labels (RO + EN)', so the name group is non-greedy and the tail
+# is what pins the split). A captured program stdout line of the same shape would be a false row, which
+# is accepted: the tail is specific enough that this has not been observed.
+$script:OutputRx = [regex]::new('output\s+(?<name>.+?)\s+\((?<sec>\d+(?:[.,]\d+)?)s,\s*exit\s+(?<exit>-?\d+)\)\s*$')
 # run-build.ps1's trailer: '=== exit 0 after 572.6s'
 $script:TrailerRx = [regex]::new('^===\s+exit\s+(?<exit>-?\d+)\s+after\s+(?<sec>\d+(?:[.,]\d+)?)s\s*$')
 
@@ -189,6 +222,14 @@ function Read-AgentqLogObservations([string]$Path) {
             }
             continue
         }
+        $o = $script:OutputRx.Match($t)
+        if ($o.Success) {
+            $obs += [pscustomobject]@{
+                Suite = $o.Groups['name'].Value.Trim(); Sec = (ConvertTo-AgentqSec $o.Groups['sec'].Value)
+                Exit = [int]$o.Groups['exit'].Value; At = $at; Shape = 'output'; Source = $name
+            }
+            continue
+        }
         # A line that LOOKS like a suite result but could not be parsed (a truncated write, a name with
         # a stray character) is worth reporting. `[agentq-cloud] <id> exit=0 total 551,2s ...` carries
         # an exit= too but is a log line, not a result: the `pass=` is what tells them apart.
@@ -208,29 +249,77 @@ function Get-AgentqMedian([double[]]$Values) {
     ([double]$a[$h - 1] + [double]$a[$h]) / 2.0
 }
 
+# A fingerprint of ONE run's observations. A land writes its gate output BOTH into
+# <slot>\.copilot-tmp\build-logs\*.log (run-build.ps1's capture) and into <slot>\.copilot-tmp\<name>-gate\*.log
+# (the driver's own log), so folding both would count every member twice. Two files with the SAME
+# fingerprint are the SAME run and only one is kept. Names are compared with non-ASCII stripped: the
+# box-drawing characters in a member's name are mangled differently across the two writes ('·' vs a
+# replacement char), and a run is still one run when a glyph differs. A genuine second run has different
+# per-member seconds, so its fingerprint differs (for a many-member gate the collision is a non-issue).
+function Get-AgentqObservationSignature($Observations) {
+    $parts = @($Observations | ForEach-Object {
+        $nm = ("$($_.Suite)" -replace '[^\x20-\x7E]', '').Trim()
+        "$nm|$([math]::Round([double]$_.Sec, 2))|$($_.Exit)"
+    } | Sort-Object)
+    ($parts -join "`n")
+}
+
 # --- the table --------------------------------------------------------------------------------------
 function Get-AgentqSuiteTimings {
     [CmdletBinding()]
     param(
         [string[]]$LogDir,
+        # Auto-discovered slot directories. A land/release reuses its slot, so a slot accumulates
+        # hundreds of gate logs (measured 2026-12-05 on brivio: 1135 files, 786 MB across the 8 slots).
+        # Reading all of them takes minutes, so the newest -SlotCap files of each slot directory are read
+        # and the rest skipped. An explicit -LogDir is always read in full (the caller asked for it).
+        [string[]]$SlotDir,
+        [int]$SlotCap = 15,
         [int]$Last = 5,
         [bool]$GreenOnly = $false
     )
     $result = [pscustomobject]@{ Rows = @(); Logs = @(); BadLines = @(); NewestRun = $null; Errors = @() }
-    $dirs = @($LogDir | Where-Object { $_ })
+    $dirs = @(@($LogDir | Where-Object { $_ }) | ForEach-Object { [pscustomobject]@{ Path = $_; Cap = 0 } })
+    $dirs += @(@($SlotDir | Where-Object { $_ }) | ForEach-Object { [pscustomobject]@{ Path = $_; Cap = $(if ($SlotCap -gt 0) { $SlotCap } else { 0 }) } })
     $files = @()
+    $seenDir = @{}
     foreach ($d in $dirs) {
-        if (-not (Test-Path -LiteralPath $d)) { $result.Errors += "no such directory: $d"; continue }
-        $files += @(Get-ChildItem -LiteralPath $d -File -Filter '*.log' -ErrorAction SilentlyContinue)
+        if (-not (Test-Path -LiteralPath $d.Path)) { $result.Errors += "no such directory: $($d.Path)"; continue }
+        $dk = $null; try { $dk = (Resolve-Path -LiteralPath $d.Path -ErrorAction Stop).Path } catch { $dk = "$($d.Path)" }
+        if ($seenDir.ContainsKey($dk)) { continue }
+        $seenDir[$dk] = $true
+        $df = @(Get-ChildItem -LiteralPath $d.Path -File -Filter '*.log' -ErrorAction SilentlyContinue)
+        # newest-first, then keep at most Cap (0 = no cap): a reused slot accumulates hundreds of runs and
+        # the newest ones are what answer "what does this suite cost now".
+        if ($d.Cap -gt 0 -and $df.Count -gt $d.Cap) { $df = @($df | Sort-Object LastWriteTime, Name -Descending | Select-Object -First $d.Cap) }
+        $files += $df
     }
+    # The same physical log reachable through two scan paths (a slot glob plus -LogDir, or a linked slot)
+    # is ONE file: key on the resolved full path.
+    $seenFile = @{}
+    $files = @($files | Where-Object {
+        $fk = $null; try { $fk = (Resolve-Path -LiteralPath $_.FullName -ErrorAction Stop).Path } catch { $fk = $_.FullName }
+        if ($seenFile.ContainsKey($fk)) { return $false }
+        $seenFile[$fk] = $true; return $true
+    })
     $result.Logs = @($files)
     if (-not $files.Count) { return $result }
 
     $all = @()
+    $seenRun = @{}
     foreach ($f in ($files | Sort-Object LastWriteTime, Name)) {
         $r = Read-AgentqLogObservations $f.FullName
         if ($r.Error) { $result.Errors += "$($f.Name): $($r.Error)"; continue }
         if ($r.Bad -gt 0) { $result.BadLines += "$($f.Name): $($r.Bad)" }
+        if (-not @($r.Observations).Count) {
+            if ($r.Run) { $result.NewestRun = [pscustomobject]@{ Source = $f.Name; Exit = $r.Run.Exit; Sec = $r.Run.Sec; Raw = $r.Run.Raw; At = $f.LastWriteTime } }
+            continue
+        }
+        # The SAME run recorded in two files (a land writes its gate into build-logs AND <name>-gate) is
+        # one run: keep the first by timestamp and skip its twin.
+        $sig = Get-AgentqObservationSignature $r.Observations
+        if ($seenRun.ContainsKey($sig)) { continue }
+        $seenRun[$sig] = $true
         $all += $r.Observations
         if ($r.Run) { $result.NewestRun = [pscustomobject]@{ Source = $f.Name; Exit = $r.Run.Exit; Sec = $r.Run.Sec; Raw = $r.Run.Raw; At = $f.LastWriteTime } }
     }
@@ -314,8 +403,36 @@ function Resolve-AgentqLogDir([string[]]$Dirs) {
     @($res | Select-Object -Unique)
 }
 
+# The log directories that belong to ONE working copy: its .copilot-tmp\build-logs (run-build.ps1's
+# per-suite lines) and any .copilot-tmp\<name>-gate dir beside it (a land-gate driver's per-member lines,
+# e.g. brivio's brivio-cloud-gate).
+function Get-AgentqBaseLogDirs([string]$Base) {
+    $dirs = @()
+    if (-not $Base -or -not (Test-Path -LiteralPath $Base)) { return $dirs }
+    $tmp = Join-Path $Base '.copilot-tmp'
+    $bl = Join-Path $tmp 'build-logs'
+    if (Test-Path -LiteralPath $bl) { $dirs += $bl }
+    if (Test-Path -LiteralPath $tmp) {
+        foreach ($gd in (Get-ChildItem -LiteralPath $tmp -Directory -Filter '*-gate' -Force -ErrorAction SilentlyContinue)) { $dirs += $gd.FullName }
+    }
+    @($dirs)
+}
+
+# The leased worktree slots of a repo. They live NEXT TO the repo: <parent of the repo>\.wt\<repo leaf>
+# (E:\gh\brivio -> E:\gh\.wt\brivio). No '..' - that pointed at E:\.wt\<repo>, which does not exist.
+function Get-AgentqSlotRoots([string]$RepoRoot, [string]$WorktreeRoot) {
+    $dirs = @()
+    if (-not $RepoRoot) { return $dirs }
+    $wt = $WorktreeRoot
+    if (-not $wt) { $wt = Join-Path (Split-Path -Parent $RepoRoot) ('.wt\' + (Split-Path -Leaf $RepoRoot)) }
+    if ($wt -and (Test-Path -LiteralPath $wt)) {
+        foreach ($slot in (Get-ChildItem -LiteralPath $wt -Directory -Force -ErrorAction SilentlyContinue)) { $dirs += $slot.FullName }
+    }
+    @($dirs)
+}
+
 function Invoke-AgentqTimingsMain {
-    param($LogDir, $Root, [int]$Last, [int]$Top, [bool]$Json, [bool]$AllSlots, $WorktreeRoot, [bool]$NoLastGreen, [bool]$GreenOnly)
+    param($LogDir, $Root, [int]$Last, [int]$Top, [bool]$Json, [bool]$AllSlots, $WorktreeRoot, [bool]$NoSlots, [int]$MaxLogsPerDir, [bool]$NoLastGreen, [bool]$GreenOnly)
 
     # Default root = the repo the CALLER is working in, not the directory this installed script happens
     # to live in. The old derivation (<bin>\..\.. = $HOME) made a bare `agentq timings` read
@@ -332,27 +449,25 @@ function Invoke-AgentqTimingsMain {
         }
         $repoRoot = "$gitTop"
     }
-    $dirs = @()
-    if ($LogDir) { $dirs = Resolve-AgentqLogDir $LogDir }
+    $ownDirs = @(); $slotDirs = @()
+    if ($LogDir) { $ownDirs = Resolve-AgentqLogDir $LogDir }
     else {
-        $dirs = @(Join-Path $repoRoot '.copilot-tmp\build-logs')
-        if ($AllSlots) {
-            $wt = $WorktreeRoot
-            # The slots of a repo live next to it: <parent of the repo>\.wt\<repo leaf>
-            # (E:\gh\agentq -> E:\gh\.wt\agentq). No '..' - that pointed at E:\.wt\agentq, which does
-            # not exist, and -AllSlots then silently read nothing but the repo's own log.
-            if (-not $wt) { $wt = Join-Path (Split-Path -Parent $repoRoot) ('.wt\' + (Split-Path -Leaf $repoRoot)) }
-            if ($wt -and (Test-Path -LiteralPath $wt)) {
-                foreach ($slot in (Get-ChildItem -LiteralPath $wt -Directory -ErrorAction SilentlyContinue)) {
-                    $sd = Join-Path $slot.FullName '.copilot-tmp\build-logs'
-                    if (Test-Path -LiteralPath $sd) { $dirs += $sd }
-                }
-            }
+        # The repo the caller is working in, PLUS every leased slot of it. A land/release writes its gate
+        # output into the SLOT it leased (ADR 0001: <parent>\.wt\<repo leaf>\<slot>), so a repo whose
+        # shared clone carries no gate log still has its newest timings in a slot - reading only the
+        # shared clone answered "nothing recorded" exactly when there WAS something to profile
+        # (measured 2026-12-05 on brivio: the 125-member gate log sat in E:\gh\.wt\brivio\land).
+        $ownDirs = @(Get-AgentqBaseLogDirs -Base $repoRoot)
+        if (-not $NoSlots) {
+            foreach ($sr in (Get-AgentqSlotRoots -RepoRoot $repoRoot -WorktreeRoot $WorktreeRoot)) { $slotDirs += (Get-AgentqBaseLogDirs -Base $sr) }
         }
+        $ownDirs = @($ownDirs | Select-Object -Unique)
+        $slotDirs = @($slotDirs | Select-Object -Unique)
     }
+    $dirs = @($ownDirs + $slotDirs)
 
     $out = New-Object System.Collections.ArrayList
-    $t = Get-AgentqSuiteTimings -LogDir $dirs -Last $Last -GreenOnly $GreenOnly
+    $t = Get-AgentqSuiteTimings -LogDir $ownDirs -SlotDir $slotDirs -SlotCap $MaxLogsPerDir -Last $Last -GreenOnly $GreenOnly
     $rows = @($t.Rows)
     foreach ($b in @($t.BadLines)) { [Console]::Error.WriteLine("agentq-timings: skipped unparsable result line(s) - $b") }
     foreach ($e in @($t.Errors)) { [Console]::Error.WriteLine("agentq-timings: $e") }
@@ -400,21 +515,27 @@ ps/bin/agentq-timings.ps1 - which gate suite costs what (read from the build log
   pwsh -NoProfile -File ps/bin/agentq-timings.ps1
   pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -Json -Last 3
   pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -LogDir '<dir>' [-Top 10]
-  pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -AllSlots -WorktreeRoot '<parent of the slots>'
+    pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -NoSlots          # shared clone only (fast)
+    pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -WorktreeRoot '<parent of the slots>'
 
-  -LogDir      build-log directories to read (default <root>\.copilot-tmp\build-logs); repeatable
-  -Root        repository root used for the default dir and for last-green.json
+    -LogDir      build-log directories to read; overrides the whole default set; repeatable
+    -Root        repository root used for the default dirs and for last-green.json
   -Last n      median window: the LAST n runs (default 5); 1 = the last run only
   -Top n       print only the first n rows (0 = all)
   -Json        emit a clean JSON array of rows instead of the table
-  -AllSlots    also scan <WorktreeRoot>\*\.copilot-tmp\build-logs
+    -NoSlots     read ONLY the shared clone's build-logs (skip the leased slots)
+    -AllSlots    accepted for compatibility (slot scanning is now the default; a no-op)
+    -WorktreeRoot  parent of the worktree slots (default <parent of repo>\.wt\<repo leaf>)
+    -MaxLogsPerDir n  newest log files read per SLOT directory (default 15; 0 = all - slow)
     -GreenOnly   count only runs whose suite exited 0 (a failed/aborted run attributes the remaining wall
                              clock to the member in flight, so it must not sit in the median of a green suite)
   -NoLastGreen skip the last-green.json context line
 
   Exit 0 = a table/JSON was produced, 3 = nothing was recorded, 2 = bad arguments.
-  Sources: <slot>\.copilot-tmp\build-logs\*.log (per-suite lines + the '=== exit N after Ss' trailer),
-  <root>\.copilot-tmp\last-green.json (aggregate), ~/.codai/coord/journal.jsonl (whole-gate only).
+    Sources: by default the CURRENT repo's <root>\.copilot-tmp\build-logs AND every leased slot
+    (<parent>\.wt\<repo leaf>\<slot>\.copilot-tmp\{build-logs,<name>-gate})\*.log - per-suite lines, the
+    '── output <name> (<sec>s, exit <n>)' lines and the '=== exit N after Ss' trailer; plus
+    <root>\.copilot-tmp\last-green.json (aggregate), ~/.codai/coord/journal.jsonl (whole-gate only).
 '@
     exit 0
 }
@@ -426,7 +547,7 @@ if ($Last -lt 1) { Write-Output 'agentq-timings: -Last must be 1 or more (it is 
 if ($Top -lt 0) { Write-Output 'agentq-timings: -Top must be 0 (all) or more'; exit 2 }
 
 try {
-    $res = Invoke-AgentqTimingsMain -LogDir $LogDir -Root $Root -Last $Last -Top $Top -Json:$Json -AllSlots:$AllSlots -WorktreeRoot $WorktreeRoot -NoLastGreen:$NoLastGreen -GreenOnly:$GreenOnly
+    $res = Invoke-AgentqTimingsMain -LogDir $LogDir -Root $Root -Last $Last -Top $Top -Json:$Json -AllSlots:$AllSlots -WorktreeRoot $WorktreeRoot -NoSlots:$NoSlots -MaxLogsPerDir $MaxLogsPerDir -NoLastGreen:$NoLastGreen -GreenOnly:$GreenOnly
 } catch {
     # Never throw out of a reporting tool.
     Write-Output "agentq-timings: failed to read the recorded timings: $($_.Exception.Message)"
