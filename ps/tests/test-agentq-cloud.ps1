@@ -268,6 +268,35 @@ Check 'the submit path calls Get-PatchDecision' ($patchTxt -match 'Get-PatchDeci
 Check 'the skip prints one line with the existing [agentq-cloud] patch shape' ($patchTxt -match '\[agentq-cloud\] patch none \(clean tree; git status --porcelain empty, build skipped\)') ''
 Check 'the build still emits its original patch line' ($patchTxt -match "\[agentq-cloud\] patch \{0\}") ''
 
+# 12. The 2026-12-05 exit-64 tax: with `cloudDefaultWhere: cloud` a command naming this Windows machine
+# (`pwsh -File 'C:\Users\...\deploy-clean.ps1'`) was uploaded to the Linux pool, refused with 64 and only
+# then run here. Such a command now stays local without calling the tool; a 64 for any other command is
+# remembered, so the identical next run skips the round-trip; an explicit -Where cloud still tries.
+$cfg3 = Join-Path $tmp 'cfg-default-cloud.json'
+@{ machineCap = 1; quickBurst = 0; agingMin = 0; idleYieldMin = 0; minFreeCommitGB = 0; cloudWorkspaces = @{ repo = 'wsrepo' }; cloudDefaultWhere = 'cloud' } | ConvertTo-Json | Set-Content $cfg3
+$env:AGENTQ_CONFIG = $cfg3
+Remove-Item (Join-Path $env:AGENTQ_HOME 'cloud-down') -Recurse -Force -ErrorAction SilentlyContinue
+$env:STUB_EXIT = '64'
+$n = (Calls).Count
+$rc = Run $repo @() 'pwsh -NoProfile -Command exit 0 # C:\Users\x\.copilot\hooks\deploy-clean.ps1'
+Check 'default cloud keeps a Windows-path command local (no upload)' ($rc -eq 0 -and (Calls).Count -eq $n) "rc=$rc calls=$((Calls).Count)"
+$rc = Run $repo @() 'pwsh -NoProfile -Command exit 0 # gradlew.bat'
+Check 'default cloud keeps a .bat command local' ($rc -eq 0 -and (Calls).Count -eq $n) "rc=$rc calls=$((Calls).Count)"
+$rc = Run $repo @() 'pwsh -NoProfile -Command exit 0 # https://example.com/x'
+Check 'a URL is not a Windows path (still goes cloud, 64 falls back)' ($rc -eq 0 -and (Calls).Count -eq $n + 1) "rc=$rc calls=$((Calls).Count)"
+$rc = Run $repo @() 'pwsh -NoProfile -Command exit 0 # https://example.com/x'
+Check 'a refused (64) command is not re-uploaded by the default' ($rc -eq 0 -and (Calls).Count -eq $n + 1) "rc=$rc calls=$((Calls).Count)"
+Check 'the refusal is recorded under cloud-refused' (@(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'cloud-refused') -Filter '*.json' -ErrorAction SilentlyContinue).Count -eq 1) ''
+$rc = Run $repo @('-Where', 'cloud') 'pwsh -NoProfile -Command exit 0 # https://example.com/x'
+Check 'explicit -Where cloud ignores the refusal cache' ($rc -eq 0 -and (Calls).Count -eq $n + 2) "rc=$rc calls=$((Calls).Count)"
+$rc = Run $repo @('-Where', 'cloud') 'pwsh -NoProfile -Command exit 0 # C:\x\deploy.ps1'
+Check 'explicit -Where cloud still sends a Windows-path command' ((Calls).Count -eq $n + 3) "rc=$rc calls=$((Calls).Count)"
+$refN = @(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'cloud-refused') -Filter '*.json').Count
+$env:STUB_EXIT = '7'
+$rc = Run $repo @() 'pwsh -NoProfile -Command exit 0 # other'
+Check 'a real remote failure is not cached and still propagates' ($rc -eq 7 -and @(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'cloud-refused') -Filter '*.json').Count -eq $refN) "rc=$rc"
+Remove-Item Env:STUB_EXIT
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Remove-Item Env:AGENTQ_CONFIG, Env:AGENTQ_SESSION, Env:AGENTQ_CLOUD_TOOL -ErrorAction SilentlyContinue
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

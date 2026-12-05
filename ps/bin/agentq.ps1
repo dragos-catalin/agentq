@@ -2203,6 +2203,22 @@ function Resolve-Placement($repo, [string]$res, [string]$cmdLine) {
   if (-not $explicit -and $cmdLine -match '(?i)\b(tauri|msbuild|msiexec|makensis|signtool|nuget|wix)\b') {
     return @{ where = 'local'; ws = $ws; why = 'windows-only command stays local (the pool is Linux)' }
   }
+  # Same rule for a command that NAMES this Windows machine: a drive-absolute path (`C:\Users\...\deploy-clean.ps1`,
+  # `-Root 'E:\gh\...'`) or a .exe/.bat/.cmd. Root cause of the 2026-12-05 9.4 s `exit 64` tax: with
+  # `cloudDefaultWhere: cloud` every codai run went to ws-codai, the Linux runner's pwsh answered "The argument
+  # 'C:\Users\vladu\.copilot\hooks\deploy-clean.ps1' is not recognized as the name of a script file" -> 64,
+  # and the run fell back locally after uploading the repo (63 such events in the journal, all deploy/run-build
+  # wrappers). `(?<![A-Za-z0-9])` keeps `https://` and `scheme:/` out. Explicit cloud still wins.
+  if (-not $explicit -and $cmdLine -match '(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?i)\.(exe|bat|cmd)(?![A-Za-z0-9])') {
+    return @{ where = 'local'; ws = $ws; why = 'command names a Windows path/executable, stays local (the pool is Linux)' }
+  }
+  # And anything the pool already refused (exit 64) recently: the fallback records the command line, so the
+  # next identical run skips the upload instead of paying the round-trip again. Only the machine default /
+  # auto honour it; an explicit -Where cloud always tries (and so re-validates) the cloud.
+  if (-not $explicit) {
+    $ref = Get-CloudRefused $ws $repo $cmdLine
+    if ($ref) { return @{ where = 'local'; ws = $ws; why = "cloud:$ws refused this command (exit $($ref.rc)) at $($ref.at), stays local until $($ref.until)" } }
+  }
   if ($want -eq 'cloud') { return @{ where = 'cloud'; ws = $ws; why = '-Where cloud' } }
   # auto: which kinds/resources are cloud-eligible, from config (defaults = today's values)
   $kind = Get-CmdKind $cmdLine
@@ -2256,6 +2272,39 @@ function Get-CloudDown([string]$ws) {
   $null
 }
 
+# cloud-refused/<key>.json: a negative cache of "the pool answered 64 (could not execute) to this exact
+# command line for this repo + workspace". Written by Invoke-CloudRun's fallback, read by Resolve-Placement,
+# expires after `cloudRefusedTtlHours` (config, default 12). Only 64 is cached: 4 (not submitted) is the
+# cloud-down breaker's job, and a real verdict about the work is never a refusal.
+function Get-CloudRefusedFile([string]$ws, $repo, [string]$cmdLine) {
+  $rn = if ($repo) { "$($repo.Name)" } else { '' }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { $h = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$ws|$rn|$cmdLine"))[0..11] | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+  Join-Path (Join-Path $Root 'cloud-refused') "$h.json"
+}
+function Get-CloudRefused([string]$ws, $repo, [string]$cmdLine) {
+  $f = Get-CloudRefusedFile $ws $repo $cmdLine
+  if (-not (Test-Path -LiteralPath $f)) { return $null }
+  try {
+    $d = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json -DateKind String
+    if ((ParseUtc $d.until) -gt (Now)) { return $d }
+    Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+  } catch {}
+  $null
+}
+function Set-CloudRefused([string]$ws, $repo, [string]$cmdLine, [int]$rc) {
+  try {
+    $cfg = Get-Config
+    $ttl = if ($cfg.ContainsKey('cloudRefusedTtlHours')) { [double]$cfg['cloudRefusedTtlHours'] } else { 12.0 }
+    if ($ttl -le 0) { return }
+    $f = Get-CloudRefusedFile $ws $repo $cmdLine
+    $d = Split-Path -Parent $f; if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force $d | Out-Null }
+    $now = Now
+    $rec = [ordered]@{ ws = $ws; repo = $(if ($repo) { "$($repo.Name)" } else { '' }); rc = $rc; at = (Iso $now); until = (Iso $now.AddHours($ttl)); cmd = $cmdLine }
+    [IO.File]::WriteAllText($f, ($rec | ConvertTo-Json -Compress))
+  } catch {}
+}
+
 function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   $tool = if ($env:AGENTQ_CLOUD_TOOL) { $env:AGENTQ_CLOUD_TOOL } else { Join-Path $PSScriptRoot 'agentq-cloud.ps1' }
   if (-not (Test-Path $tool)) { throw "agentq: $tool missing (install agentq cloud)" }
@@ -2270,6 +2319,7 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   # 64 is the same family the land already treats as INFRA (agentq-v2 `$infraCodes[64]`).
   if ($rc -in 4, 64 -and -not (Test-CloudStrict)) {
     [Console]::Error.WriteLine("agentq: cloud:$($placement.ws) did not run the work (exit $rc), running locally")
+    if ($rc -eq 64) { Set-CloudRefused "$($placement.ws)" $repo ($cmdArgs -join ' ') $rc }
     Write-Journal @{ event = 'placement'; resource = 'cloud-fallback'; repo = $(if ($repo) { $repo.Name } else { '' }); where = 'local'; ws = "$($placement.ws)"; reason = "cloud did not run the work (exit $rc), fell back to local"; purpose = $Purpose }
     return
   }
@@ -2694,16 +2744,25 @@ function Invoke-Commit {
 # there is less than 3 holds of history, so the caller prints `unknown (no history)` instead of a number.
 function Get-LandHoldStats([string]$repoName, [int]$days = 3) {
   $res = "land:$repoName"; $since = (Now).AddDays(-$days)
-  $evs = @(Read-Journal 2000 $since $repoName | Where-Object { "$(JProp $_ 'resource')" -eq $res -and (ParseUtcOrNull (JProp $_ 'ts')) } | Sort-Object { ParseUtcOrNull (JProp $_ 'ts') })
+  # Each event's ts/event/session is read and parsed ONCE into a row (2026-12-05): the old form called
+  # ParseUtcOrNull inside Where-Object, again inside Sort-Object, and again for every j of the pair loop -
+  # ~6 s of `agentq status` in codai. Same rows, same stable order, same pairing.
+  $rows = [System.Collections.Generic.List[object]]::new()
+  foreach ($e in @(Read-Journal 2000 $since $repoName)) {
+    if ("$(JProp $e 'resource')" -ne $res) { continue }
+    $t = ParseUtcOrNull (JProp $e 'ts'); if (-not $t) { continue }
+    $rows.Add([pscustomobject]@{ t = $t; ev = "$(JProp $e 'event')"; sess = "$(JProp $e 'session')" })
+  }
+  $evs = @($rows | Sort-Object -Property t -Stable)
   $terminal = @('land', 'land-gate-failed', 'land-push-failed', 'land-conflict', 'land-ungated', 'land-batch')
-  $holds = @(); $lastAcq = $null
+  $holds = [System.Collections.Generic.List[double]]::new(); $lastAcq = $null
   for ($i = 0; $i -lt $evs.Count; $i++) {
-    if ("$(JProp $evs[$i] 'event')" -ne 'acquired') { continue }
-    $at = ParseUtcOrNull (JProp $evs[$i] 'ts'); if (-not $at) { continue }; $sess = "$(JProp $evs[$i] 'session')"; $lastAcq = $at
+    if ($evs[$i].ev -ne 'acquired') { continue }
+    $at = $evs[$i].t; $sess = $evs[$i].sess; $lastAcq = $at
     for ($j = $i + 1; $j -lt $evs.Count; $j++) {
-      $ev = "$(JProp $evs[$j] 'event')"; $et = ParseUtcOrNull (JProp $evs[$j] 'ts'); if (-not $et) { continue }
+      $ev = $evs[$j].ev; $et = $evs[$j].t
       if ($et -le $at) { continue }
-      if ($ev -eq 'acquired' -or (($terminal -contains $ev) -and "$(JProp $evs[$j] 'session')" -eq $sess)) { $holds += ($et - $at).TotalSeconds; break }
+      if ($ev -eq 'acquired' -or (($terminal -contains $ev) -and $evs[$j].sess -eq $sess)) { $holds.Add(($et - $at).TotalSeconds); break }
     }
   }
   if ($holds.Count -lt 3) { return $null }
@@ -2892,15 +2951,92 @@ function Show-Status {
 # throws on a missing property, so read journal fields through JProp.
 function JProp($o, [string]$k) { $p = $o.PSObject.Properties[$k]; if ($p) { $p.Value } else { $null } }
 
+# Every line of a journal file, opened the way Get-Content opens it (shared read/write, so a concurrent
+# appender never makes the reader fail) but enumerated by .NET: Get-Content cost ~670 ms for the 22 MB
+# journal of 2026-12-05 where this costs ~80 ms. StreamReader.ReadLine splits exactly like Get-Content.
+function Read-JournalLines([string]$path) {
+  $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+  $sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)
+  try { , (Split-JournalText $sr.ReadToEnd()) } finally { $sr.Dispose() }
+}
+
+# Lines exactly as TextReader.ReadLine yields them (\r\n, \r or \n ends a line; a final terminator adds
+# no empty line) but split natively: a PowerShell ReadLine loop cost ~5 s for 56 000 lines (2026-12-05)
+# where String.Split costs ~50 ms.
+function Split-JournalText([string]$text) {
+  $out = [System.Collections.Generic.List[string]]::new()
+  if (-not $text) { return , $out }
+  $out.AddRange($text.Split([string[]]@("`r`n", "`r", "`n"), [StringSplitOptions]::None))
+  if ($text.EndsWith("`n") -or $text.EndsWith("`r")) { $out.RemoveAt($out.Count - 1) }
+  , $out
+}
+
+# The last $n lines of a file without reading the whole of it. `Get-Content -Tail 16000` scanned the 22 MB
+# journal for ~750 ms (2026-12-05); this seeks from the end in 1 MB chunks until it holds more than $n
+# newlines, then decodes only that suffix. The suffix starts right after a '\n' byte, which is always a
+# UTF-8 character boundary, and StringReader.ReadLine splits it exactly like Get-Content does.
+function Read-JournalTail([string]$path, [int]$n) {
+  $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+  try {
+    $len = $fs.Length; $out = [System.Collections.Generic.List[string]]::new()
+    if ($len -le 0 -or $n -lt 1) { return , $out }
+    $chunk = 1MB; $pos = $len; $nl = 0
+    while ($pos -gt 0 -and $nl -le $n) {
+      $take = [int][math]::Min([long]$chunk, $pos); $pos -= $take
+      $buf = [byte[]]::new($take); $fs.Position = $pos; $got = 0
+      while ($got -lt $take) { $r = $fs.Read($buf, $got, $take - $got); if ($r -le 0) { break }; $got += $r }
+      # Native IndexOf hops newline to newline; a PowerShell loop over every byte cost ~1 s per MB.
+      $k = [Array]::IndexOf($buf, [byte]10, 0, $got)
+      while ($k -ge 0) { $nl++; $k = if ($k + 1 -lt $got) { [Array]::IndexOf($buf, [byte]10, $k + 1, $got - $k - 1) } else { -1 } }
+    }
+    $size = [int]($len - $pos); $all = [byte[]]::new($size); $fs.Position = $pos; $got = 0
+    while ($got -lt $size) { $r = $fs.Read($all, $got, $size - $got); if ($r -le 0) { break }; $got += $r }
+    $from = 0
+    if ($pos -gt 0) { $from = [Array]::IndexOf($all, [byte]10) + 1 }
+    elseif ($got -ge 3 -and $all[0] -eq 0xEF -and $all[1] -eq 0xBB -and $all[2] -eq 0xBF) { $from = 3 }
+    $out = Split-JournalText ([Text.Encoding]::UTF8.GetString($all, $from, $got - $from))
+    if ($out.Count -gt $n) { $out.RemoveRange(0, $out.Count - $n) }
+    , $out
+  } finally { $fs.Dispose() }
+}
+
+# Parse journal lines. ONE ConvertFrom-Json over a JSON array of every line is ~2x cheaper than one call
+# per line (16 000 lines: 1.06 s vs 2.19 s, 2026-12-05) and yields the identical objects. A malformed line
+# breaks the array parse, and a line that is not exactly one object would shift the count - either case
+# falls back to the old per-line parse, which skips just the bad line(s), so the result never changes.
+function ConvertFrom-JournalLines($lines) {
+  $keep = [System.Collections.Generic.List[string]]::new()
+  foreach ($s in $lines) { if ($s -and $s.Trim()) { $keep.Add($s) } }
+  if ($keep.Count -eq 0) { return @() }
+  $arr = $null
+  try { $arr = ('[' + [string]::Join(',', $keep) + ']') | ConvertFrom-Json -DateKind String -NoEnumerate -ErrorAction Stop } catch { $arr = $null }
+  $ok = ($null -ne $arr) -and ($arr -is [array]) -and ($arr.Count -eq $keep.Count)
+  if ($ok) { foreach ($x in $arr) { if ($x -isnot [pscustomobject]) { $ok = $false; break } } }
+  if (-not $ok) { $arr = @(foreach ($s in $keep) { try { $s | ConvertFrom-Json -DateKind String } catch { $null } }) }
+  $out = [System.Collections.Generic.List[object]]::new()
+  foreach ($x in $arr) { if ($x) { $out.Add($x) } }
+  $out.ToArray()
+}
+
+# A repo name is matched against the RAW line before any JSON is parsed. Every item Read-Journal keeps
+# for a repo has `repo -eq <name>` or <name> inside `resource`, so its line contains the name (both
+# comparisons ignore case, so does this one) - a superset, and the exact filter still runs afterwards.
+# Only plain names qualify: anything JSON might escape is left to the exact filter alone.
+function Get-JournalRepoNeedle([string]$repoName) {
+  if ($repoName -and $repoName -match '^[A-Za-z0-9._-]+$') { $repoName } else { $null }
+}
+
 function Read-Journal([int]$n, $since, [string]$repoName) {
   $files = @(Get-JournalFiles)
   $script:JrnlBad = 0
   if (-not $files) { return @() }
+  $needle = Get-JournalRepoNeedle $repoName
   if ($n -gt 0) {
     # The tail is what almost every caller wants, and the same tail is asked for several times per command.
-    $items = @(Get-JournalTailItems ([math]::Max($n * 8, 400)))
+    # With a repo, only the tail lines naming it are parsed (2026-12-05: 4 311 of 16 000 for codai) - the
+    # exact repo filter and the `-Last $n` below then see the very same items as before.
+    $items = @(Get-JournalTailItems ([math]::Max($n * 8, 400)) $(if ($needle) { @($needle) } else { $null }))
   } else {
-    $lines = foreach ($jf in $files) { Get-Content $jf }
     # PERF (2026-11-26). The journal is one append-only file that reached 42 MB / 97 000 lines, and a
     # `since` query used to ConvertFrom-Json EVERY line and then ParseUtc each one to compare (measured
     # 6.1 s + 9.8 s on this machine for a 12 h window - the single biggest cost in `agentq since`, which
@@ -2909,14 +3045,21 @@ function Read-Journal([int]$n, $since, [string]$repoName) {
     # cheap native IndexOf/Substring below cuts the set to the window BEFORE any JSON is parsed; the exact
     # filter still runs afterwards, and the cheap one was proved to select the identical set
     # (4211 = 4211 for a 12 h window). Keep the exact filter: this is a pre-filter, never a substitute.
-    if ($since) {
-      $cutStr = ([datetime]$since).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')
-      $lines = @($lines | Where-Object {
-          $i = $_.IndexOf('"ts":"')
-          ($i -ge 0) -and ($i + 25 -le $_.Length) -and ($_.Substring($i + 6, 19) -ge $cutStr)
-        })
+    # 2026-12-05: the same prefilter as a plain loop (a Where-Object scriptblock cost 2.0 s for 55 000
+    # lines), plus the repo-name needle, so `since` parses only its own repo's lines.
+    $cutStr = if ($since) { ([datetime]$since).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') } else { $null }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($jf in $files) {
+      foreach ($s in (Read-JournalLines $jf)) {
+        if ($cutStr) {
+          $i = $s.IndexOf('"ts":"')
+          if (-not (($i -ge 0) -and ($i + 25 -le $s.Length) -and ($s.Substring($i + 6, 19) -ge $cutStr))) { continue }
+        }
+        if ($needle -and $s.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        $lines.Add($s)
+      }
     }
-    $items = @($lines | ForEach-Object { try { $_ | ConvertFrom-Json -DateKind String } catch { $null } } | Where-Object { $_ })
+    $items = @(ConvertFrom-JournalLines $lines)
     if ($files.Count -gt 1) { $items = @($items | Sort-Object { "$(JProp $_ 'ts')" }) }
   }
   # A malformed/disguised `ts` (a stamp, a truncated value) must be treated as unknown, never throw:
@@ -2924,13 +3067,22 @@ function Read-Journal([int]$n, $since, [string]$repoName) {
   # the comparison DROPS it instead of aborting the whole filter.
   # A SILENT skip is a hole nobody sees, so the count is exposed for the calling verb to print.
   $script:JrnlBad = 0
-  if ($since) { $items = @($items | Where-Object { $t = ParseUtcOrNull (JProp $_ 'ts'); if (-not $t) { if ((JProp $_ 'ts')) { $script:JrnlBad++ } }; $t -and $t -ge $since }) }
+  if ($since) {
+    $items = @(foreach ($it in $items) {
+        $t = ParseUtcOrNull (JProp $it 'ts')
+        if (-not $t) { if ((JProp $it 'ts')) { $script:JrnlBad++ }; continue }
+        if ($t -ge $since) { $it }
+      })
+  }
   # The regex is constant, so build it ONCE: the old form compiled it again for every item.
   if ($repoName) {
     $rxRepo = "(^|:)$([regex]::Escape($repoName))(:|$)"
-    $items = @($items | Where-Object { ($_.PSObject.Properties.Name -contains 'repo' -and $_.repo -eq $repoName) -or ("$(JProp $_ 'resource')" -match $rxRepo) })
+    $items = @(foreach ($it in $items) {
+        $rp = $it.PSObject.Properties['repo']
+        if (($rp -and $rp.Value -eq $repoName) -or ("$(JProp $it 'resource')" -match $rxRepo)) { $it }
+      })
   }
-  if ($n -gt 0) { $items = @($items | Select-Object -Last $n) }
+  if ($n -gt 0 -and $items.Count -gt $n) { $items = @($items[($items.Count - $n)..($items.Count - 1)]) }
   $items
 }
 
@@ -2951,17 +3103,19 @@ function Get-JournalTailItems([int]$nLines, [string[]]$only = $null) {
   } else {
     $files = @(Get-JournalFiles)
     if ($files) {
-      $lines = foreach ($jf in $files) { Get-Content $jf -Tail $nLines }
+      $lines = [System.Collections.Generic.List[string]]::new()
+      foreach ($jf in $files) { $lines.AddRange((Read-JournalTail $jf $nLines)) }
       # `only`: parse nothing that cannot match, the same trick the `since` prefilter uses. A caller that
       # wants one event kind used to ConvertFrom-Json all 4 000 tail lines to keep 25 of them (measured
       # 2026-11-26: 629 ms per call, and it is called on every `status`). A false positive only costs a
-      # parse - the caller's own exact filter still runs on the parsed item.
+      # parse - the caller's own exact filter still runs on the parsed item. Case-insensitive, so a
+      # repo needle also keeps the lines whose `repo` differs from it only in case (`-eq` ignores case).
       if ($only) {
         $keep = [System.Collections.Generic.List[string]]::new()
-        foreach ($s in $lines) { foreach ($m in $only) { if ($s.Contains($m)) { $keep.Add($s); break } } }
+        foreach ($s in $lines) { foreach ($m in $only) { if ($s.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $keep.Add($s); break } } }
         $lines = $keep
       }
-      $items = @($lines | ForEach-Object { try { $_ | ConvertFrom-Json -DateKind String } catch { $null } } | Where-Object { $_ })
+      $items = @(ConvertFrom-JournalLines $lines)
       if ($files.Count -gt 1) { $items = @($items | Sort-Object { "$(JProp $_ 'ts')" }) }
       if (-not $script:JTail) { $script:JTail = @{} }
       $script:JTail[$key] = $items
