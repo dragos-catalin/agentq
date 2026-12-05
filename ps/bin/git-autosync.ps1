@@ -400,7 +400,27 @@ function Invoke-AutosyncDoctor {
   $staleN = 0
   foreach ($rp in $Repo) {
     $sd = Get-StaleDirty $rp
-    if ($sd.n) { $out.Add("WARN $(Split-Path $rp -Leaf): $($sd.n) dirty path(s) idle > $($sd.hours)h (oldest $($sd.oldestH)h: $($sd.sample)) - autosync never commits them; resolve with agentq commit -Paths <paths>, or the scheduled task codai-archive-drafts (archives to refs/heads/drafts/<repo>/<ts>, lossless)"); $warn++; $staleN++ }
+    if ($sd.n) {
+      $out.Add("WARN $(Split-Path $rp -Leaf): $($sd.n) dirty path(s) idle > $($sd.hours)h (oldest $($sd.oldestH)h: $($sd.sample)) - autosync never commits them; resolve with agentq commit -Paths <paths>, or the scheduled task codai-archive-drafts (archives to refs/heads/drafts/<repo>/<ts>, lossless)")
+      $warn++; $staleN++
+      # POLICY (2026-12-05): a WARN nobody reads does not resolve a draft, so when the owner IS identifiable
+      # (the repo address) autosync TELLS them - at most once a day per repo. It still never commits or
+      # touches anyone's edit itself; that rule is unchanged. Best effort: a failure here must not break a pass.
+      try {
+        $leafN = Split-Path $rp -Leaf
+        $stn = Get-State
+        if (-not $stn.ContainsKey('staleNotified')) { $stn['staleNotified'] = @{} }
+        $lastN = $stn['staleNotified'][$leafN]
+        if (-not $lastN -or ([DateTime]::UtcNow - [DateTime]$lastN).TotalHours -ge 24) {
+          $aq = Join-Path $HOME '.copilot\bin\agentq.ps1'
+          if (Test-Path $aq) {
+            $msgN = "[autosync] $($sd.n) uncommitted path(s) idle > $($sd.hours)h in this repo (oldest $($sd.oldestH)h, e.g. $($sd.sample)). autosync will never commit another agent's edit, so resolve it yourself: agentq commit -Paths <paths>, or the every-4h task codai-archive-drafts archives it to refs/heads/drafts/<repo>/<ts> losslessly."
+            & pwsh -NoProfile -File $aq ask -To "repo:$leafN" -Message $msgN *> $null
+            if ($LASTEXITCODE -eq 0) { $stn['staleNotified'][$leafN] = Iso ([DateTime]::UtcNow); Set-State $stn }
+          }
+        }
+      } catch { }
+    }
   }
   if (-not $staleN) { $out.Add("OK   no dirty path idle > $(Get-StaleDirtyHours)h in any configured repo") }
   @{ lines = $out; bad = $bad; warn = $warn }
