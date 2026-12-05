@@ -354,6 +354,8 @@ $map = [ordered]@{
   # Pinned by the same suite, which checks it byte-for-byte against the live copy and that it still
   # declares the task name, the wrapper and a read-back of the registration.
   'bin\install-stray-reaper-task.ps1' = 'bin\install-stray-reaper-task.ps1'
+  # 2026-12-05: the agent-work archive the reaper dot-sources (fail closed when missing) - ADR 0015.
+  'bin\work-archive.ps1' = 'bin\work-archive.ps1'; 'tests\test-work-archive.ps1' = 'bin\test-work-archive.ps1'
   # 2026-11-22: static guard for the script-scope clobber class (a top-level `$null` reset after a real
   # value). A suite in run-all belongs in this map too, or the install gate cannot run what it never
   # installed - the same gap `test-land-default-gate.ps1` had (see the note above).

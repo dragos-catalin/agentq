@@ -30,6 +30,17 @@
   - E:\gh\.scratch (what scratch-dir.ps1 hands out), older than 3 days        -> whole entry
   - %TEMP% dirs and files by name pattern                                    -> whole entry
   - %TEMP% anything else older than -TempDays (default 2)                    -> whole entry
+  - E:\gh\.wt\_orphans, E:\gh\.wt\_bundles, older than 3 days                 -> whole entry
+  - E:\gh\<repo>\.copilot-tmp\<dir>, older than 14 days                     -> whole entry
+
+.AGENT WORK IS ARCHIVED FIRST (fail closed)
+  Drive-root scratch dirs, C:\memories, C:\temp, E:\scratch, E:\gh\.scratch, the .wt rescue roots and
+  .copilot-tmp hold the work of agents that may have been interrupted. Each such entry is:
+    - pinned forever by a KEEP or .keep file at its top level (named as a NOTE, never deleted);
+    - aged by the newest write anywhere inside, not by the top folder's own stamp;
+    - snapshotted by work-archive.ps1 into E:\gh\.archive\agent-work.git BEFORE deletion. If the
+      archive cannot be loaded or the save fails, the entry is KEPT, not deleted.
+  Recover with: work-archive.ps1 list [-Filter <name>]  /  restore -Ref <ref> -To <empty dir>.
 
 .WHAT IT ONLY NAMES (never deletes, in either mode)
   - A drive-root directory holding a .git and a package.json / pnpm-workspace.yaml (a hand-clone).
@@ -138,10 +149,31 @@ $script:freed = [long]0
 $script:actions = New-Object System.Collections.Generic.List[string]
 # Counted apart from the actions: a note is a sighting, not something this run did.
 $script:notes = 0
+$script:archived = 0
+
+# The work archive is loaded from the script's own directory (install.ps1 deploys both side by side).
+# If it cannot be loaded, every -Archive location is kept this run instead of deleted.
+$script:archiveReady = $false
+$script:archiveLoadError = ''
+try {
+  . (Join-Path $PSScriptRoot 'work-archive.ps1') -Library
+  if (-not (Get-Command Save-AgentWork -ErrorAction SilentlyContinue)) { throw 'Save-AgentWork not defined' }
+  $script:archiveReady = $true
+} catch { $script:archiveLoadError = $_.Exception.Message }
 
 # $Item is the FileSystemInfo the caller ALREADY has from its Get-ChildItem. Passing it avoids a
 # second Get-Item syscall per entry, which on 86 821 entries is another ~90 s of the run.
-function Remove-Junk([string]$path, [datetime]$cutoff, [string[]]$blockedBy, $Item) {
+#
+# -Archive marks a location where AGENT WORK lives (scratch-dir.ps1 handouts, .copilot-tmp, worktree
+# rescue bundles, drive-root hand-clones). Deleting those lost real work: an interrupted agent's
+# whole tracker programme sat in E:\gh\.scratch three days from deletion (2026-12-05), and the next
+# agent only found it by luck. For such an entry the rules are:
+#   - a KEEP or .keep file at its top level pins it: never deleted, named as a NOTE;
+#   - age is the NEWEST write anywhere inside, not the top folder's stamp (which NTFS only moves when
+#     a direct child changes, so a dir worked in for days still looks old);
+#   - it is snapshotted into the work archive (work-archive.ps1) BEFORE deletion, and a failed or
+#     unavailable archive means it is NOT deleted (fail closed).
+function Remove-Junk([string]$path, [datetime]$cutoff, [string[]]$blockedBy, $Item, [switch]$Archive) {
   $item = $Item
   if (-not $item) {
     if (-not (Test-Path -LiteralPath $path)) { return }
@@ -149,8 +181,23 @@ function Remove-Junk([string]$path, [datetime]$cutoff, [string[]]$blockedBy, $It
   }
   if (-not $item) { return }
   if ($item.LastWriteTime -gt $cutoff) { $script:actions.Add("SKIP   (recent)   $path"); return }
+  if ($Archive) {
+    if ($item.PSIsContainer -and ((Test-Path -LiteralPath (Join-Path $path 'KEEP')) -or (Test-Path -LiteralPath (Join-Path $path '.keep')))) {
+      $script:notes++
+      $script:actions.Add("NOTE   (KEEP marker - pinned, NOT deleted) $path")
+      return
+    }
+    if ($item.PSIsContainer -and $script:archiveReady) {
+      $newest = Get-NewestWriteTime -Path $path -StopIfNewerThan $cutoff
+      if ($newest -gt $cutoff) { $script:actions.Add("SKIP   (recent inside) $path"); return }
+    }
+  }
   if (Test-Blocked $blockedBy) { $script:actions.Add("SKIP   (proc live) $path"); return }
   if (Test-InUse $path) { $script:actions.Add("SKIP   (in use)   $path"); return }
+  if ($Archive -and -not $script:archiveReady) {
+    $script:actions.Add("KEPT   (work archive unavailable - fail closed: $script:archiveLoadError) $path")
+    return
+  }
   # Size with the .NET enumerator, not `Get-ChildItem -Recurse | Measure-Object`. %TEMP% holds 86 821
   # entries on this machine and the cmdlet pipeline costs ~3 ms per call, i.e. ~8 minutes of CPU per
   # run for numbers nobody reads twice (measured 2026-11-26). EnumerateFiles hands back FileInfo
@@ -163,8 +210,20 @@ function Remove-Junk([string]$path, [datetime]$cutoff, [string[]]$blockedBy, $It
     } catch {}
   } else { $sz = $item.Length }
   if ($null -eq $sz) { $sz = 0 }
-  if ($Report) { $script:actions.Add(("WOULD  {0,10:N1} MB  {1}" -f ($sz / 1MB), $path)) }
+  if ($Report) {
+    $verb = if ($Archive) { 'WOULD ARCHIVE+DEL' } else { 'WOULD' }
+    $script:actions.Add(("{0}  {1,10:N1} MB  {2}" -f $verb, ($sz / 1MB), $path))
+  }
   else {
+    if ($Archive) {
+      $saved = Save-AgentWork -Path $path -Source 'stray-reaper'
+      if (-not $saved.Ok) {
+        $script:actions.Add("KEPT   (archive failed - fail closed: $($saved.Error)) $path")
+        return
+      }
+      $script:archived++
+      $script:actions.Add(("ARCH   {0,6} files  {1}  {2}" -f $saved.Files, $saved.Ref, $path))
+    }
     try {
       Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
       # $script: is required: a bare $freed here would be a function-local copy and the summary
@@ -196,7 +255,7 @@ foreach ($root in $driveRoots) {
       if ($_.Name -match '^(dsc|gwlazy|scratch-)') { return $true }
       if ($_.Name -eq '.pnpm-store') { return ($pnpmStoreDrives -contains $drive) }
       return $false
-    } | ForEach-Object { Remove-Junk $_.FullName $cutMin @() $_ }
+    } | ForEach-Object { Remove-Junk $_.FullName $cutMin @() $_ -Archive:($_.Name -ne '.pnpm-store') }
 }
 
 # 1b. Drive-root VISIBILITY. The matcher above knows three name prefixes, and widening it so that it
@@ -225,15 +284,18 @@ foreach ($root in $driveRoots) {
 # recreated one is swept instead of accumulating.
 foreach ($parent in @('C:\memories', 'C:\temp', 'C:\symcache', 'E:\scratch')) {
   if (-not (Test-Path -LiteralPath $parent)) { continue }
+  # C:\symcache is debugger symbol downloads; the other three are where agents have parked work.
+  $arch = $parent -ne 'C:\symcache'
   Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue |
-    ForEach-Object { Remove-Junk $_.FullName $cutMin @() $_ }
+    ForEach-Object { Remove-Junk $_.FullName $cutMin @() $_ -Archive:$arch }
 }
 
 # 2b. The sanctioned scratch root handed out by scratch-dir.ps1. One predictable place instead of a
 #     new folder per drive root; anything a session still needs is younger than the keep window.
 if (Test-Path -LiteralPath 'E:\gh\.scratch') {
   Get-ChildItem -LiteralPath 'E:\gh\.scratch' -Force -ErrorAction SilentlyContinue |
-    ForEach-Object { Remove-Junk $_.FullName $now.AddDays(-3) @() $_ }
+    Where-Object { $_.Name -ne '.pnpm-store' } |
+    ForEach-Object { Remove-Junk $_.FullName $now.AddDays(-3) @() $_ -Archive }
 }
 
 # 2c. Worktree bookkeeping under E:\gh\.wt (measured 2026-11-27).
@@ -254,7 +316,7 @@ if (Test-Path -LiteralPath $wtRoot) {
     $p = Join-Path $wtRoot $sub
     if (-not (Test-Path -LiteralPath $p)) { continue }
     Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue |
-      ForEach-Object { Remove-Junk $_.FullName $now.AddDays(-3) @() $_ }
+      ForEach-Object { Remove-Junk $_.FullName $now.AddDays(-3) @() $_ -Archive }
   }
   Get-ChildItem -LiteralPath $wtRoot -Force -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -notin @('_orphans', '_bundles') } |
@@ -392,12 +454,17 @@ Get-ChildItem -LiteralPath 'E:\gh' -Directory -Force -ErrorAction SilentlyContin
     Get-ChildItem -LiteralPath $tmp -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
       if ($_.Name -in $keepTmp) { return }
       if (Test-InUse $_.FullName) { $script:actions.Add("SKIP   (in use)      $($_.FullName)"); return }
-      Remove-Junk $_.FullName $cutRepo @() $_
+      Remove-Junk $_.FullName $cutRepo @() $_ -Archive
     }
   }
 
+# Pack the loose objects this run wrote (one pack instead of thousands of files); never prunes refs.
+if (-not $Report -and $script:archived -gt 0) {
+  try { Optimize-WorkArchive } catch { $script:actions.Add("FAIL   (archive optimize) $($_.Exception.Message)") }
+}
+
 $script:actions | ForEach-Object { Add-Content -LiteralPath $Log -Value $_ }
-$summary = "=== $stamp done: {0} action(s), {1:N1} MB freed ({2} temp entries considered); {3} drive-root note(s)" -f `
-  ($script:actions.Count - $script:notes), ($script:freed / 1MB), $covered.Count, $script:notes
+$summary = "=== $stamp done: {0} action(s), {1:N1} MB freed, {4} archived first ({2} temp entries considered); {3} note(s)" -f `
+  ($script:actions.Count - $script:notes), ($script:freed / 1MB), $covered.Count, $script:notes, $script:archived
 Add-Content -LiteralPath $Log -Value $summary
 if ($Report) { $script:actions + $summary } else { $summary }

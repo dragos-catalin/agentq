@@ -191,5 +191,68 @@ Check 'the log rotation exists exactly once' ($rot.Count -eq 1) "got $($rot.Coun
 Check 'the log rotation cannot abort the sweep' (($rot.Count -eq 1) -and ($rot[0] -match '-ErrorAction SilentlyContinue')) "got: $($rot -join ' | ')"
 Check 'the rotation gate is still two megabytes' (($lines | Where-Object { $_ -match '\.Length -gt 2MB' }).Count -eq 1)
 
+# --- (8) agent work is ARCHIVED before deletion, and a failed archive deletes nothing --------------
+# 2026-12-05: an interrupted agent's whole tracker programme sat in E:\gh\.scratch three days from
+# this sweeper. Behavioural, not textual: the real Remove-Junk is lifted out of the AST and run on a
+# hermetic temp tree with Save-AgentWork stubbed, so moving the archive call after Remove-Item,
+# dropping the fail-closed return, or forgetting the KEEP marker each turns a check red.
+$fnNames = @('Remove-Junk', 'Test-Blocked', 'Test-InUse')
+$fnText = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $fnNames -contains $n.Name }, $true) |
+    ForEach-Object { $_.Extent.Text }) -join "`n"
+Check 'Remove-Junk, Test-Blocked and Test-InUse are all found' (([regex]::Matches($fnText, '(?m)^function ')).Count -eq 3)
+$wa = Join-Path (Split-Path -Parent $Tool) 'work-archive.ps1'
+Check 'work-archive.ps1 sits next to the reaper (it is dot-sourced from $PSScriptRoot)' (Test-Path -LiteralPath $wa)
+Check 'the reaper loads the archive library from its own directory' ($raw -match [regex]::Escape(". (Join-Path `$PSScriptRoot 'work-archive.ps1') -Library"))
+foreach ($loc in @(
+    @{ N = 'E:\gh\.scratch'; Rx = "Remove-Junk \`$_\.FullName \`$now\.AddDays\(-3\) @\(\) \`$_ -Archive\s*\}\s*$" }
+    @{ N = '.copilot-tmp'; Rx = 'Remove-Junk \$_\.FullName \$cutRepo @\(\) \$_ -Archive\s*$' })) {
+  Check "the $($loc.N) pass archives first (-Archive)" (@($lines | Where-Object { $_ -match $loc.Rx }).Count -ge 1)
+}
+Check 'the _orphans/_bundles pass archives first (-Archive)' (@($lines | Where-Object { $_ -match 'AddDays\(-3\) @\(\) \$_ -Archive' }).Count -eq 2)
+
+if ((([regex]::Matches($fnText, '(?m)^function ')).Count -eq 3) -and (Test-Path -LiteralPath $wa)) {
+  $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("stray-reaper-arch-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+  New-Item -ItemType Directory -Path $tmpRoot | Out-Null
+  try {
+    $probe = {
+      param($fnText, $wa, $dir, [bool]$ready, [bool]$saveOk, [bool]$report)
+      . $wa -Library
+      $script:actions = New-Object System.Collections.Generic.List[string]
+      $script:notes = 0; $script:archived = 0; $script:freed = [long]0
+      $script:archiveReady = $ready; $script:archiveLoadError = 'stub'
+      $script:saveCalls = 0
+      $Report = $report; $rxLiveCmd = $null; $rxLiveTempCmd = $null; $liveNames = @()
+      function Save-AgentWork { param($Path, $Source) $script:saveCalls++; [pscustomobject]@{ Ok = $saveOk; Files = 1; Ref = 'refs/archive/x'; Error = 'stub-fail' } }
+      . ([ScriptBlock]::Create($fnText))
+      Remove-Junk $dir (Get-Date).AddDays(-3) @() $null -Archive
+      [pscustomobject]@{ Exists = (Test-Path -LiteralPath $dir); Actions = @($script:actions); Saves = $script:saveCalls; Archived = $script:archived }
+    }
+    function New-OldDir([string]$name, [switch]$Keep, [switch]$FreshInside) {
+      $d = Join-Path $tmpRoot $name
+      New-Item -ItemType Directory -Path (Join-Path $d 'sub') -Force | Out-Null
+      Set-Content -LiteralPath (Join-Path $d 'sub\plan.md') -Value 'work'
+      if ($Keep) { Set-Content -LiteralPath (Join-Path $d 'KEEP') -Value '' }
+      $old = (Get-Date).AddDays(-10)
+      Get-ChildItem -LiteralPath $d -Recurse -Force | ForEach-Object { $_.LastWriteTime = $old }
+      if ($FreshInside) { (Get-Item -LiteralPath (Join-Path $d 'sub\plan.md')).LastWriteTime = Get-Date }
+      (Get-Item -LiteralPath (Join-Path $d 'sub')).LastWriteTime = $old
+      (Get-Item -LiteralPath $d).LastWriteTime = $old
+      return $d
+    }
+    $r = & $probe $fnText $wa (New-OldDir 'ok') $true $true $false
+    Check 'an old entry is archived, then deleted' ((-not $r.Exists) -and $r.Saves -eq 1 -and $r.Archived -eq 1 -and ($r.Actions -match '^ARCH').Count -eq 1) "exists=$($r.Exists) saves=$($r.Saves) $($r.Actions -join ' | ')"
+    $r = & $probe $fnText $wa (New-OldDir 'fail') $true $false $false
+    Check 'a failed archive KEEPS the entry (fail closed)' ($r.Exists -and ($r.Actions -match '^KEPT').Count -eq 1) "exists=$($r.Exists) $($r.Actions -join ' | ')"
+    $r = & $probe $fnText $wa (New-OldDir 'noarch') $false $true $false
+    Check 'an unavailable archive KEEPS the entry and never calls save' ($r.Exists -and $r.Saves -eq 0 -and ($r.Actions -match '^KEPT').Count -eq 1) "exists=$($r.Exists) $($r.Actions -join ' | ')"
+    $r = & $probe $fnText $wa (New-OldDir 'pinned' -Keep) $true $true $false
+    Check 'a KEEP marker pins the entry' ($r.Exists -and $r.Saves -eq 0 -and ($r.Actions -match 'KEEP marker').Count -eq 1) "exists=$($r.Exists) $($r.Actions -join ' | ')"
+    $r = & $probe $fnText $wa (New-OldDir 'busy' -FreshInside) $true $true $false
+    Check 'a fresh write deep inside keeps an old-looking entry' ($r.Exists -and $r.Saves -eq 0 -and ($r.Actions -match 'recent inside').Count -eq 1) "exists=$($r.Exists) $($r.Actions -join ' | ')"
+    $r = & $probe $fnText $wa (New-OldDir 'report') $true $true $true
+    Check 'report mode archives nothing and deletes nothing' ($r.Exists -and $r.Saves -eq 0 -and ($r.Actions -match '^WOULD ARCHIVE\+DEL').Count -eq 1) "exists=$($r.Exists) $($r.Actions -join ' | ')"
+  } finally { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Host "stray-reaper: $script:Pass passed, $script:Fail failed" -ForegroundColor $(if ($script:Fail) { 'Red' } else { 'Green' })
 exit $(if ($script:Fail) { 1 } else { 0 })

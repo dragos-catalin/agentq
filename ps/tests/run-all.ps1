@@ -366,6 +366,9 @@ $suites = [ordered]@{
   # `agentq-cloud-prod` is never reaped) and its task name / log path against the live copy. Paired with the
   # install.ps1 map entry in this same slice - 'install wiring' pins the two together.
   'stray reaper'   = @('-File', (Join-Path $PSScriptRoot 'test-stray-reaper.ps1'), '-Tool', (Join-Path $bin 'stray-reaper.ps1'))
+  # 2026-12-05: the content-deduplicated git archive the reaper saves agent work into BEFORE deleting it
+  # (ADR 0015). Hermetic: points AGENTQ_WORK_ARCHIVE at a temp bare repo and round-trips save/list/restore.
+  'work archive'   = @('-File', (Join-Path $PSScriptRoot 'test-work-archive.ps1'), '-Tool', (Join-Path $bin 'work-archive.ps1'))
   # 2026-11-22: the shared-clone janitor. It builds throwaway bare origins + clones under %TEMP% and
   # drives the REAL agentq publish, with the log/backup/coord roots and AGENTQ_HOME/AGENTQ_CONFIG all
   # redirected into the scratch dir, so nothing touches a real shared clone. Dry-run by default; the
