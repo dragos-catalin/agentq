@@ -346,7 +346,11 @@ $script:StillWorking = @(
     # purpose: ConvertTo-AsciiFold has already removed the diacritics, so one
     # pattern covers "ramas" and "rămas" alike.
     '(?im)^\s*[\*\-#>\s]*[^\n]{0,40}?\b(ramas|ramase)\b[^\n]{0,50}[:\u2014\u2013]',
-    '(?i)\b(ramas|ramase)\b[^\n]{0,25}\b(deschis|deschise|de facut|de reparat|de validat|de trimis|pentru)\b',
+    # 2026-12-05: negation guard. "Nu a ramas niciun element deschis" / "nimic nu a ramas
+    # deschis" MEAN nothing is outstanding, but the bare phrase matched and BLOCKED a correct
+    # closure (a real false positive: it blocked the agent that had just fixed the hook). .NET
+    # regex supports variable-length lookbehind, so the negation is asserted directly.
+    '(?i)(?<!\bnu )(?<!\bnu a )(?<!\bnu au )(?<!\bnimic )(?<!\bniciun )(?<!\bnicio )\b(ramas|ramase)\b[^\n]{0,25}\b(deschis|deschise|de facut|de reparat|de validat|de trimis|pentru)\b',
     # "**Tracker-e deschise, ca fapt:**" / "Trackere: ... `todo` datate": the
     # tracker law (request-intake.md) makes a closing message NAME the open rows,
     # and a name that opens the next chat instead of the work is the leak.

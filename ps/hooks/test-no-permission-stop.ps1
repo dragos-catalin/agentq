@@ -319,6 +319,12 @@ Assert-Case 'a: picking up the next row' 'Picking up the next row now — the ce
 Assert-Case 'a: the remaining rows' 'Registry regenerated. The remaining rows:' $true
 Assert-Case 'a: onto the next problem' 'Corroborated the witnesses; onto the next problem.' $true
 Assert-Case 'a: the remaining rows ARE done -> not blocked' 'Registry regenerated; the remaining rows are done and verified on origin/main.' $false
+# 2026-12-05 false positive (it blocked the agent that had just fixed the hook): "Nu a ramas
+# niciun element deschis" MEANS nothing is outstanding, but the bare 'ramas ... deschis' cue
+# matched. The negation guards fix it; the un-negated twin must still block.
+Assert-Case 'negation: nothing left open is NOT outstanding' 'Obiectivul este incheiat integral si verificat. Nu a ramas niciun element deschis la acest obiectiv.' $false
+Assert-Case 'negation (accented): nothing left open' 'Obiectivul este încheiat integral și verificat. Nu a rămas niciun element deschis.' $false
+Assert-Case 'contrast: a real remaining row still blocks' 'Obiectivul e incheiat. A ramas randul SC-0086 deschis, de validat.' $true
 
 Write-Host "`n== new-chat cue without a prompt is not an ending (user 2026-11-30) ==" -ForegroundColor Cyan
 # Measured over the last 30 h: 12 endings mentioned a handoff/new chat, 11 shipped no
