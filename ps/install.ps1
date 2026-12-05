@@ -68,6 +68,10 @@ $map = [ordered]@{
   # the suite proves the no-ticket block still holds. Paired with the run-all.ps1 entry in the same
   # slice - 'install wiring' pins the two.
   'hooks\lib\CommandTicket.ps1' = 'hooks\lib\CommandTicket.ps1'
+  # 2026-12-05: 'archive drafts' was registered in run-all.ps1 and gateSuites without these two keys, so
+  # 'install wiring' turned the whole install gate red and no install could land.
+  'bin\git-archive-drafts.ps1' = 'bin\git-archive-drafts.ps1'
+  'tests\test-git-archive-drafts.ps1' = 'bin\test-git-archive-drafts.ps1'
   'hooks\command-ticket.ps1' = 'hooks\command-ticket.ps1'
   'tests\test-command-ticket.ps1' = 'hooks\test-command-ticket.ps1'
   # 2026-11-25: the other half of the rule - a file CREATED into a repo that owns formatter settings is

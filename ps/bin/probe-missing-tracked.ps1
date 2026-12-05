@@ -25,7 +25,7 @@
 #
 # ENCODING
 #   git writes paths as raw UTF-8 bytes. Reading that through PowerShell's console codepage
-#   corrupts non-ASCII names (`ø` -> `├╕`) and turns files that ARE present into false "missing"
+#   corrupts non-ASCII names (U+00F8 -> U+251C U+2555) and turns files that ARE present into false "missing"
 #   hits (measured: 4 mmo sample WAV/MP3 files). So git here is spawned through an explicit
 #   Process whose StandardOutputEncoding is UTF-8, and paths round-trip byte-exactly: the same
 #   string is used for the filesystem test, the parent-dir lookup and the HEAD lookup.

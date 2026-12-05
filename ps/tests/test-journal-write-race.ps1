@@ -25,6 +25,10 @@ New-Item -ItemType Directory -Force -Path $store | Out-Null
 $journal = Join-Path $store 'journal.jsonl'
 $env:AGENTQ_HOME = $store
 $env:AGENTQ_NO_JOBOBJ = '1'
+# Both behaviours are properties of a LOCAL run (its own journal write, its own process priority). Since the
+# cloud-default placement (e95218f) an unpinned `agentq run` goes to the pool and journals only
+# cloud-queued/cloud-done, so all three 'done' checks saw rows=0 while the code under test was fine.
+$env:AGENTQ_WHERE = 'local'
 $repoTop = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 # One `agentq run` of a trivial command, optionally while this process holds the journal EXCLUSIVELY
