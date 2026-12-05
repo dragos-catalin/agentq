@@ -111,7 +111,11 @@ function Set-BlockStreak([int]$n) {
 function Write-StopBlock([string]$reason) {
     # Current Local reads only hookSpecificOutput; top-level fields retain
     # compatibility with CLI harnesses. Exactly one JSON document on stdout.
-    @{ decision = 'block'; reason = $reason; hookSpecificOutput = @{
+    # 2026-12-04 fix: do NOT repeat $reason in a top-level field as well -- with both
+    # present the Local harness surfaced the SAME text twice to the user (seen on every
+    # research-latch block). Keep `decision` at top level for older CLI harnesses, but
+    # carry the reason exactly once.
+    @{ decision = 'block'; hookSpecificOutput = @{
         hookEventName = 'Stop'; decision = 'block'; reason = $reason
     } } | ConvertTo-Json -Compress -Depth 5 | Write-Output
 }
@@ -309,7 +313,12 @@ try {
     if (Test-Path $rcLib) {
         . $rcLib
         $rcLatch = Get-ResearchContinueLatch
-        if ($rcLatch) {
+        # 2026-12-05 (owner-ticked, idea d): the latch is no longer machine-global. It fires only
+        # when the turn's cwd is inside the roots it was armed for (default: the research tree), so
+        # arming the research loop no longer forces EVERY chat on the machine to keep going.
+        $rcCwd = ''
+        if ($payload.PSObject.Properties.Name -contains 'cwd') { $rcCwd = "$($payload.cwd)" }
+        if ($rcLatch -and (Test-ResearchContinueApplies -Cwd $rcCwd -Latch $rcLatch)) {
             $rcReason = "CONTINUE THE RESEARCH LOOP. The continuous-research latch is ARMED " +
                 "(owner request; expiring $($rcLatch.expires)): do NOT end the turn with a summary, a hand-off or a question. " +
                 "Take the NEXT problem from research/problems.jsonl, attack it honestly, record what you learned in " +

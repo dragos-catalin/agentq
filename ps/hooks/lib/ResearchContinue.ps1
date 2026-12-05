@@ -44,23 +44,66 @@ function Get-ResearchContinueLatch {
         }
         $atIso = $null; if ($o.at) { $d = ConvertTo-RcInstant $o.at; if ($d) { $atIso = $d.ToString('o') } }
         $expIso = $null; if ($o.expires) { $d = ConvertTo-RcInstant $o.expires; if ($d) { $expIso = $d.ToString('o') } }
-        return @{ armed = $true; at = $atIso; by = "$($o.by)"; reason = "$($o.reason)"; expires = $expIso }
+        return @{ armed = $true; at = $atIso; by = "$($o.by)"; reason = "$($o.reason)"; expires = $expIso; roots = @($o.roots) }
     } catch { return $null }
 }
 
 function Set-ResearchContinueLatch {
-    param([string]$Reason = 'continuous research loop', [string]$By = 'owner', [double]$Hours = 24)
+    param([string]$Reason = 'continuous research loop', [string]$By = 'owner', [double]$Hours = 24, [string[]]$Roots = @())
     $p = Get-ResearchContinueLatchPath
     New-Item -ItemType Directory -Force -Path (Split-Path $p -Parent) | Out-Null
+    # 2026-12-05 (owner-ticked): the latch used to be MACHINE-GLOBAL, so arming it anywhere forced
+    # EVERY chat on the machine to keep going. Scope it to the roots it was armed for; an empty list
+    # falls back to CODAI_RESEARCH_ROOTS / the default research tree at match time.
+    $rootList = @($Roots | Where-Object { $_ } | ForEach-Object { "$_" })
     $obj = [pscustomobject]@{
         armed   = $true
         at      = (Get-Date).ToUniversalTime().ToString('o')
         by      = $By
         reason  = $Reason
         expires = (Get-Date).ToUniversalTime().AddHours($Hours).ToString('o')
+        roots   = $rootList
     }
     ($obj | ConvertTo-Json) | Set-Content -Path $p -Encoding utf8
     return $obj
+}
+
+function Get-ResearchContinueRoots {
+    # The roots a latch is confined to: its own stored roots first, then CODAI_RESEARCH_ROOTS
+    # (semicolon-separated), then the research tree on this machine. Never empty unless the
+    # default is explicitly blanked, so a legacy latch (armed before roots existed) is scoped too.
+    param($Latch)
+    if ($Latch -and $Latch.roots) {
+        $r = @($Latch.roots | Where-Object { $_ } | ForEach-Object { "$_" })
+        if ($r.Count -gt 0) { return $r }
+    }
+    if ($env:CODAI_RESEARCH_ROOTS) {
+        $r = @($env:CODAI_RESEARCH_ROOTS -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($r.Count -gt 0) { return $r }
+    }
+    return @('E:\gh\frontiers')
+}
+
+function Test-ResearchContinueApplies {
+    # Is the cwd of this turn inside a root the latch is scoped to? Returns $true when the
+    # payload carries NO cwd (the harness sometimes omits it): with nothing to scope against,
+    # the safe legacy behaviour is to honour the latch. A real VS Code payload always has cwd,
+    # so in practice the latch fires ONLY for the research tree it was armed for.
+    param([string]$Cwd = '', $Latch)
+    if (-not $Cwd) { return $true }
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $cwdFull = ''
+    try { $cwdFull = [IO.Path]::GetFullPath($Cwd).TrimEnd([char[]]'\/') } catch { $cwdFull = "$Cwd".TrimEnd([char[]]'\/') }
+    foreach ($r in (Get-ResearchContinueRoots -Latch $Latch)) {
+        $rootFull = ''
+        try { $rootFull = [IO.Path]::GetFullPath("$r").TrimEnd([char[]]'\/') } catch { $rootFull = "$r".TrimEnd([char[]]'\/') }
+        if (-not $rootFull) { continue }
+        if ($cwdFull -ieq $rootFull) { return $true }
+        if ($cwdFull.Length -gt $rootFull.Length -and
+            $cwdFull.Substring(0, $rootFull.Length) -ieq $rootFull -and
+            ([IO.Path]::DirectorySeparatorChar -eq $cwdFull[$rootFull.Length] -or [char]'/' -eq $cwdFull[$rootFull.Length] -or [char]'\' -eq $cwdFull[$rootFull.Length])) { return $true }
+    }
+    return $false
 }
 
 function Clear-ResearchContinueLatch {

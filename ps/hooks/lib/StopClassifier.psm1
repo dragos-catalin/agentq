@@ -403,6 +403,14 @@ $script:StillWorking = @(
     '(?i)\b(continuing|resuming|returning to|back to|back in) the loop\b',
     '(?i)\bnext (target|problem|row|item|case|entry|task)\b',
     '(?i)\b(bucla|loop-?ul) (continua|ramane (deschisa|armata)|e (armata|deschisa))\b',
+    # 2026-12-05 (idea a, owner-ticked): broader loop / next-work nomination phrasings, so the
+    # class is covered and not just the four screenshot spellings. The 'remaining' one carries a
+    # negative lookahead for completion words, so "the remaining items are done" stays allowed.
+    '(?i)\b(i''?ll|i will|i''?m|i am) (take|pick|pick up|tackle|attack|extend|push|re-?derive|corroborate|record|regenerate|probe|widen|deepen|anchor) (up )?(the )?(next|another|remaining)\b',
+    '(?i)\b(continuing|proceeding|moving on|carrying on) (with|to) the (next|remaining)\b',
+    '(?i)\b(onto|on to|onwards to) the next (target|problem|row|item|task|case)\b',
+    '(?i)\b(picking|taking|tackling|attacking) (up )?(the )?(next|another|remaining)\b',
+    '(?i)\bthe remaining (rows?|ones?|items?|problems?|cases?)\b(?!\s*(are|is|were|was|have|has|all|now|done|closed|verified)\b)',
     '(?i)\b(urmatorul|urmatoarea) (target|obiectiv|item|rand|problema)\b'
     # NOTE (2026-11-30): the two "continue ... new chat" patterns used to live HERE, in
     # the outstanding-work family. They belong to the CUE family ($NewChatCue) instead:

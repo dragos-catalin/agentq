@@ -42,6 +42,22 @@ ok 'armed: hook emits a block' ($armed -match '"decision"\s*:\s*"block"')
 ok 'armed: reason says CONTINUE THE RESEARCH LOOP' ($armed -match 'CONTINUE THE RESEARCH LOOP')
 ok 'armed: block is Kind research-continue (logged)' (Test-Path (Join-Path $stateDir 'blocked.jsonl'))
 
+# 2026-12-05 (idea d): the latch must be SCOPED to a repo, not machine-global. Armed with an
+# explicit root it fires only for a turn whose cwd is inside that root.
+$scopedRoot = Join-Path $tmp 'research-repo'
+$otherRoot = Join-Path $tmp 'other-repo'
+New-Item -ItemType Directory -Force -Path $scopedRoot | Out-Null
+New-Item -ItemType Directory -Force -Path $otherRoot | Out-Null
+[void](Set-ResearchContinueLatch -Reason 'scoped' -Hours 1 -Roots @($scopedRoot))
+$savePayload = $env:CODAI_HOOK_PAYLOAD
+$env:CODAI_HOOK_PAYLOAD = (@{ hook_event_name = 'Stop'; session_id = 'rc-test'; assistant_response = 'All done for now - I will wait.'; transcript_path = ''; cwd = $scopedRoot } | ConvertTo-Json -Compress)
+$inScope = Run-Hook
+ok 'scoped: cwd inside the root -> still blocks' ($inScope -match 'CONTINUE THE RESEARCH LOOP')
+$env:CODAI_HOOK_PAYLOAD = (@{ hook_event_name = 'Stop'; session_id = 'rc-test'; assistant_response = 'All done for now - I will wait.'; transcript_path = ''; cwd = $otherRoot } | ConvertTo-Json -Compress)
+$outScope = Run-Hook
+ok 'scoped: cwd OUTSIDE the root -> latch ignored' (-not ($outScope -match 'CONTINUE THE RESEARCH LOOP'))
+$env:CODAI_HOOK_PAYLOAD = $savePayload
+
 # ---- 3. clear -> no research block ----
 [void](Clear-ResearchContinueLatch)
 $cleared = Run-Hook

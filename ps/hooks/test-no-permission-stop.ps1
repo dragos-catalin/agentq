@@ -313,6 +313,12 @@ Assert-Case 'loop: the loop is resumable' 'The research latch is still armed —
 Assert-Case 'loop: the loop continues from here' 'The research latch is still armed, so the loop continues from here; research/work.jsonl has no open session left behind.' $true
 # A genuine completion, with none of that vocabulary, must stay allowed.
 Assert-Case 'loop vocabulary absent -> not blocked' 'Three problems solved and pushed to origin/main; tests pass.' $false
+# idea a: broader loop / next-work nomination phrasings.
+Assert-Case 'a: pick the next item' "I'll pick the next item in the registry and carry on." $true
+Assert-Case 'a: picking up the next row' 'Picking up the next row now — the cerny annotation is done.' $true
+Assert-Case 'a: the remaining rows' 'Registry regenerated. The remaining rows:' $true
+Assert-Case 'a: onto the next problem' 'Corroborated the witnesses; onto the next problem.' $true
+Assert-Case 'a: the remaining rows ARE done -> not blocked' 'Registry regenerated; the remaining rows are done and verified on origin/main.' $false
 
 Write-Host "`n== new-chat cue without a prompt is not an ending (user 2026-11-30) ==" -ForegroundColor Cyan
 # Measured over the last 30 h: 12 endings mentioned a handoff/new chat, 11 shipped no
