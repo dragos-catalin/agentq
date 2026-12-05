@@ -391,7 +391,19 @@ $script:StillWorking = @(
     # handoff note; continue in a new chat." both passed and both stalled).
     '(?i)\bpentru restul\b',
     '(?i)\brestul\b[^\n]{0,40}\b(chat|nou|urm[ăa]tor|de f[ăa]cut|r[ăa]mas)\b',
-    '(?i)\bthe rest\b[^\n]{0,40}\b(chat|new|next|remains?|left)\b'
+    '(?i)\bthe rest\b[^\n]{0,40}\b(chat|new|next|remains?|left)\b',
+    # 2026-12-05: the continuous-research "loop" endings (user screenshot, 4 examples from
+    # the frontiers research loop). Each closed by NAMING the next problem -- "next target
+    # three-sum-conjecture", "Next problem in the loop: I'm extending ...", "the next row
+    # should be ..." -- and/or by stating the loop keeps going: "the loop continues from
+    # here", "the loop is resumable". All four classified Block=False, so the user had to
+    # type "Continua". Naming the next piece of work IS the bail-out this family exists to
+    # catch, whatever the agent calls it, so the loop vocabulary belongs here.
+    '(?i)\bthe loop (continues|goes on|keeps going|stays (armed|open)|remains (armed|open)|is (still )?(armed|resumable|open|going|in progress))\b',
+    '(?i)\b(continuing|resuming|returning to|back to|back in) the loop\b',
+    '(?i)\bnext (target|problem|row|item|case|entry|task)\b',
+    '(?i)\b(bucla|loop-?ul) (continua|ramane (deschisa|armata)|e (armata|deschisa))\b',
+    '(?i)\b(urmatorul|urmatoarea) (target|obiectiv|item|rand|problema)\b'
     # NOTE (2026-11-30): the two "continue ... new chat" patterns used to live HERE, in
     # the outstanding-work family. They belong to the CUE family ($NewChatCue) instead:
     # while they sat here, no exemption could reach them, so "You can continue with
@@ -433,6 +445,12 @@ $script:NewScopeFraming = '(?i)\b(anything new|any new (work|thing|subject|scope
 # legitimate, and the block reason asks for it by name -- so the agent gets a cheap, explicit way
 # to be right instead of an argument with the hook.
 $script:OutOfScopeFraming = '(?i)\b(different (scope|subject|task|topic)|out of scope|separate (scope|subject)|another (subject|topic)|un alt (subiect|scop)|alt[ăa]? (tem[ăa]|sarcin[ăa]|problem[ăa])|subiect (diferit|nou)|scop (diferit|nou)|nu (are leg[ăa]tur[ăa]|tine|apartine) de (acest|acest chat|acest obiectiv)|independent de (acest|acest chat|acest obiectiv))\b'
+# A bare sentence-initial done-word IS a closure claim (2026-12-02). Measured on the
+# user's own ending: "Done. Other trackers remain open (codai-frontier-launch 161)."
+# named open work and claimed completion, but ClosureJudgement has no bare "done", so
+# the repo-tracker fact below was never consulted and the ending passed with no prompt.
+# Matched against the de-emphasised tail ($tailNoEmph) so "**Done.**" counts too.
+$script:DoneLexicon = '(?i)(?:^|[.!?\n]\s+)(?:done|gata|complete|completed|finished|termin[ăa]t[ăa]?|[iî]ncheiat[ăa]?|finalizat[ăa]?)\b'
 # A prompt that exists only as a PATH. The user cannot paste a path, so this is the
 # complaint in its purest form (measured: an ending that saved the ready-to-paste
 # prompt verbatim into /memories/repo/handoffs/<x>.md and sent him to a new chat).
@@ -612,7 +630,16 @@ function Test-TurnEndsBadly {
     # claim is contradicted and $outstanding becomes true, so BOTH branches below block
     # (unless the agent declares a DIFFERENT scope and ships the prompt). The note is
     # carried to Get-StopBlockReason through $script:LastTrackerNote.
-    $closureClaim = [bool]($tail -match $script:ClosureJudgement)
+    # Markdown emphasis must not defeat the claim (2026-12-02): agents write
+    # "Goal **complete**", and the literal "goal (is )?(done|complete)" missed it, so the
+    # repo-tracker fact below never ran and the ending shipped without the prompt the user
+    # asked for -- his own ending, verbatim. A bare sentence-initial done-word ("Done.",
+    # "Gata.") is a closure claim too, or "Done. <trackers still open>" leaks the same way.
+    # $tailNoEmph drops the emphasis characters so the claim matches through bold/italic.
+    $tailNoEmph = $tail -replace '[*_`]', ''
+    $closureClaim = [bool](($tail -match $script:ClosureJudgement) -or
+        ($tailNoEmph -match $script:ClosureJudgement) -or
+        ($tailNoEmph -match $script:DoneLexicon))
     if ($closureClaim -and -not $outstanding -and "$RepoRoot".Trim()) {
         $repoOpen = @(Get-RepoOpenTrackerIds -RepoRoot $RepoRoot)
         if ($repoOpen.Count -gt 0) {
@@ -664,7 +691,7 @@ function Test-TurnEndsBadly {
     # open work, 12 never mention a new chat at all: they say "Obiectivul e incheiat; <thing>
     # ruleaza singur / mai se asteapta verdictul", the same contradiction without the giveaway
     # word. The prose claim is not evidence; the named work is.
-    if (($tail -match $script:ClosureJudgement) -and $outstanding -and
+    if ($closureClaim -and $outstanding -and
         -not (($Text -match $script:HandoffPrompt) -and ($tail -match $script:OutOfScopeFraming))) {
         return [pscustomobject]@{ Block = $true; Kind = 'closure'; Pattern = 'closure claim + work named, no handoff' }
     }

@@ -302,6 +302,18 @@ Assert-Case 'RO impersonal reflexive at the very end' 'Rebazat peste origin/main
 Assert-Case 'EN the results will resume me' 'In flight: a 9-min poll for the file, a queued holder check and the detached watcher. Their results will resume me.' $true
 Assert-Case 'RO tracker pointer as the last line' 'Butoanele handoff in chat. Urmarirea de proiect este in `plan/agent-asks-sessions-prompts-CANONICAL.md`.' $true
 
+Write-Host "`n== round 3: research-loop endings naming the next problem (user 2026-12-05) ==" -ForegroundColor Cyan
+# Verbatim from four endings the user screenshotted from the frontiers research loop: each
+# was ALLOWED (Block=False) and the user had to type "Continua". They close by naming the
+# next problem and/or by stating the loop keeps running -- the exact "naming outstanding
+# work" shape this classifier exists to block, in vocabulary no list covered.
+Assert-Case 'loop: next target named' 'Continuing the loop — next target three-sum-conjecture (no probe; a work-count instrument to mirror the APSP sibling), then the 22 source-anchored rows upgraded to paper anchors.' $true
+Assert-Case 'loop: next problem in the loop' "Next problem in the loop: I'm extending the berge-fulkerson-conjecture row; I'll push the exact labelled-graph range." $true
+Assert-Case 'loop: the loop is resumable' 'The research latch is still armed — the loop is resumable from research/work.jsonl and the cerny-conjecture row.' $true
+Assert-Case 'loop: the loop continues from here' 'The research latch is still armed, so the loop continues from here; research/work.jsonl has no open session left behind.' $true
+# A genuine completion, with none of that vocabulary, must stay allowed.
+Assert-Case 'loop vocabulary absent -> not blocked' 'Three problems solved and pushed to origin/main; tests pass.' $false
+
 Write-Host "`n== new-chat cue without a prompt is not an ending (user 2026-11-30) ==" -ForegroundColor Cyan
 # Measured over the last 30 h: 12 endings mentioned a handoff/new chat, 11 shipped no
 # prompt, and only 2 of those claimed the goal was complete. The user's complaint was
