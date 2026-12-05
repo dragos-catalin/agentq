@@ -136,7 +136,7 @@ function Write-HookCost([bool]$Denied) {
     $now = [DateTime]::UtcNow
     $start = if ($null -ne $hookStartMs) { "$hookStartMs" } else { 'null' }
     # guardMs / gateMs (2026-12-05): split `ms` so the next latency round reads which phase costs, not guesses.
-    $line = '{{"ts":"{0}","ms":{1},"startMs":{2},"tool":"{3}","verb":"{4}","deny":{5},"session":"{6}","guardMs":{7},"gateMs":{8}}}' -f $now.ToString('o'), [long]$hookSw.ElapsedMilliseconds, $start, $tool, $verb, $(if ($Denied) { 'true' } else { 'false' }), $sid, [long]$script:guardMs, [long]$script:gateMs
+    $line = '{{"ts":"{0}","ms":{1},"startMs":{2},"tool":"{3}","verb":"{4}","deny":{5},"session":"{6}","guardMs":{7},"gateMs":{8},"gateVia":"{9}"}}' -f $now.ToString('o'), [long]$hookSw.ElapsedMilliseconds, $start, $tool, $verb, $(if ($Denied) { 'true' } else { 'false' }), $sid, [long]$script:guardMs, [long]$script:gateMs, "$script:gateVia"
     $file = Join-Path $dir ("cost-{0}.jsonl" -f $now.ToString('yyyyMMdd'))
     $enc = New-Object Text.UTF8Encoding $false
     for ($try = 0; $try -lt 3; $try++) {
@@ -216,6 +216,50 @@ if ($runGate -and (Test-Path $axiomCmd)) {
   }
 }
 
+# One POST /v1/gate to the resident AXIOM daemon, protocol 2 (axiom packages/mcp/src/daemon-proto.ts,
+# mirrored by crates/axiom-hook/src/http.rs - change all three together). Returns @{ Out; Exit } only
+# for a 200 whose x-axiom-mac = hex(HMAC-SHA256(key, nonce "\n" exit "\n" sha256hex(body))) verifies
+# under the key in ~/.axiom/daemon.json; $null for anything else (the caller falls back). The client
+# is cached in the process so a resident host reuses one loopback connection pool.
+function Invoke-AxiomDaemonGate([string]$Payload, [string]$Cwd, [string[]]$GateArgs) {
+  try {
+    $stateFile = if ($env:AXIOM_DAEMON_STATE) { $env:AXIOM_DAEMON_STATE } else { Join-Path $HOME '.axiom\daemon.json' }
+    $st = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json
+    if ([int]$st.protocol -ne 2 -or "$($st.key)" -notmatch '^[0-9a-f]{64}$' -or $st.host -notin @('127.0.0.1', '::1', 'localhost')) { return $null }
+    $key = [byte[]]::new(32)
+    for ($i = 0; $i -lt 32; $i++) { $key[$i] = [Convert]::ToByte($st.key.Substring($i * 2, 2), 16) }
+    if ($null -eq $global:AgentqAxiomHttp) {
+      Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+      $h = [Net.Http.HttpClientHandler]::new(); $h.UseProxy = $false
+      $c = [Net.Http.HttpClient]::new($h); $c.Timeout = [TimeSpan]::FromMilliseconds(1500)
+      $c.DefaultRequestHeaders.ExpectContinue = $false
+      $global:AgentqAxiomHttp = $c
+    }
+    $nonce = [Guid]::NewGuid().ToString('N')
+    $hostPart = if ("$($st.host)".Contains(':')) { "[$($st.host)]" } else { $st.host }
+    $q = ($GateArgs | ForEach-Object { 'a=' + [Uri]::EscapeDataString($_) }) -join '&'
+    $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, "http://${hostPart}:$([int]$st.port)/v1/gate?$q")
+    $null = $req.Headers.TryAddWithoutValidation('x-axiom-protocol', '2')
+    $null = $req.Headers.TryAddWithoutValidation('x-axiom-nonce', $nonce)
+    $null = $req.Headers.TryAddWithoutValidation('x-axiom-cwd', [Uri]::EscapeDataString($Cwd))
+    $null = $req.Headers.TryAddWithoutValidation('x-axiom-stdin', 'ok')
+    $req.Content = [Net.Http.ByteArrayContent]::new([Text.Encoding]::UTF8.GetBytes($Payload))
+    $req.Content.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::new('application/octet-stream')
+    $resp = $global:AgentqAxiomHttp.SendAsync($req).GetAwaiter().GetResult()
+    if ([int]$resp.StatusCode -ne 200) { return $null }
+    $exitVals = $null; $macVals = $null
+    if (-not $resp.Headers.TryGetValues('x-axiom-exit', [ref]$exitVals) -or -not $resp.Headers.TryGetValues('x-axiom-mac', [ref]$macVals)) { return $null }
+    $exit = "$(@($exitVals)[0])"
+    if ($exit -notin @('0', '1', '2')) { return $null }
+    $body = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    $bodyHash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($body) | ForEach-Object { $_.ToString('x2') })
+    $hmac = [Security.Cryptography.HMACSHA256]::new($key)
+    $want = -join ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("$nonce`n$exit`n$bodyHash")) | ForEach-Object { $_.ToString('x2') })
+    if ($want -ne "$(@($macVals)[0])".Trim().ToLowerInvariant()) { return $null }
+    return @{ Out = [Text.Encoding]::UTF8.GetString($body).TrimEnd("`r", "`n"); Exit = [int]$exit }
+  } catch { return $null }
+}
+
 # Child prefilters (2026-12-05): invoking a child script costs ~15 ms even when its first statement
 # exits, so a child that provably cannot act on this payload is not invoked. Each skip mirrors the
 # child's OWN first exit, so the verdict is unchanged:
@@ -254,7 +298,7 @@ function Test-ChildCanAct([string]$Name) {
 }
 
 $warnings = [System.Collections.Generic.List[string]]::new()
-$script:guardMs = 0; $script:gateMs = 0
+$script:guardMs = 0; $script:gateMs = 0; $script:gateVia = ''
 $phaseSw = [Diagnostics.Stopwatch]::StartNew()
 foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm.ps1') {
   $script:guardMs = $phaseSw.ElapsedMilliseconds
@@ -282,21 +326,21 @@ if ($toolName -match 'askQuestions' -or (Test-Path -LiteralPath $askMark)) { $nu
 if ($axOwnRun) {
   $OutputEncoding = [Console]::InputEncoding   # PS 5.1 pipes ASCII by default: a non-ASCII path would reach the gate as '?'
   $axOut = ''; $axRc = 0
-  # 2026-12-05: the native client asks the resident daemon (scheduled task 'axiom-daemon') instead of
-  # cold-starting node: ~100 ms vs ~300 ms per call, same stdout and exit code (4 payloads compared).
-  # Only while the daemon's recorded pid is alive: with no daemon the client's own fallback FAILS
-  # CLOSED when it cannot resolve the axiom CLI (a sandboxed tree that cannot follow the npm junction
-  # denied every call), whereas axiom.cmd here fails open as it always has.
-  $axExe = Join-Path $HOME '.axiom\bin\axiom-hook.exe'
-  $axGate = $axiomCmd
-  if (Test-Path -LiteralPath $axExe) {
-    try {
-      $axPid = [int](([IO.File]::ReadAllText((Join-Path $HOME '.axiom\daemon.json')) | ConvertFrom-Json).pid)
-      if ($axPid -gt 0 -and (Get-Process -Id $axPid -ErrorAction SilentlyContinue)) { $axGate = $axExe }
-    } catch { }
-  }
+  # 2026-12-05 r2: ask the resident daemon (scheduled task 'axiom-daemon') FROM THIS PROCESS over
+  # loopback, speaking the native client's protocol 2 (axiom crates/axiom-hook/src/http.rs). The
+  # spawned axiom-hook.exe cost 130-180 ms of pure process start on a loaded machine (the daemon's
+  # own work is ~25 ms) and was chosen by a Get-Process liveness probe that cannot see the daemon
+  # from every token. No verdict (no daemon, refused, timeout, non-200, bad MAC) -> axiom.cmd,
+  # which fails open as it always has.
   $gateSw = [Diagnostics.Stopwatch]::StartNew()
-  try { $axOut = (($rawIn | & $axGate gate --stdin --fail-open --format auto 2>$null) | ForEach-Object { "$_" }) -join "`n"; $axRc = [int]$LASTEXITCODE } catch { $axOut = '' }
+  $axVerdict = Invoke-AxiomDaemonGate $rawIn $axDir @('--stdin', '--fail-open', '--format', 'auto')
+  $script:gateVia = 'daemon'
+  if ($axVerdict) {
+    $axOut = $axVerdict.Out; $axRc = $axVerdict.Exit
+  } else {
+    $script:gateVia = 'cmd'
+    try { $axOut = (($rawIn | & $axiomCmd gate --stdin --fail-open --format auto 2>$null) | ForEach-Object { "$_" }) -join "`n"; $axRc = [int]$LASTEXITCODE } catch { $axOut = '' }
+  }
   $script:gateMs = $gateSw.ElapsedMilliseconds
   if ($isVsCode) {
     $axDeny = ($axOut -split "`n" | Where-Object { $_ -match '"permissionDecision"\s*:\s*"deny"' } | Select-Object -First 1)
