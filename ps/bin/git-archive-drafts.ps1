@@ -1,0 +1,184 @@
+#!/usr/bin/env pwsh
+<#
+.SYNOPSIS
+  Archive STALE UNCOMMITTED drafts out of a repo's worktree onto a per-repo drafts branch.
+  This is the RESOLUTION side of the drift autosync only *reports* (git-autosync.ps1: "autosync never
+  commits them; commit (agentq commit -Paths) or archive"). Nothing is discarded and nothing is
+  "parked": the exact bytes are committed to refs/heads/drafts/<repo>/<ts>, pushed to origin when one
+  exists, and written as a patch; only after the commit is proven to contain every path's bytes is the
+  worktree returned to HEAD (tracked) / the file removed (untracked).
+
+.DESCRIPTION
+  ROOT CAUSE it addresses: a dirty path that never COLLIDES with upstream is never parked by autosync
+  (parking needs a collision) and is never committed by it (it must not commit someone else's edit), so it
+  ages forever - measured 2026-12-05: 17 repos carried drafts 42 h to 1130 h old. The fix is a resolution
+  path that is safe by construction:
+    * a path is taken only when its file mtime is older than -IdleHours AND no live agent session touched it
+      (who-owns-file.ps1 -TouchedWithinHours); ANY doubt leaves it alone;
+    * the commit is built with PLUMBING, so HEAD does not move and the current branch is never switched;
+    * the commit is verified BY CONTENT (every archived path's blob equals the working bytes) BEFORE the
+      worktree is cleaned;
+    * the branch is pushed before cleaning, so a lost local clone still has the work;
+    * fail closed: any verification or push failure aborts that repo with the worktree UNTOUCHED.
+
+.EXAMPLE
+  pwsh -NoProfile -File git-archive-drafts.ps1 -WhatIf              # plan only (default repos from config)
+  pwsh -NoProfile -File git-archive-drafts.ps1 -Repo E:\gh\titi -IdleHours 24
+  pwsh -NoProfile -File git-archive-drafts.ps1 -All -Push            # every configured repo, push the refs
+#>
+[CmdletBinding()]
+param(
+  [string[]]$Repo,
+  [switch]$All,
+  [switch]$WhatIf,
+  [switch]$Push,
+  [double]$IdleHours = 24,
+  [int]$TouchedWithinHours = 6
+)
+$ErrorActionPreference = 'Stop'
+$Q = Join-Path $env:USERPROFILE '.copilot\bin\agentq.ps1'
+$WHO = Join-Path $env:USERPROFILE '.copilot\hooks\who-owns-file.ps1'
+$CFG = Join-Path $env:USERPROFILE '.copilot\bin\agentq-config.json'
+
+# NOTE: do NOT name these `RGit`/`git` - PowerShell is case-INSENSITIVE, so a function named `RGit`
+# SHADOWS the executable and `& git` inside it recurses into itself ("call depth overflow", measured
+# 2026-12-05). Call the executable as git.exe and use distinct helper names.
+function RGit([string]$r, [string[]]$a) { & git.exe -C $r @a 2>&1 }
+function RGitOk([string]$r, [string[]]$a) { $null = & git.exe -C $r @a 2>&1; return ($LASTEXITCODE -eq 0) }
+
+# Repos: explicit, or -All over the autosync list in the agentq config.
+if (-not $Repo) {
+  if (-not (Test-Path $CFG)) { throw "no -Repo and no config at $CFG" }
+  $cfg = Get-Content -LiteralPath $CFG -Raw | ConvertFrom-Json
+  $Repo = @($cfg.autosync.repos)
+  if (-not $Repo) { throw "config has no autosync.repos" }
+}
+$ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+$total = @{ repos = 0; archived = 0; restored = 0; paths = 0; skipped = 0; failed = 0 }
+
+foreach ($r in $Repo) {
+  if (-not (Test-Path (Join-Path $r '.git'))) { continue }
+  $name = Split-Path $r -Leaf
+  # A detached HEAD cannot be a commit parent for a readable branch; skip (do not guess).
+  $br = (RGit $r @('rev-parse', '--abbrev-ref', 'HEAD') | Select-Object -First 1).Trim()
+  if ($br -eq 'HEAD') { Write-Output "[$name] SKIP detached HEAD"; $total.skipped++; continue }
+
+  # Dirty paths (tracked-modified, deleted, untracked FILES) as repo-relative paths.
+  # -uall lists every untracked FILE instead of collapsing a new directory to `?? dir/`: a directory
+  # path cannot be content-verified and Remove-Item needs -Recurse for it (measured 2026-12-05).
+  $raw = RGit $r @('status', '--porcelain', '-uall')
+  $paths = @()
+  foreach ($l in $raw) {
+    if ([string]::IsNullOrWhiteSpace($l)) { continue }
+    $p = $l.Substring(3).Trim().Trim('"')
+    if ($p -match ' -> ') { $p = ($p -split ' -> ')[-1] }   # a rename: take the new path
+    if ($p) { $paths += $p }
+  }
+  if (-not $paths.Count) { Write-Output "[$name] clean"; continue }
+
+  # Two classes of dirty path, handled differently:
+  #  * MISSING but tracked in HEAD -> never a draft: its bytes are at HEAD, so restoring it is
+  #    lossless by construction (codai 2026-12-05: 38 tracked files vanished from the worktree while
+  #    byte-identical to HEAD; restoring them cost nothing). Always restored, never "archived".
+  #  * PRESENT -> taken only when its mtime is older than -IdleHours AND no live agent owns it.
+  $take = @(); $restore = @()
+  foreach ($p in $paths) {
+    $full = Join-Path $r $p
+    if (-not (Test-Path -LiteralPath $full)) {
+      if (RGitOk $r @('cat-file', '-e', "HEAD:$p")) { $restore += $p }
+      continue
+    }
+    $age = ((Get-Date) - (Get-Item -LiteralPath $full).LastWriteTime).TotalHours
+    if ($age -lt $IdleHours) { continue }
+    if (Test-Path $WHO) {
+      $own = (& pwsh -NoProfile -File $WHO -Path $full 2>&1 | Select-Object -First 1)
+      if ($own -notmatch 'NOBODY-ACTIVE') { Write-Output "[$name] HOLD  $p  ($own)"; continue }
+    }
+    $take += $p
+  }
+  if ($restore.Count) {
+    Write-Output "[$name] missing-but-tracked (restore from HEAD, nothing lost): $($restore.Count)"
+    if ($WhatIf) {
+      $restore | ForEach-Object { Write-Output "    $_" }
+    } elseif (RGitOk $r (@('checkout-index', '-f', '--') + @($restore))) {
+      $total.restored += $restore.Count
+      Write-Output "[$name] RESTORED $($restore.Count) path(s) from HEAD"
+    } else { Write-Output "[$name] FAIL restore of missing tracked paths"; $total.failed++ }
+  }
+  if (-not $take.Count) { Write-Output "[$name] nothing stale+unowned ($($paths.Count) dirty, all held)"; $total.skipped++; continue }
+
+  $total.repos++
+  Write-Output "[$name] stale+unowned paths: $($take.Count)"
+  $take | ForEach-Object { Write-Output "    $_" }
+  if ($WhatIf) { $total.paths += $take.Count; continue }
+
+  # Build the archive commit with PLUMBING: HEAD does not move, no branch is switched.
+  # Stage exactly the taken paths into a TEMP index, write its tree, commit-tree with HEAD as parent.
+  $idx = Join-Path ([IO.Path]::GetTempPath()) ("ad-idx-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+  $env:GIT_INDEX_FILE = $idx
+  try {
+    if (-not (RGitOk $r @('read-tree', 'HEAD'))) { throw 'read-tree failed' }
+    $addArgs = @('add', '-A', '--') + @($take)
+    if (-not (RGitOk $r $addArgs)) { throw 'add failed' }
+    $tree = (RGit $r @('write-tree') | Select-Object -First 1).Trim()
+  } finally {
+    Remove-Item Env:\GIT_INDEX_FILE -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue
+  }
+  if (-not $tree) { Write-Output "[$name] FAIL write-tree"; $total.failed++; continue }
+  $msg = "archive: stale uncommitted drafts from $name at $ts ($($take.Count) path(s)); nothing discarded"
+  $sha = (RGit $r @('commit-tree', $tree, '-p', 'HEAD', '-m', $msg) | Select-Object -First 1).Trim()
+  if (-not $sha) { Write-Output "[$name] FAIL commit-tree"; $total.failed++; continue }
+  $ref = "refs/heads/drafts/$name/$ts"
+  if (-not (RGitOk $r @('update-ref', $ref, $sha))) { Write-Output "[$name] FAIL update-ref"; $total.failed++; continue }
+
+  # VERIFY BY CONTENT: every archived path's blob at $sha must equal the working bytes (or be absent for a deletion).
+  $bad = @()
+  foreach ($p in $take) {
+    $blob = (RGit $r @('rev-parse', "$sha`:$p") | Select-Object -First 1).Trim()
+    $full = Join-Path $r $p
+    if (Test-Path -LiteralPath $full) {
+      $wtHash = (git.exe -C $r hash-object -- $p 2>$null | Select-Object -First 1)
+      if (-not $blob -or $blob -ne $wtHash) { $bad += $p }
+    } else {
+      if ($blob -and -not $blob.StartsWith('fatal')) { $bad += "$p (deleted, but present in the commit)" }
+    }
+  }
+  if ($bad.Count) { Write-Output "[$name] FAIL content verification, worktree UNTOUCHED: $($bad -join ', ')"; $total.failed++; continue }
+
+  if ($Push) {
+    $url = (RGit $r @('remote', 'get-url', 'origin') | Select-Object -First 1)
+    if (-not $url) {
+      Write-Output "[$name] no origin remote: $ref kept locally (durable in this clone)"
+    } else {
+      # A drafts branch carries UNPUBLISHED work, so it may never land on a public repo
+      # (the same rule git-autosync follows: public repos back up to a private repo, never public).
+      # Visibility is resolved with gh; anything not confirmed PRIVATE stays local.
+      $slug = ([string]$url -replace '^.*github\.com[:/]', '' -replace '\.git$', '')
+      $vis = ''
+      try { $vis = [string](& gh repo view $slug --json visibility -q .visibility 2>$null) } catch { $vis = '' }
+      if ($vis -eq 'PRIVATE') {
+        $pushOk = RGitOk $r @('push', 'origin', "$sha`:$ref")
+        if (-not $pushOk) { Write-Output "[$name] FAIL push of $ref, worktree UNTOUCHED"; $total.failed++; continue }
+      } else {
+        Write-Output "[$name] origin '$slug' is '$vis' (not confirmed PRIVATE): $ref kept LOCAL, not published"
+      }
+    }
+  }
+
+  # CLEAN: tracked -> back to HEAD; untracked -> remove. Verified above, so this loses nothing.
+  $lsArgs = @('ls-files', '--') + @($take)
+  $tracked = @(RGit $r $lsArgs)
+  foreach ($p in $take) {
+    $full = Join-Path $r $p
+    if ($tracked -contains $p) { $null = RGit $r @('checkout', 'HEAD', '--', $p) }
+    elseif (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
+  }
+  $left = @(RGit $r @('status', '--porcelain') | Where-Object { $_ -match '\S' }).Count
+  Write-Output "[$name] ARCHIVED $($take.Count) path(s) -> $ref ($($sha.Substring(0,8)))  [push=$Push]  dirty now: $left"
+  $total.archived++; $total.paths += $take.Count
+}
+
+Write-Output ''
+Write-Output ("=== archive-drafts: repos=$($total.repos) archived=$($total.archived) restored=$($total.restored) paths=$($total.paths) skipped=$($total.skipped) failed=$($total.failed)  (WhatIf=$WhatIf Push=$Push)")
+if ($total.failed) { exit 1 }

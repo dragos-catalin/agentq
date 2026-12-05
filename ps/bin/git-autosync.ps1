@@ -400,7 +400,7 @@ function Invoke-AutosyncDoctor {
   $staleN = 0
   foreach ($rp in $Repo) {
     $sd = Get-StaleDirty $rp
-    if ($sd.n) { $out.Add("WARN $(Split-Path $rp -Leaf): $($sd.n) dirty path(s) idle > $($sd.hours)h (oldest $($sd.oldestH)h: $($sd.sample)) - autosync never commits them; commit (agentq commit -Paths) or archive"); $warn++; $staleN++ }
+    if ($sd.n) { $out.Add("WARN $(Split-Path $rp -Leaf): $($sd.n) dirty path(s) idle > $($sd.hours)h (oldest $($sd.oldestH)h: $($sd.sample)) - autosync never commits them; resolve with agentq commit -Paths <paths>, or the scheduled task codai-archive-drafts (archives to refs/heads/drafts/<repo>/<ts>, lossless)"); $warn++; $staleN++ }
   }
   if (-not $staleN) { $out.Add("OK   no dirty path idle > $(Get-StaleDirtyHours)h in any configured repo") }
   @{ lines = $out; bad = $bad; warn = $warn }
@@ -1169,7 +1169,7 @@ if ($Status) {
     ''
   } else { '(no status snapshot yet - run a pass: git-autosync.ps1 -Repo <repo>)'; '' }
   $stale = @(foreach ($rp in $Repo) { $sd = Get-StaleDirty $rp; if ($sd.n) { "  {0,-14} {1} path(s), oldest {2}h: {3}" -f (Split-Path $rp -Leaf), $sd.n, $sd.oldestH, $sd.sample } })
-  if ($stale.Count) { "uncommitted work idle > $(Get-StaleDirtyHours)h (autosync never commits it - commit via agentq or archive):"; $stale; '' }
+  if ($stale.Count) { "uncommitted work idle > $(Get-StaleDirtyHours)h (autosync never commits it - commit via agentq, or archive with the scheduled task codai-archive-drafts):"; $stale; '' }
   'journal (actions and refusals only):'
   if (Test-Path $Log) { Get-Content $Log -Tail 10 }
   exit 0
