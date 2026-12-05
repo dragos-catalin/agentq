@@ -48,7 +48,9 @@ $files = Get-ChildItem $base -Recurse -Directory -Filter transcripts -EA Silentl
     Where-Object { $_.LastWriteTime -gt $cutoff } |
     Sort-Object LastWriteTime -Descending | Select-Object -First $MaxFiles
 
-$nudgeRe = '^\s*(continu(a|ă|ati|ați|am)?|continue|go|gata|da|ok|okay|done|next|mai departe|reia|try again|retry|inca|încă|vn|hai)\b'
+# 2026-12-05: "try again"/"retry" are the client's retry button after a model/network error,
+# not a resume of an ending the hook should have blocked -- counting them inflated "missed".
+$nudgeRe = '^\s*(continu(a|ă|ati|ați|am)?|continue|go|gata|da|ok|okay|done|next|mai departe|reia|inca|încă|vn|hai)\b'
 function TextOf([object]$c) {
     if ($null -eq $c) { return '' }
     if ($c -is [string]) { return $c }
@@ -62,7 +64,7 @@ $handoffNoPrompt = 0; $handoffCaught = 0; $handoffAllowed = 0; $promptAsPath = 0
 $missedRows = New-Object System.Collections.Generic.List[object]
 
 foreach ($f in $files) {
-    $lastText = ''; $lastAsk = $false; $sawAsk = $false
+    $lastText = ''; $lastAsk = $false; $sawAsk = $false; $toolCalls = 0
     try {
         foreach ($line in [IO.File]::ReadLines($f.FullName)) {
             if ($line.Length -lt 24) { continue }
@@ -71,7 +73,9 @@ foreach ($f in $files) {
                 $ut = TextOf $u.data.content
                 if ($lastText) {
                     $total++
-                    $v = Test-TurnEndsBadly -Text $lastText -UsedAskQuestions:$lastAsk -OpenTodoCount 0
+                    # Pass the turn's tool-call count so the replay exercises the status-line
+                    # contract exactly as the live hook does.
+                    $v = Test-TurnEndsBadly -Text $lastText -UsedAskQuestions:$lastAsk -OpenTodoCount 0 -ToolCallCount $toolCalls
                     if (-not $kinds.ContainsKey($v.Kind)) { $kinds[$v.Kind] = 0 }
                     $kinds[$v.Kind]++
                     $isNudge = ($ut.Trim().Length -le 80) -and ($ut -match $nudgeRe)
@@ -97,9 +101,10 @@ foreach ($f in $files) {
                     }
                     $lastText = ''
                 }
-                $sawAsk = $false
+                $sawAsk = $false; $toolCalls = 0
                 continue
             }
+            if ($line -match '"type":"tool\.execution_start"') { $toolCalls++ }
             if ($line -match '"type":"assistant\.message"') {
                 try { $a = $line | ConvertFrom-Json } catch { continue }
                 $lastText = TextOf $a.data.content
