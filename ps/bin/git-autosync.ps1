@@ -1012,6 +1012,22 @@ function Sync-Repo([string]$r) {
   }
   G $r update-ref -m "git-autosync: fast-forward to $up" "refs/heads/$branch" $target $head
   if ($LASTEXITCODE) { return @{ code = 3; msg = "refuse: $branch moved concurrently (update-ref lost the race); will retry" } }
+  # PHANTOM-DELETION PROBE (2026-12-05). A path that upstream still HAS must exist on disk after the
+  # move: if it does not, the fast-forward removed a tracked file that should be there. This exact loss
+  # once stood undiagnosed in this clone - codai, 38 tracked files vanished under scripts/training/decontam
+  # while byte-identical to HEAD, with NO commit and NO journal event between 04:26 and 04:38 - so the next
+  # occurrence must at least be attributable (which repo, which paths, which two commits). Bounded to the
+  # paths the move could actually touch, so it stays cheap on a 15-minute cadence.
+  $moved = @(G $r diff --name-only $head $target 2>$null)
+  $gone = @()
+  foreach ($mp in $moved) {
+    if (-not ($mp -match '\S')) { continue }
+    if ((G $r rev-parse --verify --quiet "$($target):$mp" 2>$null) -and -not (Test-Path -LiteralPath (Join-Path $r $mp))) { $gone += $mp }
+  }
+  if ($gone.Count) {
+    Write-DaemonJournal @{ repo = (Split-Path $r -Leaf); event = 'fastforward-lost-paths'; branch = $branch; from = $head; to = $target; count = $gone.Count; paths = (($gone | Select-Object -First 200) -join ',') }
+    Write-Log (Split-Path $r -Leaf) "WARNING: $($gone.Count) path(s) present in $($target.Substring(0,8)) are MISSING from the worktree after the fast-forward: $(($gone | Select-Object -First 10) -join ', ')"
+  }
   foreach ($x in @($resolved | Where-Object { $_.kind -eq 'merged' })) { [IO.File]::WriteAllBytes((Join-Path $r $x.p), $x.bytes) }
   if ($resolved.Count) {
     $aq = Join-Path $HOME '.copilot\bin\agentq.ps1'

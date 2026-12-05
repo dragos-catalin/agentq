@@ -43,6 +43,11 @@ $trackerSchema = Join-Path $PSScriptRoot 'validate-registry.test.mjs'
 if (-not (Test-Path -LiteralPath $trackerSchema)) { $trackerSchema = Join-Path (Split-Path -Parent $root) 'tools\validate-registry.test.mjs' }
 $suites = [ordered]@{
   'agentq v1'      = @('-File', (Join-Path $stage 'test-agentq.ps1'))
+  # 2026-12-05: the draft-resolution tool (bin/git-archive-drafts.ps1) archives stale unowned drafts and
+  # RESTORES tracked-but-missing files. Its proof lived only under .scratch, so a regression in the
+  # restore / archive / live-deletion-guard / idempotence path would have shipped green. The suite runs the
+  # real tool against 6 property assertions and 4 mutants that must each break one.
+  'archive drafts' = @('-File', (Join-Path $PSScriptRoot 'test-git-archive-drafts.ps1'), '-Sut', (Join-Path $bin 'git-archive-drafts.ps1'))
   'agentq v3'      = @('-File', (Join-Path $stage 'test-agentq-v3.ps1'))
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-30 (priority classes): the class layer over the already non-FIFO rank (ADR 0002). The class

@@ -47,9 +47,17 @@ if (Test-Path $lock) {
 }
 Set-Content -LiteralPath $lock -Value "$PID" -NoNewline
 try {
-  $a2 = if ($Repo) { @('-Repo') + @($Repo) } else { @('-All') }
-  $a2 += @('-Push', '-IdleHours', "$hours")
+  # Build the argument list ONE element at a time. `$a2 = if (...) { @('-All') } else { ... }` silently
+  # UNROLLS a one-element array into a string, and the following `+=` then concatenates instead of
+  # appending - the tool received "-IdleHours A" and every scheduled run failed (measured 2026-12-05:
+  # two runs, exit 1, "Cannot convert value "A" to type System.Double").
+  $a2 = @()
+  if ($Repo) { $a2 += '-Repo'; $a2 += @($Repo) } else { $a2 += '-All' }
+  $a2 += '-Push'
+  $a2 += '-IdleHours'
+  $a2 += "$hours"
   if ($WhatIf) { $a2 += '-WhatIf' }
+  "[$(Get-Date -Format s)] argv: $($a2 -join ' ')" | Add-Content -LiteralPath $log
   "[$(Get-Date -Format s)] archive-drafts start (idleHours=$hours whatIf=$($WhatIf.IsPresent) repo=$($Repo -join ','))" | Add-Content -LiteralPath $log
   & pwsh -NoProfile -File $sut @a2 *>> $log
   $code = $LASTEXITCODE

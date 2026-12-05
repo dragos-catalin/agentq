@@ -33,7 +33,12 @@ param(
   [switch]$WhatIf,
   [switch]$Push,
   [double]$IdleHours = 24,
-  [int]$TouchedWithinHours = 6
+  [int]$TouchedWithinHours = 6,
+  # Drop this repo's OWN draft refs older than this many days (0 = keep forever). A build-regenerated
+  # artifact can otherwise be archived on every run and grow the archive without bound.
+  [double]$RetainDays = 90,
+  # Also sweep leased worktree slots (E:\gh\.wt\<repo>\<slot>), not only the configured clones.
+  [switch]$IncludeSlots
 )
 $ErrorActionPreference = 'Stop'
 $Q = Join-Path $env:USERPROFILE '.copilot\bin\agentq.ps1'
@@ -42,6 +47,7 @@ $CFG = Join-Path $env:USERPROFILE '.copilot\bin\agentq-config.json'
 # Public origins must never carry unpublished work, so a draft from one is carried to this PRIVATE
 # repo instead (the destination git-autosync uses for twins/conflicts).
 $BackupUrl = if ($env:GIT_AUTOSYNC_BACKUP_URL) { $env:GIT_AUTOSYNC_BACKUP_URL } else { 'https://github.com/dragos-catalin/shared-clone-backups.git' }
+if ($env:GIT_AUTOSYNC_DRAFTS_RETAIN_DAYS) { $RetainDays = [double]$env:GIT_AUTOSYNC_DRAFTS_RETAIN_DAYS }
 
 # NOTE: do NOT name these `RGit`/`git` - PowerShell is case-INSENSITIVE, so a function named `RGit`
 # SHADOWS the executable and `& git` inside it recurses into itself ("call depth overflow", measured
@@ -75,15 +81,43 @@ if (-not $Repo) {
   $Repo = @($cfg.autosync.repos)
   if (-not $Repo) { throw "config has no autosync.repos" }
 }
+if ($IncludeSlots) {
+  # A leased slot holds drafts nobody resolves either, and a dirty slot blocks the pool exactly like a dirty
+  # clone blocks the tree. A slot is usually in DETACHED HEAD, which is a valid parent here: the archive is
+  # built with `commit-tree -p HEAD` into a NEW ref, so no branch is needed and none moves.
+  $wtRoot = if ($env:AGENTQ_WT_ROOT) { $env:AGENTQ_WT_ROOT } else { 'E:\gh\.wt' }
+  if (Test-Path $wtRoot) {
+    $slots = @(Get-ChildItem -Path (Join-Path $wtRoot '*') -Directory -ErrorAction SilentlyContinue |
+      ForEach-Object { Get-ChildItem -Path (Join-Path $_.FullName '*') -Directory -ErrorAction SilentlyContinue } |
+      Where-Object { Test-Path (Join-Path $_.FullName '.git') } | ForEach-Object { $_.FullName })
+    $Repo = @($Repo) + $slots
+    Write-Output "archive-drafts: + $($slots.Count) worktree slot(s) from $wtRoot"
+  }
+}
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
-$total = @{ repos = 0; archived = 0; restored = 0; paths = 0; skipped = 0; failed = 0; pushFailed = 0 }
+$total = @{ repos = 0; archived = 0; restored = 0; unchanged = 0; pruned = 0; paths = 0; skipped = 0; failed = 0; pushFailed = 0 }
 
 foreach ($r in $Repo) {
   if (-not (Test-Path (Join-Path $r '.git'))) { continue }
   $name = Split-Path $r -Leaf
-  # A detached HEAD cannot be a commit parent for a readable branch; skip (do not guess).
+  # RETENTION: bound this repo's OWN archive. A build-regenerated artifact can be re-archived on every run
+  # (dashy archived the same generated path three times in one morning), so this repo's draft refs older than
+  # -RetainDays are dropped. Only refs under refs/heads/drafts/<leaf> are ever touched.
+  if ($RetainDays -gt 0) {
+    $cutU = [DateTimeOffset]::UtcNow.AddDays(-$RetainDays).ToUnixTimeSeconds()
+    foreach ($row in @(RGit $r @('for-each-ref', '--format=%(refname) %(committerdate:unix)', "refs/heads/drafts/$name") | Where-Object { $_ -match '\S' })) {
+      $bits = "$row".Trim() -split '\s+'
+      if ($bits.Count -lt 2) { continue }
+      $when = [int64]0; [void][int64]::TryParse($bits[1], [ref]$when)
+      if ($when -gt 0 -and $when -lt $cutU -and (RGitOk $r @('update-ref', '-d', $bits[0]))) {
+        $total.pruned++
+        Write-Output "[$name] PRUNED $($bits[0]) (older than $RetainDays d)"
+      }
+    }
+  }
   $br = (RGit $r @('rev-parse', '--abbrev-ref', 'HEAD') | Select-Object -First 1).Trim()
-  if ($br -eq 'HEAD') { Write-Output "[$name] SKIP detached HEAD"; $total.skipped++; continue }
+  # A detached HEAD is NOT skipped: the archive is a NEW ref built with `commit-tree -p HEAD`, so no branch
+  # is required and none moves. Slots (which -IncludeSlots adds) are normally detached.
 
   # Dirty paths (tracked-modified, deleted, untracked FILES) as repo-relative paths.
   # -uall lists every untracked FILE instead of collapsing a new directory to `?? dir/`: a directory
@@ -139,6 +173,22 @@ foreach ($r in $Repo) {
       $total.restored += $restore.Count
       Write-Output "[$name] RESTORED $($restore.Count) path(s) from HEAD"
     } else { Write-Output "[$name] FAIL restore of missing tracked paths"; $total.failed++ }
+  }
+  # NOTHING NEW: if the newest draft ref already holds identical bytes for every taken path there is nothing
+  # to record - and a generated artifact that a build re-creates would otherwise be archived on every run.
+  $newest = @(RGit $r @('for-each-ref', '--sort=-committerdate', '--count', '1', '--format=%(refname)', "refs/heads/drafts/$name") | Where-Object { $_ -match '\S' })
+  if ($newest.Count -and $take.Count) {
+    $same = $true
+    foreach ($p in $take) {
+      $a = "$((RGit $r @('rev-parse', '--verify', '--quiet', "$($newest[0]):$p")) | Select-Object -First 1)".Trim()
+      $b = "$((& git.exe -C $r hash-object -- $p 2>$null) | Select-Object -First 1)".Trim()
+      if (-not $a -or $a -ne $b -or $a -match '^fatal') { $same = $false; break }
+    }
+    if ($same) {
+      $total.unchanged++
+      Write-Output "[$name] nothing new: the newest draft ref $($newest[0]) already holds identical bytes for all $($take.Count) path(s)"
+      $take = @()
+    }
   }
   if (-not $take.Count) { Write-Output "[$name] nothing stale+unowned ($($paths.Count) dirty, all held)"; $total.skipped++; continue }
 
@@ -248,5 +298,5 @@ foreach ($r in $Repo) {
 }
 
 Write-Output ''
-Write-Output ("=== archive-drafts: repos=$($total.repos) archived=$($total.archived) restored=$($total.restored) paths=$($total.paths) skipped=$($total.skipped) failed=$($total.failed) pushFailed=$($total.pushFailed)  (WhatIf=$WhatIf Push=$Push)")
+Write-Output ("=== archive-drafts: repos=$($total.repos) archived=$($total.archived) restored=$($total.restored) unchanged=$($total.unchanged) pruned=$($total.pruned) paths=$($total.paths) skipped=$($total.skipped) failed=$($total.failed) pushFailed=$($total.pushFailed)  (WhatIf=$WhatIf Push=$Push)")
 if ($total.failed) { exit 1 }
