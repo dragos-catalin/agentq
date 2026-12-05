@@ -114,12 +114,25 @@ $mutations = @(
     # that pins the new direction: re-introducing the closure exemption must go red on the
     # real Vitals ending, which claims completion and still hands the rest to a new chat.
     @{ Name = 'closure suppresses the new-chat rule (round-11 regression)'; Do = { param($s) $s -replace '-not \$hasPrompt -and \(\$isNewChatCue', '-not $hasPrompt -and -not $closure -and ($isNewChatCue' } }
+    # 2026-12-02: the fix that made "Goal **complete**." -- the user's own ending -- fire the
+    # repo-tracker fact. Reverting either half must turn the suite red, or the fix is decorative.
+    @{ Name = 'markdown emphasis defeats the closure claim (bold regression)'; Do = { param($s) $s -replace '(?m)^\s*\$tailNoEmph = .*$', '    $tailNoEmph = $tail' } }
+    @{ Name = 'bare done-word no longer a closure claim'; Do = { param($s) $s -replace '(?m)^\$script:DoneLexicon = .*$', "`$script:DoneLexicon = '(?!)'" } }
+    # 2026-12-05: the research-loop vocabulary added after the user screenshotted four endings that
+    # were ALLOWED. Each mutator removes one cue; the dedicated cases above ('loop: next problem in
+    # the loop', 'loop: the loop continues from here') then have no other pattern to fire on, so a
+    # survivor would be a red suite.
+    @{ Name = 'research-loop: next-problem nomination removed'; Do = { param($s) $s.Replace('(target|problem|row|item|case|entry|task)', '(zzz)') } }
+    @{ Name = 'research-loop: loop-continues cue removed'; Do = { param($s) $s.Replace('(continues|goes on|keeps going|stays (armed|open)|remains (armed|open)|is (still )?(armed|resumable|open|going|in progress))', '(zzz)') } }
     # 2026-11-30: the defect that killed the LIVE hook for every session. PowerShell has
     # NO trailing comma, so a ',' before a list's ')' makes the module unparseable and
     # Import-Module throws. The suite's parse guard (top of test-no-permission-stop.ps1)
     # is what kills this mutant -- before the guard existed the whole class was invisible
     # to this harness, and the file reached the installed hook by a direct edit.
-    @{ Name = 'dangling comma before a list close (syntax error)'; Do = { param($s) $s.Replace("left)\b'`n", "left)\b',`n") } }
+    # 2026-12-05: retargeted. The old anchor was the 'the rest' element, which the loop
+    # fix made the LAST element WITH a comma (so the mutant's search no longer matched and
+    # it reported BROKEN). Point it at the current last element of $script:StillWorking.
+    @{ Name = 'dangling comma before a list close (syntax error)'; Do = { param($s) $s.Replace("rand|problema)\b'`n", "rand|problema)\b',`n") } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed
