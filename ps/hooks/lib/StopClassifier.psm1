@@ -314,6 +314,9 @@ $script:SoftStops = @(
 $script:HandoffMention = '(?i)\bhand-?off (note|is (in|at|written|saved)|file|written|updated|saved|prompt)\b|\b(wrote|updated|saved|scris|actualizat) (the |a |un )?hand-?off|\bhandoff-ul\b|\b(fresh|new|separate|next) (chat|conversation)|\bnew (agent )?session to (continue|resume|pick)\b|\b(chat|conversa[țt]ie|sesiune) nou[ăa]?\b|\bnoua (conversa[țt]ie|sesiune)\b'
 # The prompt itself: a fenced text block anywhere in the message.
 $script:HandoffPrompt = '(?m)^\s*```\s*text\s*$'
+# The closing contract's explicit "nothing is open, no next prompt" (ASCII-folded text).
+$script:NoPromptNeeded = '(?i)\b(?:niciun|nici un|fara)\s+(?:alt\s+)?prompt\b|\bno\s+(?:further\s+|next\s+|follow-?up\s+)?prompt\s+(?:is\s+)?(?:needed|required|necessary)\b|\bnu\s+(?:mai\s+)?(?:e|este)\s+nevoie\s+de\s+(?:un\s+|alt\s+)?prompt\b'
+$script:LastStatusNote = ''
 
 # ---------------------------------------------------------------------------
 # Work that is STILL OUTSTANDING, matched against the PROSE of the ending
@@ -584,18 +587,97 @@ function Test-TurnEndsBadly {
         # The repository the turn is running in (the harness payload's cwd). Consulted
         # ONLY when the ending claims closure and names nothing in prose, to read that
         # repo's open trackers. Empty = the check is skipped (the pre-2026-12-01 behaviour).
-        [string]$RepoRoot = ''
+        [string]$RepoRoot = '',
+        # Tool calls since the last user message (-1 = unknown). At or above
+        # $StatusMinToolCalls a turn MUST carry the closing contract's status line;
+        # below it (a question answered from one or two lookups) it is optional.
+        [int]$ToolCallCount = -1,
+        [int]$StatusMinToolCalls = 3
     )
 
     $none = [pscustomobject]@{ Block = $false; Kind = 'none'; Pattern = '' }
     if ([string]::IsNullOrWhiteSpace($Text)) { return $none }
     $script:LastTrackerNote = ''
+    $script:LastStatusNote = ''
 
     # The PROSE of the ending: fenced code blocks removed, so a next-chat
     # prompt cannot hide the sentence before it, and the patterns below can see
     # the real last prose line (user 2026-11-29).
     $prose = [regex]::Replace($Text, '(?s)```.*?```', '')
     $tail = ConvertTo-AsciiFold ($prose.Substring([Math]::Max(0, $prose.Length - $TailChars)))
+
+    # -----------------------------------------------------------------------
+    # 2026-12-05 THE CLOSING CONTRACT (user: "cand chiar a terminat sa spuna ca a
+    # incheiat subiectul si ca promptul poate sa fie pentru urmatoarele subiecte ...
+    # sau chiar sa nu mai fie necesar alt prompt"). Measured before it, over 112
+    # transcripts / 2220 endings: 101 endings were answered with a resume word and
+    # 65 of them (64%) had passed this classifier as kind=none -- "state lives in
+    # /memories/...", "job running ~7 h", "All green. Now mirror the gate check,
+    # then commit", "pornesc iterarea 68". Twenty-five rounds of prose regexes
+    # cannot enumerate every way to stop early, so the agent now DECLARES its state
+    # on one machine-checked line and the declaration is held against the facts:
+    #   Status: DONE | INCHEIAT   + a ```text prompt (next topics / open items /
+    #                               research / same subject) or "No prompt needed"
+    #   Status: BLOCKED | BLOCAT  + the external fact on the same line
+    #   Status: HANDOFF | PREDAT  + the ```text prompt
+    #   Status: IN PROGRESS       => never a stop: keep working
+    # The LAST status line in the prose wins (a status inside a fenced prompt does not count).
+    # -----------------------------------------------------------------------
+    $statusMatches = [regex]::Matches((ConvertTo-AsciiFold $prose),
+        '(?im)^[ \t>*_#-]*(?:status|stare)[*_ \t]*[:\-][*_` \t]*(done|incheiat|blocked|blocat|handoff|predat|in progress|in lucru)\b[*_`]*([^\r\n]*)$')
+    $hasPromptBlock = [bool]($Text -match $script:HandoffPrompt)
+    if ($statusMatches.Count -gt 0) {
+        $sm = $statusMatches[$statusMatches.Count - 1]
+        $state = $sm.Groups[1].Value.ToLowerInvariant()
+        $rest = ($sm.Groups[2].Value -replace '^[\s:.,;*_`\-]+', '').Trim()
+        $afterStatus = ConvertTo-AsciiFold ($prose.Substring([Math]::Min($prose.Length, $sm.Index)))
+        $noPrompt = [bool]($afterStatus -match $script:NoPromptNeeded)
+        switch -regex ($state) {
+            '^(in progress|in lucru)$' {
+                return [pscustomobject]@{ Block = $true; Kind = 'soft'; Pattern = 'status: in progress' }
+            }
+            '^(blocked|blocat)$' {
+                if ($rest.Length -ge 15 -or (Test-AnyPattern -Text $tail -Patterns $script:Legitimate)) {
+                    return [pscustomobject]@{ Block = $false; Kind = 'legit'; Pattern = 'status: blocked + reason' }
+                }
+                $script:LastStatusNote = 'Your status line says BLOCKED but names no blocker. Put the external fact on the same line (what you do not hold, who holds it, what unblocks it).'
+                return [pscustomobject]@{ Block = $true; Kind = 'status'; Pattern = 'status: blocked without a reason' }
+            }
+            '^(handoff|predat)$' {
+                if ($hasPromptBlock) { return [pscustomobject]@{ Block = $false; Kind = 'handoff-ok'; Pattern = 'status: handoff + prompt' } }
+                return [pscustomobject]@{ Block = $true; Kind = 'prompt'; Pattern = 'status: handoff without a prompt' }
+            }
+            default {
+                # DONE. An announced next action contradicts it whatever follows.
+                if (Test-AnyPattern -Text $tail -Patterns $script:StillWorking) {
+                    return [pscustomobject]@{ Block = $true; Kind = 'soft'; Pattern = 'status: done + still working' }
+                }
+                if ($hasPromptBlock) {
+                    return [pscustomobject]@{ Block = $false; Kind = 'done'; Pattern = 'status: done + prompt' }
+                }
+                if (-not $noPrompt) {
+                    $script:LastStatusNote = 'Your status line says DONE but the message neither ships the next prompt nor says that none is needed.'
+                    return [pscustomobject]@{ Block = $true; Kind = 'status'; Pattern = 'status: done without prompt decision' }
+                }
+                # "No prompt needed" is a claim that NOTHING is open: hold it against the
+                # prose, the agent's own todos and the repo's trackers.
+                $openNamed = (Test-AnyPattern -Text $tail -Patterns $script:SoftStops) -or
+                    (Test-AnyPattern -Text $tail -Patterns $script:WaitPendingWork) -or $OpenTodoCount -gt 0
+                if (-not $openNamed -and "$RepoRoot".Trim()) {
+                    $repoOpen = @(Get-RepoOpenTrackerIds -RepoRoot $RepoRoot)
+                    if ($repoOpen.Count -gt 0) {
+                        $openNamed = $true
+                        $script:LastTrackerNote = (@($repoOpen | ForEach-Object { "$($_.Id) ($($_.Open) open)" }) -join ', ')
+                    }
+                }
+                if ($openNamed) {
+                    return [pscustomobject]@{ Block = $true; Kind = 'closure'; Pattern = 'status: done + no prompt + work open' }
+                }
+                return [pscustomobject]@{ Block = $false; Kind = 'done'; Pattern = 'status: done, no prompt needed' }
+            }
+        }
+    }
+    $requireStatus = ($ToolCallCount -ge $StatusMinToolCalls)
 
     # Work still outstanding, judged from the prose and the agent's own list.
     # ONE signal, used by every branch below. Measured 2026-11-29: the handoff
@@ -739,12 +821,30 @@ function Test-TurnEndsBadly {
     if (Test-AnyPattern -Text $tail -Patterns $script:StillWorking) {
         return [pscustomobject]@{ Block = $true; Kind = 'soft'; Pattern = 'still working' }
     }
+    if ($requireStatus) {
+        $script:LastStatusNote = "This turn ran $ToolCallCount tool call(s) and its ending carries no status line, so nothing says whether the subject is closed."
+        return [pscustomobject]@{ Block = $true; Kind = 'status'; Pattern = "no status line after $ToolCallCount tool call(s)" }
+    }
     return $none
 }
 
 function Get-StopBlockReason {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt', 'closure')][string]$Kind)
+    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt', 'closure', 'status')][string]$Kind)
+
+    if ($Kind -eq 'status') {
+        $why = if ($script:LastStatusNote) { "$($script:LastStatusNote)`n`n" } else { '' }
+        return $why + "CLOSING CONTRACT (user 2026-12-05). If work is left that you can do here, do it now, and " +
+        "dispatch independent pieces (separate files, packages, surfaces or research threads) as subagents in ONE " +
+        "tool block instead of serially. When you do stop, the LAST lines of your message must be exactly one of:`n" +
+        "  Status: DONE - <one sentence: the subject is closed and verified how>`n" +
+        "      followed by EITHER one fenced ```text prompt for what is still open (next subjects, open trackers, " +
+        "research, or a deeper pass on this one) OR the line 'No prompt needed.' when nothing is open.`n" +
+        "  Status: BLOCKED - <the external fact: what you do not hold, who holds it, what unblocks it>`n" +
+        "  Status: HANDOFF - <why this cannot continue here> followed by the fenced ```text prompt.`n" +
+        "Romanian is fine: 'Stare: INCHEIAT' / 'Niciun prompt necesar.' / 'Stare: BLOCAT - ...' / 'Stare: PREDAT'. " +
+        "Never write DONE next to work you could still do here, and never announce a next step and then stop."
+    }
 
     if ($Kind -eq 'closure') {
         $trackerNote = if ($script:LastTrackerNote) { "`n`nREPO TRACKER (the fact, not the prose): the repository you are in still has open rows - $($script:LastTrackerNote). Either do the most relevant one HERE, or say in ONE line that it is a DIFFERENT subject (a separate scope) and ship the ready-to-paste prompt; a done-claim beside open repo rows is the contradiction the user reported." } else { '' }

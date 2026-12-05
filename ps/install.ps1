@@ -133,6 +133,9 @@ $map = [ordered]@{
   # their suites. Suites are AUTHORED in ps/tests/ and installed beside the hooks, like test-hook-pre.
   'hooks\hook-stop.ps1' = 'hooks\hook-stop.ps1'; 'tests\test-hook-stop.ps1' = 'hooks\test-hook-stop.ps1'
   'hooks\post-edit-verify.ps1' = 'hooks\post-edit-verify.ps1'; 'tests\test-post-edit-verify.ps1' = 'hooks\test-post-edit-verify.ps1'
+  # 2026-12-05: the ONE postToolUse hook, served by resident\hookc-post.exe (replaced three powershell.exe
+  # entries that ran on every tool call); its children are the post-* scripts and big-output-nudge.
+  'hooks\hook-post.ps1' = 'hooks\hook-post.ps1'; 'tests\test-hook-post.ps1' = 'hooks\test-hook-post.ps1'
   # 2026-11-26: the resident hook host finally has a home in the repo (it used to exist ONLY in
   # ~\.copilot\hooks\resident\, which is how the `startMs` defect outlived a fix). hookc.exe is a
   # compiled artifact (build-client.ps1), so only the text files travel here; resident-ensure.ps1 is the
@@ -288,6 +291,11 @@ $map = [ordered]@{
   'hooks\capture-handoff.ps1' = 'hooks\capture-handoff.ps1'
   'tests\test-no-permission-stop.ps1' = 'hooks\test-no-permission-stop.ps1'
   'tests\test-stop-mutations.ps1' = 'hooks\test-stop-mutations.ps1'
+  # 2026-12-05: the research LATCH (no-permission-stop names research-continue.ps1 -Clear in its block
+  # text) shipped in d8f797f without a map entry; the reachability suite flagged both files.
+  'hooks\research-continue.ps1' = 'hooks\research-continue.ps1'
+  'hooks\lib\ResearchContinue.ps1' = 'hooks\lib\ResearchContinue.ps1'
+  'hooks\test-research-continue.ps1' = 'hooks\test-research-continue.ps1'
   # 2026-12-01 (hook reachability, a REAL gap, not a test artefact): the FLEET-STOP family existed only in
   # ~\.copilot and was named by NOTHING the install map, the pre dispatcher or the harness registration
   # knew about - so the reachability suite flagged fleet-stop.ps1 / fleet-stop-gate.ps1 as UNREACHED, and
@@ -741,7 +749,7 @@ if ($drift | Where-Object { $_ -in 'bin\agentq-sync.ps1', 'bin\agentq-probe.ps1'
 # hook-pre.ps1 (or a new server) is NOT live until the host is replaced. 2026-11-26: a fixed hook-pre.ps1
 # kept recording the host's UPTIME as startMs (`agentq slo` read 318 162 h/day) precisely because the
 # running host still held the old text. resident-ensure.ps1 -Restart fixes that as part of the install.
-if ($drift | Where-Object { $_ -eq 'hooks\hook-pre.ps1' -or $_ -like 'hooks\resident\*' }) {
+if ($drift | Where-Object { $_ -eq 'hooks\hook-pre.ps1' -or $_ -eq 'hooks\hook-post.ps1' -or $_ -like 'hooks\resident\*' }) {
   try { & (Join-Path $dst 'hooks\resident\resident-ensure.ps1') -Restart } catch { "WARNING: could not restart the resident hook server: $($_.Exception.Message)" }
 }
 # legacy test that encoded the retired ad-hoc naming

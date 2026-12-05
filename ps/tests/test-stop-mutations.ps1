@@ -133,6 +133,11 @@ $mutations = @(
     # fix made the LAST element WITH a comma (so the mutant's search no longer matched and
     # it reported BROKEN). Point it at the current last element of $script:StillWorking.
     @{ Name = 'dangling comma before a list close (syntax error)'; Do = { param($s) $s.Replace("rand|problema)\b'`n", "rand|problema)\b',`n") } }
+    # 2026-12-05 closing contract.
+    @{ Name = 'status line never required after real work'; Do = { param($s) $s -replace '\$requireStatus = \(\$ToolCallCount -ge \$StatusMinToolCalls\)', '$requireStatus = $false' } }
+    @{ Name = 'DONE accepted without a prompt decision'; Do = { param($s) $s.Replace('if (-not $noPrompt) {', 'if ($false) {') } }
+    @{ Name = 'no-prompt claim not held against open work'; Do = { param($s) $s.Replace('if ($openNamed) {', 'if ($false) {') } }
+    @{ Name = 'BLOCKED accepted without a reason'; Do = { param($s) $s.Replace('if ($rest.Length -ge 15 -or', 'if ($true -or') } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed

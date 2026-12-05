@@ -175,6 +175,7 @@ foreach ($p in 'assistant_response', 'response', 'lastMessage', 'message') {
 # tool events rather than from the prose, so a turn that merely mentions the
 # tool by name is not exempted.
 $usedAsk = $false
+$toolCalls = -1
 
 # Unfinished todos, read from the transcript. This is the only OBJECTIVE
 # signal available: every other check reads prose and guesses. If the agent's
@@ -287,6 +288,9 @@ if ($payload.PSObject.Properties.Name -contains 'transcript_path' -and
             $usedAsk = $true; break
         }
     }
+    # 2026-12-05 closing contract: a turn that did real work (>= 3 tool calls) must end
+    # with a status line; a question answered from a lookup or two does not need one.
+    $toolCalls = @($sinceUser | Where-Object { $_.type -eq 'tool.execution_start' }).Count
 
     $todoState = Get-LatestTranscriptTodos -Path $payload.transcript_path -Recent @($lines)
     if ($null -ne $todoState) { $openTodos = @($todoState.Open) }
@@ -350,7 +354,7 @@ catch { }
 # request ("daca mai sunt trackere ramase in repo, sa imi ofere promptul corect").
 $repoRoot = ''
 if ($payload.PSObject.Properties.Name -contains 'cwd' -and $payload.cwd) { $repoRoot = "$($payload.cwd)" }
-$verdict = Test-TurnEndsBadly -Text $text -UsedAskQuestions:$usedAsk -OpenTodoCount $openTodos.Count -RepoRoot $repoRoot
+$verdict = Test-TurnEndsBadly -Text $text -UsedAskQuestions:$usedAsk -OpenTodoCount $openTodos.Count -RepoRoot $repoRoot -ToolCallCount $toolCalls
 
 # An open todo overrides a "clean-looking" ending. This is the case the user
 # reported: the agent writes a tidy summary while its own list still shows

@@ -17,7 +17,16 @@ $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
 $client = Join-Path $here 'hookc.exe'
 $srv = Join-Path $here 'resident-server.ps1'
-$pipe = 'codai-hookc'
+# Two roles share the server script: `pre` hosts hook-pre.ps1 (preToolUse, client hookc.exe) and `post`
+# hosts hook-post.ps1 (postToolUse, client hookc-post.exe - the same binary under a name that selects
+# post mode). One server process serves ONE request at a time, so the pre role runs several processes on
+# the same pipe name (CODAI_HOOK_SERVERS, default 2): parallel agents no longer queue behind each other.
+$preCount = 2
+if ($env:CODAI_HOOK_SERVERS -match '^\d+$' -and [int]$env:CODAI_HOOK_SERVERS -ge 1) { $preCount = [int]$env:CODAI_HOOK_SERVERS }
+$roles = @(
+    [pscustomobject]@{ Pipe = 'codai-hookc'; Guard = 'hook-pre.ps1'; Count = $preCount; Client = $client }
+    [pscustomobject]@{ Pipe = 'codai-hookc-post'; Guard = 'hook-post.ps1'; Count = 1; Client = (Join-Path $here 'hookc-post.exe') }
+)
 
 # The client is a compiled artifact (build-client.ps1); without it the harness command is the classic
 # `powershell.exe -File hook-pre.ps1`, which is exactly what ran before the resident path existed.
@@ -32,24 +41,40 @@ if (-not (Test-Path -LiteralPath $srv)) {
 
 # CIM, not Get-Process: Get-Process exposes NO CommandLine in pwsh 7, so such a filter matches nothing
 # and would start a duplicate server (measured 2026-11-25). Match on the server path.
-function Stop-ResidentServer {
+function Get-ResidentServers {
     $needle = $srv.ToLowerInvariant()
-    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { "$($_.CommandLine)".ToLowerInvariant().Contains($needle) })) {
-        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { "$($_.CommandLine)".ToLowerInvariant().Contains($needle) })
+}
+# The pipe name is matched EXACTLY: `-like '*codai-hookc*'` also matched codai-hookc-post, so a running
+# post server would have hidden a dead pre server.
+function Test-HookPipe([string]$Name) {
+    @([IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -ieq "\\.\pipe\$Name" }).Count -gt 0
+}
+function Test-Role($Role, $Proc) {
+    $cl = "$($Proc.CommandLine)"
+    $cl -match ("(?i)-PipeName\s+'?" + [regex]::Escape($Role.Pipe) + "'?(\s|$)")
+}
+
+$hooksDir = Split-Path -Parent $here
+$active = @($roles | Where-Object { Test-Path -LiteralPath (Join-Path $hooksDir $_.Guard) })
+$running = @()
+if ($Restart) {
+    foreach ($p in Get-ResidentServers) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 300
+} else {
+    # Fast path for session-start: every pipe present = nothing to do, and no CIM query (~1 s under load).
+    if (@($active | Where-Object { -not (Test-HookPipe $_.Pipe) }).Count -eq 0) { return }
+    $running = Get-ResidentServers
+}
+
+$started = @()
+foreach ($r in $active) {
+    if (-not (Test-Path -LiteralPath $r.Client)) { continue }
+    $have = @($running | Where-Object { Test-Role $r $_ }).Count
+    for ($n = $have; $n -lt $r.Count; $n++) {
+        Start-Process pwsh -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $srv, '-GuardName', $r.Guard, '-PipeName', $r.Pipe, '-HostMode', 'subst', '-Instance', "$n") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+        $started += "$($r.Pipe)#$n"
     }
 }
-# An existing pipe IS the condition: something is already listening on it.
-function Test-HookPipe {
-    @([IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like "*$pipe*" }).Count -gt 0
-}
-
-if ($Restart) {
-    Stop-ResidentServer
-    Start-Sleep -Milliseconds 300
-} elseif (Test-HookPipe) {
-    return
-}
-
-Start-Process pwsh -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $srv, '-GuardName', 'hook-pre.ps1', '-PipeName', $pipe, '-HostMode', 'subst') -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-if ($Restart) { "resident: started a fresh hook server on \\\\.\\pipe\\$pipe" }
+if ($Restart) { "resident: started hook servers $($started -join ', ')" }
