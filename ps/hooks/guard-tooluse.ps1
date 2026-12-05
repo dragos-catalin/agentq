@@ -22,32 +22,38 @@ $ErrorActionPreference = 'Stop'
 # FAIL-CLOSED: with the lib unreachable the stub reports "no config" for every tool, so the STRICT
 # formatters below are refused instead of silently allowed - a partial install must never re-open
 # the 2026-11-18 whole-file rewrite (brivio, 705 lines, another session's uncommitted edits).
+# LAZY (2026-12-05): dot-sourcing a lib costs ~13 ms per file per call (measured) and only the
+# formatter rule needs it, so the stubs are defined up front and the real lib is dot-sourced at
+# script scope just before its first use (inline, since a function would scope the lib to itself).
+# A load that fails re-applies the stubs.
 $script:FmtLibLoaded = $false
-try {
-  $fmtLib = Join-Path $PSScriptRoot 'lib\FormatterConfig.ps1'
-  if (Test-Path -LiteralPath $fmtLib) { . $fmtLib; $script:FmtLibLoaded = $true }
-} catch { }
-if (-not $script:FmtLibLoaded) {
-  # Every lib function the guard calls needs a stub here, or its absence would throw inside a
-  # $ErrorActionPreference='Stop' script and the refusal would become a silent allow.
-  function Test-FormatterConfigured { param([string]$start, [string]$stop, [string]$kind) return $false }
-  function Test-FormatterRepoAllowed { param([string]$repo) return $false }
-  function Add-FormatterAudit { param([string]$event, [string]$repo, [string]$tool, [string]$detail) }
+$script:FmtLibTried = $false
+$fmtLib = Join-Path $PSScriptRoot 'lib\FormatterConfig.ps1'
+# Every lib function the guard calls needs a stub here, or its absence would throw inside a
+# $ErrorActionPreference='Stop' script and the refusal would become a silent allow.
+$script:FmtStubs = {
+  function script:Test-FormatterConfigured { param([string]$start, [string]$stop, [string]$kind) return $false }
+  function script:Test-FormatterRepoAllowed { param([string]$repo) return $false }
+  function script:Add-FormatterAudit { param([string]$event, [string]$repo, [string]$tool, [string]$detail) }
 }
+. $script:FmtStubs
 
 # ---- owner command-ticket (lib\CommandTicket.ps1) --------------------------------------------
 # The ONE sanctioned override for a HARD destructive command (object-storage delete, destructive
 # SQL, force-push): a valid, unexpired owner ticket whose -Match regex matches the exact command.
 # FAIL-CLOSED: with the lib unreachable the stub returns $false, so the hard block stands -- losing
 # the lib must never turn a hard block into a silent allow.
+# LAZY like the formatter lib: loaded only when a HARD rule matched (the one caller).
 $script:CtLibLoaded = $false
-try {
-  $ctLib = Join-Path $PSScriptRoot 'lib\CommandTicket.ps1'
-  if (Test-Path -LiteralPath $ctLib) { . $ctLib; $script:CtLibLoaded = $true }
-} catch { }
-if (-not $script:CtLibLoaded) {
-  function Test-CommandTicketCovers { param([string]$Command, [string]$Reason = '') return $false }
+$script:CtLibTried = $false
+$ctLib = Join-Path $PSScriptRoot 'lib\CommandTicket.ps1'
+$script:CtStubs = {
+  function script:Test-CommandTicketCovers { param([string]$Command, [string]$Reason = '') return $false }
 }
+. $script:CtStubs
+# The lib's first statement is Set-StrictMode -Off, which used to apply to this whole script
+# because it was dot-sourced eagerly; keep that scope-wide effect now that loading is lazy.
+if (Test-Path -LiteralPath $ctLib) { Set-StrictMode -Off }
 
 try { $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { Flush-Stderr; exit 0 }
 $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.name)"
@@ -697,7 +703,10 @@ if ($cmd -match '\bgit\b[^;|&]*\bworktree\s+(remove|move)\b' -and $cmd -notmatch
 # denied whole-file write leaves a marker; running a script with that path within 10 min is blocked.
 $script:DeniedDir = Join-Path (Get-GuardTemp) 'copilot-guard-denied'
 if (-not $isEditTool -and $cmd -and (Test-Path $script:DeniedDir)) {
-  foreach ($m in Get-ChildItem $script:DeniedDir -File -EA SilentlyContinue) {
+  # .NET enumeration, not Get-ChildItem (~9 ms per call on this hot path); hidden files are skipped
+  # exactly as Get-ChildItem without -Force skipped them.
+  $deniedFiles = try { @([IO.DirectoryInfo]::new($script:DeniedDir).GetFiles() | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::Hidden) }) } catch { @() }
+  foreach ($m in $deniedFiles) {
     if ($m.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-10)) { Remove-Item $m.FullName -EA SilentlyContinue; continue }
     $denied = (Get-Content $m.FullName -Raw -EA SilentlyContinue).Trim()
     if (-not $denied) { continue }
@@ -756,6 +765,11 @@ foreach ($pat in $blocked.Keys) {
     # already allowed). A valid, unexpired ticket whose -Match regex matches this exact command lets
     # it through and journals the use; absent/expired/non-matching leaves the hard block in place.
     if ($isHard) {
+      if (-not $script:CtLibTried) {
+        $script:CtLibTried = $true
+        try { if (Test-Path -LiteralPath $ctLib) { . $ctLib; $script:CtLibLoaded = $true } } catch { }
+        if (-not $script:CtLibLoaded) { . $script:CtStubs }
+      }
       $covered = $false
       try { $covered = [bool](Test-CommandTicketCovers -Command $cmd -Reason $msg) } catch { $covered = $false }
       if ($covered) {
@@ -1119,6 +1133,11 @@ if ($fmtTool -and $fmtWrites) {
         $more = ''
         if ($names.Count -gt 5) { $more = " (+$($names.Count - 5) more)" }
         $fileHint = " Files this command names: $show$more."
+      }
+      if (-not $script:FmtLibTried) {
+        $script:FmtLibTried = $true
+        try { if (Test-Path -LiteralPath $fmtLib) { . $fmtLib; $script:FmtLibLoaded = $true } } catch { }
+        if (-not $script:FmtLibLoaded) { . $script:FmtStubs }
       }
       $fmtCfg = $false
       foreach ($dd in ($fmtDirs | Select-Object -Unique)) {

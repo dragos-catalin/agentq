@@ -216,11 +216,49 @@ if ($runGate -and (Test-Path $axiomCmd)) {
   }
 }
 
+# Child prefilters (2026-12-05): invoking a child script costs ~15 ms even when its first statement
+# exits, so a child that provably cannot act on this payload is not invoked. Each skip mirrors the
+# child's OWN first exit, so the verdict is unchanged:
+# - guard-rules-surface exits 0 when the raw payload does not match its $preFilter. That regex is
+#   read FROM the installed child (cached by mtime), and only when the file has exactly the known
+#   shape - any other shape, or a read error, means "invoke it", never "skip it".
+# - guard-dev-vm refuses only commands naming gcloud or `az vm`, so a raw payload with neither word
+#   cannot be refused. A JSON \u escape could spell them, so its presence also invokes the child.
+function Get-ChildPreFilter([string]$Name) {
+  try {
+    $path = Join-Path $PSScriptRoot $Name
+    $key = "$path|$([IO.File]::GetLastWriteTimeUtc($path).Ticks)"
+    if ($null -eq $global:AgentqHookPreFilterCache) { $global:AgentqHookPreFilterCache = @{} }
+    if (-not $global:AgentqHookPreFilterCache.ContainsKey($key)) {
+      $pf = $null
+      $m = [regex]::Match([IO.File]::ReadAllText($path), "(?m)^\`$preFilter = '((?:[^']|'')*)'\r?\n(?:#[^\n]*\n)*if \(\`$env:CODAI_RULES_DIR\) \{ \`$preFilter \+= '\|' \+ \[regex\]::Escape\(\(Split-Path \`$env:CODAI_RULES_DIR -Leaf\)\) \}\r?\nif \(\`$raw -notmatch \`$preFilter\) \{ exit 0 \}")
+      if ($m.Success) { $pf = $m.Groups[1].Value.Replace("''", "'") }
+      $global:AgentqHookPreFilterCache[$key] = $pf
+    }
+    $pf = $global:AgentqHookPreFilterCache[$key]
+    if ($pf -and $env:CODAI_RULES_DIR) { $pf += '|' + [regex]::Escape((Split-Path $env:CODAI_RULES_DIR -Leaf)) }
+    return $pf
+  } catch { return $null }
+}
+function Test-ChildCanAct([string]$Name) {
+  switch ($Name) {
+    'guard-rules-surface.ps1' {
+      if (-not $raw) { return $false }
+      $pf = Get-ChildPreFilter $Name
+      if (-not $pf) { return $true }
+      try { return ($raw -match $pf) } catch { return $true }
+    }
+    'guard-dev-vm.ps1' { return ($raw -match '(?i)gcloud|vm|\\u') }
+  }
+  return $true
+}
+
 $warnings = [System.Collections.Generic.List[string]]::new()
 $script:guardMs = 0; $script:gateMs = 0
 $phaseSw = [Diagnostics.Stopwatch]::StartNew()
 foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm.ps1') {
   $script:guardMs = $phaseSw.ElapsedMilliseconds
+  if (-not (Test-ChildCanAct $child)) { continue }
   $r = Invoke-Child $child
   $json = ($r.Out -split "`n" | Where-Object { $_ -match '"permissionDecision"\s*:\s*"deny"' } | Select-Object -First 1)
   if ($json) { Deny $r.Err $json }
