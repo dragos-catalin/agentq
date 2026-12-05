@@ -54,7 +54,7 @@ if (-not $Repo) {
   if (-not $Repo) { throw "config has no autosync.repos" }
 }
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
-$total = @{ repos = 0; archived = 0; restored = 0; paths = 0; skipped = 0; failed = 0 }
+$total = @{ repos = 0; archived = 0; restored = 0; paths = 0; skipped = 0; failed = 0; pushFailed = 0 }
 
 foreach ($r in $Repo) {
   if (-not (Test-Path (Join-Path $r '.git'))) { continue }
@@ -156,10 +156,35 @@ foreach ($r in $Repo) {
       # Visibility is resolved with gh; anything not confirmed PRIVATE stays local.
       $slug = ([string]$url -replace '^.*github\.com[:/]', '' -replace '\.git$', '')
       $vis = ''
-      try { $vis = [string](& gh repo view $slug --json visibility -q .visibility 2>$null) } catch { $vis = '' }
+      # `gh` has no timeout flag, and a wedged network call would stall the whole sweep behind it
+      # (measured 2026-12-05: 5 min with no log growth while one gh call was outstanding), so the
+      # call is bounded by hand and an unknown answer keeps the ref local (fail closed).
+      try {
+        $psi = [Diagnostics.ProcessStartInfo]::new('gh', "repo view $slug --json visibility -q .visibility")
+        $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $pr = [Diagnostics.Process]::Start($psi)
+        if ($pr.WaitForExit(8000)) { $vis = ($pr.StandardOutput.ReadToEnd()).Trim() }
+        else { try { $pr.Kill() } catch { }; $vis = '' }
+      } catch { $vis = '' }
       if ($vis -eq 'PRIVATE') {
-        $pushOk = RGitOk $r @('push', 'origin', "$sha`:$ref")
-        if (-not $pushOk) { Write-Output "[$name] FAIL push of $ref, worktree UNTOUCHED"; $total.failed++; continue }
+        # Bounded, best-effort push. An unbounded `git push` wedged a whole sweep for 7 min
+        # (2026-12-05, swami), so git's own low-speed guard is combined with a hard wait. A failed or
+        # slow push is NOT fatal: the archive already lives in the LOCAL ref (verified by content), and
+        # blocking here would leave the draft unresolved forever - the exact bug being fixed.
+        $pushed = $false; $pmsg = ''
+        try {
+          $psi2 = [Diagnostics.ProcessStartInfo]::new('git.exe')
+          foreach ($a in @('-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=30', '-C', $r, 'push', 'origin', "$sha`:$ref")) { [void]$psi2.ArgumentList.Add($a) }
+          $psi2.RedirectStandardError = $true; $psi2.RedirectStandardOutput = $true
+          $psi2.UseShellExecute = $false; $psi2.CreateNoWindow = $true
+          $pr2 = [Diagnostics.Process]::Start($psi2)
+          if ($pr2.WaitForExit(60000)) {
+            $pmsg = (($pr2.StandardError.ReadToEnd() + ' ' + $pr2.StandardOutput.ReadToEnd()).Trim() -split "`n" | Select-Object -First 1)
+            $pushed = ($pr2.ExitCode -eq 0)
+          } else { try { $pr2.Kill() } catch { }; $pmsg = 'timed out after 60s' }
+        } catch { $pmsg = "$_" }
+        if ($pushed) { Write-Output "[$name] pushed $ref to origin" }
+        else { Write-Output "[$name] push of $ref did not complete [$pmsg] - archive kept in the LOCAL ref"; $total.pushFailed++ }
       } else {
         Write-Output "[$name] origin '$slug' is '$vis' (not confirmed PRIVATE): $ref kept LOCAL, not published"
       }
@@ -180,5 +205,5 @@ foreach ($r in $Repo) {
 }
 
 Write-Output ''
-Write-Output ("=== archive-drafts: repos=$($total.repos) archived=$($total.archived) restored=$($total.restored) paths=$($total.paths) skipped=$($total.skipped) failed=$($total.failed)  (WhatIf=$WhatIf Push=$Push)")
+Write-Output ("=== archive-drafts: repos=$($total.repos) archived=$($total.archived) restored=$($total.restored) paths=$($total.paths) skipped=$($total.skipped) failed=$($total.failed) pushFailed=$($total.pushFailed)  (WhatIf=$WhatIf Push=$Push)")
 if ($total.failed) { exit 1 }
