@@ -32,12 +32,35 @@ param(
     #                    top-level script, so a CLI `exit 2` was LOST (measured exit 0 where classic
     #                    exits 2 - a protection hole for the CLI harness).
     [ValidateSet('subst', 'assign', 'file')]
-    [string]$HostMode = 'subst'
+    [string]$HostMode = 'subst',
+    # Several servers share one pipe name (resident-ensure.ps1 starts N of them): each process runs ONE
+    # request at a time, so a single server serialised every parallel agent's tool calls behind each
+    # other (measured 2026-12-05: 2.1-5.3 s per pre call under load, 46 broken-pipe fallbacks in 3 000
+    # log lines). -Instance only names the log; instance 0 on codai-hookc keeps `server.log`, which
+    # verify-resident.ps1 reads.
+    [int]$Instance = 0
 )
 $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
-$log = Join-Path $here 'server.log'
-function Log([string]$m) { Add-Content -LiteralPath $log -Value ("{0}  {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $m) }
+$logName = if ($Instance -eq 0 -and $PipeName -eq 'codai-hookc') { 'server.log' } else { "server-$PipeName-$Instance.log" }
+$log = Join-Path $here $logName
+# Capped: one line per request with no rotation reached 10.8 MB (2026-12-05). Past the cap the file is
+# moved to <name>.old (one generation kept), checked at start and every 500 lines.
+$logCap = 5MB
+$script:logLines = 0
+function Limit-Log {
+    try {
+        if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt $logCap) {
+            Move-Item -LiteralPath $log -Destination "$log.old" -Force
+        }
+    } catch { }
+}
+Limit-Log
+function Log([string]$m) {
+    $script:logLines++
+    if ($script:logLines % 500 -eq 0) { Limit-Log }
+    Add-Content -LiteralPath $log -Value ("{0}  {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $m)
+}
 
 $cop = Join-Path $env:USERPROFILE '.copilot'
 # The guard is normally the live one in ~\.copilot\hooks. An override lets this PoC be pointed at a
@@ -135,8 +158,8 @@ for ($i = 0; $i -lt $poolSize; $i++) {
     $pipes += $p; $tasks += $p.WaitForConnectionAsync()
 }
 if ($pipes.Count -eq 0) { Log "pipe creation failed after retries (pool of $poolSize)"; exit 1 }
-Set-Content -LiteralPath $log -Value ("{0}  listening on \\.\pipe\{1}  mode={2}  script={3} ({4} chars, parsed in {5:N0} ms)  pid={6}  instances={7}" -f `
-    (Get-Date -Format 'HH:mm:ss.fff'), $PipeName, $modeName, $GuardName, $text.Length, $sw0.Elapsed.TotalMilliseconds, $PID, $pipes.Count)
+Set-Content -LiteralPath $log -Value ("{0}  listening on \\.\pipe\{1}  mode={2}  script={3} ({4} chars, parsed in {5:N0} ms)  pid={6}  instances={7}  server={8}" -f `
+    (Get-Date -Format 'HH:mm:ss.fff'), $PipeName, $modeName, $GuardName, $text.Length, $sw0.Elapsed.TotalMilliseconds, $PID, $pipes.Count, $Instance)
 $psHost = $null
 $served = 0
 $recreated = 0

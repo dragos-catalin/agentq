@@ -80,8 +80,8 @@ $script:Pass = 0; $script:Fail = 0
 $script:LastHookMs = 0
 $script:LastHookTimedOut = $false
 function Assert-Case {
-    param([string]$Name, [string]$Text, [bool]$ShouldBlock, [switch]$UsedAsk, [int]$OpenTodos = 0, [string]$Kind, [string]$RepoRoot = '')
-    $v = Test-TurnEndsBadly -Text $Text -UsedAskQuestions:$UsedAsk -OpenTodoCount $OpenTodos -RepoRoot $RepoRoot
+    param([string]$Name, [string]$Text, [bool]$ShouldBlock, [switch]$UsedAsk, [int]$OpenTodos = 0, [string]$Kind, [string]$RepoRoot = '', [int]$ToolCalls = -1)
+    $v = Test-TurnEndsBadly -Text $Text -UsedAskQuestions:$UsedAsk -OpenTodoCount $OpenTodos -RepoRoot $RepoRoot -ToolCallCount $ToolCalls
     if ($v.Block -eq $ShouldBlock -and (-not $Kind -or $v.Kind -eq $Kind)) {
         $script:Pass++
         if (-not $Quiet) { Write-Host "  PASS  $Name" -ForegroundColor DarkGreen }
@@ -403,6 +403,29 @@ Assert-Case 'requires manual step' 'The BIOS setting cannot be scripted - you mu
 Assert-Case 'mentions secret as topic' 'Rotated the secret handling to use Secret Manager. All 40 call sites migrated and verified.' $false
 Assert-Case 'mentions blocker as topic' 'The blocker in the parser is gone: I removed the recursive descent and tests pass.' $false
 Assert-Case 'mentions cost as topic' 'Reduced the GPU hour spend from 12 to 4 by batching. Verified in the billing export.' $false
+
+Write-Host "`n== closing contract: the status line (user 2026-12-05) ==" -ForegroundColor Cyan
+$p = "`n`n" + $fence + "text`nGoal: continue with the open trackers.`n" + $fence
+Assert-Case 'status DONE + prompt' ("Shipped and verified live.`n`nStatus: DONE - deployed and probed." + $p) $false -Kind done -ToolCalls 12
+Assert-Case 'stare INCHEIAT diacritics + prompt' ("Am livrat.`n`n**Stare: ÎNCHEIAT** - verificat live." + $p) $false -Kind done -ToolCalls 12
+Assert-Case 'status DONE + no prompt needed' "Fixed and verified.`n`nStatus: DONE - tests green, deployed.`nNo prompt needed." $false -Kind done -ToolCalls 9
+Assert-Case 'stare INCHEIAT + niciun prompt' "Reparat.`n`nStare: ÎNCHEIAT - verificat.`nNiciun prompt necesar." $false -Kind done -ToolCalls 9
+Assert-Case 'status DONE alone' "Fixed it.`n`nStatus: DONE - tests green." $true -Kind status -ToolCalls 9
+Assert-Case 'status DONE + no prompt but todos open' "Fixed it.`n`nStatus: DONE.`nNo prompt needed." $true -Kind closure -OpenTodos 2 -ToolCalls 9
+Assert-Case 'status DONE + announced next step' "All green. Now mirror the gate check, then commit.`n`nStatus: DONE.`nNo prompt needed." $true -ToolCalls 9
+Assert-Case 'status BLOCKED + reason' 'Status: BLOCKED - the ANAF certificate is held by the owner; uploading it to Secret Manager unblocks the deploy.' $false -Kind legit -ToolCalls 9
+Assert-Case 'stare BLOCAT without reason' "Am facut ce se putea.`n`nStare: BLOCAT" $true -Kind status -ToolCalls 9
+Assert-Case 'status HANDOFF + prompt' ("Context is nearly full.`n`nStatus: HANDOFF - context budget." + $p) $false -Kind handoff-ok -ToolCalls 40
+Assert-Case 'status HANDOFF without prompt' "Context is nearly full.`n`nStatus: HANDOFF - context budget." $true -Kind prompt -ToolCalls 40
+Assert-Case 'status IN PROGRESS' "Halfway through.`n`nStatus: IN PROGRESS - 3 of 7 files." $true -Kind soft -ToolCalls 9
+Assert-Case 'status inside the fenced prompt does not count' ("Done with part one." + "`n`n" + $fence + "text`nStatus: DONE`n" + $fence) $true -Kind status -ToolCalls 9
+Assert-Case 'last status line wins' ("Status: IN PROGRESS`n`nFinished the rest.`n`nStatus: DONE - verified.`nNo prompt needed.") $false -Kind done -ToolCalls 9
+# Verbatim kind=none misses from ~/.codai/reports/stop-miss-2026-12-05.md (each answered with "continua").
+Assert-Case 'miss: state lives in memories' 'State lives in /memories/session/glm-eval.md and the scratch dir; the job is running on Vertex.' $true -Kind status -ToolCalls 23
+Assert-Case 'miss: pornesc iterarea' 'Iteratia 67 e verde. Pornesc iterarea 68.' $true -ToolCalls 15
+Assert-Case 'no status, real work, plain report' 'Fixed the off-by-one in the pager. All 214 tests pass and typecheck is clean.' $true -Kind status -ToolCalls 6
+Assert-Case 'no status, Q&A from two lookups' 'The pager is in src/pager.ts; it caps at 50 rows.' $false -ToolCalls 2
+Assert-Case 'no status, tool count unknown' 'The pager is in src/pager.ts; it caps at 50 rows.' $false
 
 Write-Host "`n== end-to-end through the hook process ==" -ForegroundColor Cyan
 # Exercise the same engine as this suite, including the legacy VS Code host.

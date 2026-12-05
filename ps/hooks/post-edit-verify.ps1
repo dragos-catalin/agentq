@@ -43,7 +43,9 @@ function Test-InputHasContent($Ti) {
 }
 
 try {
-    $raw = if ($env:CODAI_HOOK_PAYLOAD) { $env:CODAI_HOOK_PAYLOAD } else {
+    # $global:CodaiHookPayload: set by the hook-post.ps1 dispatcher, which has already consumed the OS
+    # stdin and whose payloads (apply_patch) can exceed the 32 767-char limit of an environment value.
+    $raw = if ($global:CodaiHookPayload) { $global:CodaiHookPayload } elseif ($env:CODAI_HOOK_PAYLOAD) { $env:CODAI_HOOK_PAYLOAD } else {
         $r = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false, $true), $true)
         try { $r.ReadToEnd() } finally { $r.Dispose() }
     }

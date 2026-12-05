@@ -23,6 +23,17 @@
   produce nothing - both guards skipped, which is the exact failure this whole design exists to
   prevent. Defaulting here also means the install does not depend on whether the harness forwards
   arguments into the command string, which is not a thing to bet the guards on.
+
+  POST MODE (2026-12-05). The same binary installed as `hookc-post.exe` serves postToolUse: default guard
+  hook-post.ps1, default pipe codai-hookc-post. The mode comes from the EXE NAME for the same reason the
+  guard is optional above (the registration is a bare path). Measured before this: VS Code launched THREE
+  `powershell.exe` post hooks on EVERY tool call (big-output-nudge, post-create-format, post-edit-verify),
+  4-14 s per call under load, while ~95 % of the calls were ones every script exits on at once (a read,
+  a search, a short terminal). The client now answers those itself, in C, with no output: a post hook
+  only reports (additionalContext), it never blocks, so skipping one is never a lost protection. It
+  forwards a call ONLY when a script could act on it - an edit tool (the union of the post scripts'
+  name regexes), a terminal-like tool whose payload is big enough to trip the big-output nudge, or a
+  payload whose tool name it cannot read (conservative).
 */
 #include <windows.h>
 #include <stdio.h>
@@ -117,33 +128,97 @@ static int fallback(const wchar_t* guard, const unsigned char* payload, size_t l
     return rc;
 }
 
+/* post mode: is this exe (or the explicit guard) the postToolUse one? */
+static int is_post_mode(int argc, wchar_t** argv) {
+    wchar_t self[MAX_PATH * 2];
+    const wchar_t* name = NULL;
+    if (argc > 1 && argv[1][0]) name = argv[1];
+    else if (GetModuleFileNameW(NULL, self, MAX_PATH * 2)) name = self;
+    if (!name) return 0;
+    const wchar_t* base = name;
+    for (const wchar_t* c = name; *c; c++) if (*c == L'\\' || *c == L'/') base = c + 1;
+    for (const wchar_t* c = base; *c; c++) if (_wcsnicmp(c, L"post", 4) == 0) return 1;
+    return 0;
+}
+
+/* The tool name from the payload's top-level "tool_name" (VS Code) or "toolName" (Copilot CLI). The key is
+   matched WITH both quotes, so an escaped copy inside a string value (\"tool_name\") cannot match. */
+static int read_tool_name(const char* s, char* out, size_t cap) {
+    static const char* keys[] = { "\"tool_name\"", "\"toolName\"" };
+    for (int k = 0; k < 2; k++) {
+        const char* p = strstr(s, keys[k]);
+        if (!p) continue;
+        p += strlen(keys[k]);
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != '"') continue;
+        p++;
+        size_t n = 0;
+        while (*p && *p != '"' && n + 1 < cap) out[n++] = *p++;
+        if (*p != '"') continue;
+        out[n] = 0;
+        return n > 0;
+    }
+    return 0;
+}
+
+/* Would ANY post script act on this payload? Mirrors their own early exits:
+     post-create-format  ^(create_file|createFile|write_file|writeFile|create_new|WriteAllLines)$
+     post-edit-verify    ^(create_file|apply_patch|edit_notebook_file)$
+     big-output-nudge    terminal|shell|powershell|bash|command|exec (substring) AND output >= limit
+   The nudge measures the RESPONSE in characters (possibly re-serialised, which can grow it), so the payload
+   is compared against HALF the limit: a false forward costs one resident round trip, a false skip a nudge. */
+static int post_wanted(const unsigned char* buf, size_t len) {
+    char tool[128];
+    if (!read_tool_name((const char*)buf, tool, sizeof tool)) return 1;
+    for (char* c = tool; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+    static const char* edits[] = { "create_file", "createfile", "write_file", "writefile", "create_new",
+                                   "writealllines", "apply_patch", "edit_notebook_file" };
+    for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) if (strcmp(tool, edits[i]) == 0) return 1;
+    static const char* terms[] = { "terminal", "shell", "powershell", "bash", "command", "exec" };
+    int term = 0;
+    for (size_t i = 0; i < sizeof terms / sizeof terms[0]; i++) if (strstr(tool, terms[i])) { term = 1; break; }
+    if (!term) return 0;
+    size_t limit = 20000;
+    char v[32];
+    DWORD n = GetEnvironmentVariableA("CODAI_BIG_OUTPUT_CHARS", v, sizeof v);
+    if (n > 0 && n < sizeof v) { long t = strtol(v, NULL, 10); if (t > 0) limit = (size_t)t; }
+    return len * 2 >= limit;
+}
+
 int wmain(int argc, wchar_t** argv) {
     static wchar_t guardBuf[MAX_PATH * 2];
     const wchar_t* guard;
+    const int post = is_post_mode(argc, argv);
     if (argc > 1 && argv[1][0]) {
         guard = argv[1];                                  /* explicit override (rigs, tests) */
     } else {
         wchar_t prof[MAX_PATH];
         DWORD n = GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
         if (n == 0 || n >= MAX_PATH) { fputs("hookc: USERPROFILE not set\n", stderr); return 3; }
-        _snwprintf(guardBuf, MAX_PATH * 2, L"%ls\\.copilot\\hooks\\hook-pre.ps1", prof);
+        _snwprintf(guardBuf, MAX_PATH * 2, L"%ls\\.copilot\\hooks\\%ls", prof, post ? L"hook-post.ps1" : L"hook-pre.ps1");
         guard = guardBuf;
     }
     wchar_t pipeBuf[512];
-    full_pipe_name((argc > 2) ? argv[2] : L"codai-hookc", pipeBuf, 512);
+    full_pipe_name((argc > 2) ? argv[2] : (post ? L"codai-hookc-post" : L"codai-hookc"), pipeBuf, 512);
     g_budget = pipe_timeout_ms();
 
-    /* 1. read ALL of stdin first: the fallback needs the payload verbatim. */
+    /* 1. read ALL of stdin first: the fallback needs the payload verbatim. One spare byte stays free for
+       the terminator the post prefilter's string search needs. */
     size_t cap = 65536, len = 0;
     unsigned char* buf = (unsigned char*)malloc(cap);
     if (!buf) { fputs("hookc: out of memory\n", stderr); return 3; }
     for (;;) {
-        if (len == cap) { cap *= 2; unsigned char* nb = (unsigned char*)realloc(buf, cap); if (!nb) { free(buf); return 3; } buf = nb; }
+        if (len + 1 >= cap) { cap *= 2; unsigned char* nb = (unsigned char*)realloc(buf, cap); if (!nb) { free(buf); return 3; } buf = nb; }
         DWORD got = 0;
-        if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf + len, (DWORD)(cap - len), &got, NULL)) break;
+        if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf + len, (DWORD)(cap - len - 1), &got, NULL)) break;
         if (got == 0) break;
         len += got;
     }
+    buf[len] = 0;
+    if (post && !post_wanted(buf, len)) { free(buf); return 0; }
 
     /* 2. connect. A pipe that EXISTS but is BUSY is not a reason to hand the call to the classic path:
        spawning powershell costs ~900 ms (measured live 2026-11-27) while the resident answer is ~50 ms,
