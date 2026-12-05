@@ -192,6 +192,31 @@ function Test-LockAlive {
   return $true
 }
 
+# ORPHAN = the holder is ALIVE (its pid + start time check out) but the process that STARTED it is
+# gone. The lock record carries ownerPid/ownerStart/ownerShell, filled at acquisition from our own
+# parent. A land launched from an agent's terminal is torn down when that terminal is reaped, and its
+# build survives as an orphan: it still holds this lock, nothing will ever collect its result, and a
+# re-launch used to refuse with "Not starting a second build" and exit 3. Treating that holder as an
+# ORPHAN (a bounded wait, then a reclaim) is what lets the re-launch proceed instead of exiting.
+# FAIL SAFE: an old lock with no ownerPid (written before this change), or one whose owner was NOT a
+# shell (a supervisor, a scheduled task), is NOT called orphaned - we never reclaim work we cannot
+# prove is abandoned.
+function Test-LockOwnerGone {
+  param($Lock)
+  if (-not $Lock) { return $false }
+  if (-not $Lock.ownerPid) { return $false }
+  if (-not [bool]$Lock.ownerShell) { return $false }
+  $owner = Get-Process -Id ([int]$Lock.ownerPid) -EA SilentlyContinue
+  if (-not $owner) { return $true }   # the parent is gone -> orphaned
+  if ($Lock.ownerStart) {
+    try {
+      $os = ConvertTo-Utc $Lock.ownerStart
+      if ($os -and [math]::Abs(($owner.StartTime.ToUniversalTime() - $os).TotalSeconds) -gt 2) { return $true }
+    } catch { }
+  }
+  return $false
+}
+
 function Show-Status {
   $sfx = if ($isScripts) { ' [scripts]' } else { '' }
   $l = Read-Lock
@@ -272,23 +297,50 @@ if ((Test-Path $agentq) -and ("$env:AGENTQ_HELD" -notmatch '(^|,)build:') -and -
 
 # --- acquire -----------------------------------------------------------------
 $deadline = (Get-Date).AddMinutes($TimeoutMin)
+# How long to WAIT for an ORPHANED holder (a live build whose land/terminal is gone) before reclaiming
+# it. Bounded and logged, so a real re-launch proceeds instead of refusing; overridable so the suite can
+# pin it in seconds. 120 s by default: long enough for a nearly-finished orphan, short enough that a
+# wedged one does not block the repo for the whole -TimeoutMin.
+$orphanWaitSec = if ($env:RUN_BUILD_ORPHAN_WAIT_SEC) { [double]$env:RUN_BUILD_ORPHAN_WAIT_SEC } else { 120 }
+$orphanDeadline = $null; $orphanSaid = $false
 while ($true) {
   $existing = Read-Lock
-  if (-not (Test-LockAlive $existing)) {
-    if ($existing) { Write-Host "reclaiming stale lock from dead pid $($existing.pid)" -ForegroundColor DarkYellow }
+  $alive = Test-LockAlive $existing
+  if ($existing -and -not $alive) {
+    Write-Host "reclaiming stale lock from dead pid $($existing.pid)" -ForegroundColor DarkYellow
     break
   }
-  if (-not $Wait) {
-    $null = Show-Status
-    Write-Host ''
-    Write-Host "Not starting a second build. Either wait (-Wait) or read the log above." -ForegroundColor Yellow
-    exit 3
+  if ($existing -and $alive -and (Test-LockOwnerGone $existing)) {
+    # ORPHAN: the holder outlived the process that started it (its land/terminal is gone), so nothing
+    # will collect its verdict. Wait a bounded, logged time for it to finish on its own, then reclaim it
+    # - never refuse a re-launch on it. This is the "orphan lock -> wait, not refuse" contract.
+    if (-not $orphanSaid) {
+      $orphanSaid = $true
+      Write-Host "ORPHANED build lock: holder pid $($existing.pid) is alive but its owner (pid $($existing.ownerPid)) is gone - it outlived its land/terminal. Waiting up to $orphanWaitSec s for it, then reclaiming; a re-launch is not refused." -ForegroundColor DarkYellow
+    }
+    if (-not $orphanDeadline) { $orphanDeadline = (Get-Date).AddSeconds($orphanWaitSec) }
+    if ((Get-Date) -ge $orphanDeadline) {
+      Write-Host "reclaiming the ORPHANED lock after $orphanWaitSec s (holder pid $($existing.pid), owner gone)" -ForegroundColor DarkYellow
+      break
+    }
+    Start-Sleep -Seconds 2
+    continue
   }
-  if ((Get-Date) -gt $deadline) {
-    Write-Host "timed out after $TimeoutMin min waiting for the build lock" -ForegroundColor Red
-    exit 3
+  if ($existing -and $alive) {
+    if (-not $Wait) {
+      $null = Show-Status
+      Write-Host ''
+      Write-Host "Not starting a second build. Either wait (-Wait) or read the log above." -ForegroundColor Yellow
+      exit 3
+    }
+    if ((Get-Date) -gt $deadline) {
+      Write-Host "timed out after $TimeoutMin min waiting for the build lock" -ForegroundColor Red
+      exit 3
+    }
+    Start-Sleep -Seconds 5
+    continue
   }
-  Start-Sleep -Seconds 5
+  break
 }
 
 # The file check above is advisory. This is the part the OS enforces: a build
@@ -316,6 +368,19 @@ if ($slug.Length -gt 40) { $slug = $slug.Substring(0, 40) }
 $logPath = Join-Path $logDir "$stamp-$slug.log"
 
 $me = Get-Process -Id $PID
+# Who STARTED this build (our parent), so a later run can tell an ORPHAN (holder alive, its launcher
+# gone) from a live holder. ownerShell is only true for a pwsh/powershell parent: that is the case the
+# orphan rule may judge. A build started by a supervisor / scheduled task / non-shell parent records the
+# pid but is never reclaimed on the owner's death (see Test-LockOwnerGone).
+$ownerPid = $null; $ownerStart = $null; $ownerShell = $false
+try {
+  $pp = $me.Parent
+  if ($pp) {
+    $ownerPid = [int]$pp.Id
+    try { $ownerStart = $pp.StartTime.ToUniversalTime().ToString('o') } catch { }
+    if ("$($pp.ProcessName)" -match '^(pwsh|powershell)$') { $ownerShell = $true }
+  }
+} catch { }
 @{
   pid        = $PID
   procStart  = $me.StartTime.ToUniversalTime().ToString('o')
@@ -324,6 +389,9 @@ $me = Get-Process -Id $PID
   cwd        = $root
   log        = $logPath
   startedUtc = (Get-Date).ToUniversalTime().ToString('o')
+  ownerPid   = $ownerPid
+  ownerStart = $ownerStart
+  ownerShell = $ownerShell
 } | ConvertTo-Json | Set-Content $lockPath -Encoding UTF8
 
 # --- run ---------------------------------------------------------------------
