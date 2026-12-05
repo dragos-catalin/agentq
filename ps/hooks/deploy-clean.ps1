@@ -139,7 +139,12 @@ try {
       $stamp = Join-Path $wt 'node_modules\.deploy-clean-lock.sha'
       $h = (Get-FileHash $lock -Algorithm SHA256).Hash
       $prev = if (Test-Path $stamp) { (Get-Content $stamp -Raw).Trim() } else { '' }
-      if ($prev -ne $h) {
+      # The stamp alone is not proof of an install: on 2026-12-05 the release slot had lost
+      # node_modules\.pnpm (and .modules.yaml) but kept the stamp, so the install was skipped and the
+      # gateway build died on a dangling tsdown symlink. A missing store voids the stamp.
+      $storeOk = (Test-Path (Join-Path $wt 'node_modules\.pnpm')) -and (Test-Path (Join-Path $wt 'node_modules\.modules.yaml'))
+      if (-not $storeOk -and $prev) { Write-Host 'deploy-clean: node_modules store missing - ignoring the lockfile stamp' }
+      if ($prev -ne $h -or -not $storeOk) {
         Write-Host 'deploy-clean: pnpm install --frozen-lockfile --ignore-scripts'
         Push-Location $wt
         try { pnpm install --frozen-lockfile --ignore-scripts; if ($LASTEXITCODE) { throw 'deploy-clean: pnpm install failed.' } } finally { Pop-Location }
