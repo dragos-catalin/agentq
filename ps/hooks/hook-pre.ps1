@@ -135,7 +135,8 @@ function Write-HookCost([bool]$Denied) {
     [void][IO.Directory]::CreateDirectory($dir)
     $now = [DateTime]::UtcNow
     $start = if ($null -ne $hookStartMs) { "$hookStartMs" } else { 'null' }
-    $line = '{{"ts":"{0}","ms":{1},"startMs":{2},"tool":"{3}","verb":"{4}","deny":{5},"session":"{6}"}}' -f $now.ToString('o'), [long]$hookSw.ElapsedMilliseconds, $start, $tool, $verb, $(if ($Denied) { 'true' } else { 'false' }), $sid
+    # guardMs / gateMs (2026-12-05): split `ms` so the next latency round reads which phase costs, not guesses.
+    $line = '{{"ts":"{0}","ms":{1},"startMs":{2},"tool":"{3}","verb":"{4}","deny":{5},"session":"{6}","guardMs":{7},"gateMs":{8}}}' -f $now.ToString('o'), [long]$hookSw.ElapsedMilliseconds, $start, $tool, $verb, $(if ($Denied) { 'true' } else { 'false' }), $sid, [long]$script:guardMs, [long]$script:gateMs
     $file = Join-Path $dir ("cost-{0}.jsonl" -f $now.ToString('yyyyMMdd'))
     $enc = New-Object Text.UTF8Encoding $false
     for ($try = 0; $try -lt 3; $try++) {
@@ -216,13 +217,17 @@ if ($runGate -and (Test-Path $axiomCmd)) {
 }
 
 $warnings = [System.Collections.Generic.List[string]]::new()
+$script:guardMs = 0; $script:gateMs = 0
+$phaseSw = [Diagnostics.Stopwatch]::StartNew()
 foreach ($child in 'guard-tooluse.ps1', 'guard-rules-surface.ps1', 'guard-dev-vm.ps1') {
+  $script:guardMs = $phaseSw.ElapsedMilliseconds
   $r = Invoke-Child $child
   $json = ($r.Out -split "`n" | Where-Object { $_ -match '"permissionDecision"\s*:\s*"deny"' } | Select-Object -First 1)
   if ($json) { Deny $r.Err $json }
   if ($r.Rc -eq 2) { Deny $r.Err $null }
   if ($r.Err) { $warnings.Add($r.Err) }
 }
+$script:guardMs = $phaseSw.ElapsedMilliseconds
 # Allowed: physical signal (never blocks, never fails the call).
 # F2 (2026-11-23): the signal script has work ONLY for askQuestions (POST an ask) or to cancel a live
 # ask (DELETE, its preToolUse branch when this session still has an ask mark). For every other tool it
@@ -239,7 +244,22 @@ if ($toolName -match 'askQuestions' -or (Test-Path -LiteralPath $askMark)) { $nu
 if ($axOwnRun) {
   $OutputEncoding = [Console]::InputEncoding   # PS 5.1 pipes ASCII by default: a non-ASCII path would reach the gate as '?'
   $axOut = ''; $axRc = 0
-  try { $axOut = (($rawIn | & $axiomCmd gate --stdin --fail-open --format auto 2>$null) | ForEach-Object { "$_" }) -join "`n"; $axRc = [int]$LASTEXITCODE } catch { $axOut = '' }
+  # 2026-12-05: the native client asks the resident daemon (scheduled task 'axiom-daemon') instead of
+  # cold-starting node: ~100 ms vs ~300 ms per call, same stdout and exit code (4 payloads compared).
+  # Only while the daemon's recorded pid is alive: with no daemon the client's own fallback FAILS
+  # CLOSED when it cannot resolve the axiom CLI (a sandboxed tree that cannot follow the npm junction
+  # denied every call), whereas axiom.cmd here fails open as it always has.
+  $axExe = Join-Path $HOME '.axiom\bin\axiom-hook.exe'
+  $axGate = $axiomCmd
+  if (Test-Path -LiteralPath $axExe) {
+    try {
+      $axPid = [int](([IO.File]::ReadAllText((Join-Path $HOME '.axiom\daemon.json')) | ConvertFrom-Json).pid)
+      if ($axPid -gt 0 -and (Get-Process -Id $axPid -ErrorAction SilentlyContinue)) { $axGate = $axExe }
+    } catch { }
+  }
+  $gateSw = [Diagnostics.Stopwatch]::StartNew()
+  try { $axOut = (($rawIn | & $axGate gate --stdin --fail-open --format auto 2>$null) | ForEach-Object { "$_" }) -join "`n"; $axRc = [int]$LASTEXITCODE } catch { $axOut = '' }
+  $script:gateMs = $gateSw.ElapsedMilliseconds
   if ($isVsCode) {
     $axDeny = ($axOut -split "`n" | Where-Object { $_ -match '"permissionDecision"\s*:\s*"deny"' } | Select-Object -First 1)
     if ($axDeny) {
