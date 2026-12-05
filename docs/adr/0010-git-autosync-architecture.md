@@ -16,6 +16,19 @@ below).
 `git-autosync` is the single component allowed to move a shared clone's branch. It runs as a scheduled
 task over 24–25 repos and must be safe against arbitrary concurrent edits by other agents.
 
+## Freshness across shared clones, leases and releases
+
+A successful fetch is required before autosync moves a shared clone or calls it in sync.
+If the fetch fails, the pass reports a refusal and retries on the next tick.
+The worktree test advances a bare remote while leaving the shared checkout behind.
+A fresh AgentQ lease selects the fetched base and reports its actual worktree HEAD.
+An existing topic retains its commits. AgentQ reports when its checkout lacks the requested base.
+A clean detached slot can fast-forward on reuse when it belongs to the calling chat.
+
+A default release follows the shared clone's upstream. It resolves that remote tip again after
+waiting for its slot and preparing dependencies. Passing an explicit commit pins a release,
+which keeps intentional rollbacks possible. A failed fetch stops the release before its command runs.
+
 ## Decision: the guarantees
 
 The tool may move a branch **only** when all of these hold, and it enforces them in this order per repo:

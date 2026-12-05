@@ -111,7 +111,7 @@ if ($env:GIT_AUTOSYNC_BACKUP_URL) { $BackupUrl = $env:GIT_AUTOSYNC_BACKUP_URL }
 # with origin/main; its owner must rebase" that alerted nobody). Keyed by repo leaf name, like the status
 # snapshot, and living in the coord root so a test that isolates GIT_AUTOSYNC_COORD isolates it too.
 $RefuseFile = if ($env:GIT_AUTOSYNC_REFUSE_STATE) { $env:GIT_AUTOSYNC_REFUSE_STATE } else { Join-Path $CoordRoot 'autosync-state.json' }
-$script:NoFetch = $false
+$script:FetchResults = @{}
 $LastMsg = @{}
 $CoordQ = Join-Path $HOME '.codai\coord\queues'
 #---- per-repo policy comes from agentq-config.json ----
@@ -631,7 +631,12 @@ function Sync-Repo([string]$r) {
   if ((Test-Path $cq) -and (Get-ChildItem $cq -Filter '*.json' -File -ErrorAction SilentlyContinue)) { return @{ code = 3; msg = 'skip: agentq commit in progress' } }
 
   $remote = ($up -split '/')[0]
-  if (-not $script:NoFetch) { G $r fetch -q $remote 2>&1 | Out-Null }
+  if ($script:FetchResults.ContainsKey($r)) { $fetchCode = $script:FetchResults[$r] }
+  else {
+    G $r fetch -q --prune $remote 2>&1 | Out-Null
+    $fetchCode = $LASTEXITCODE
+  }
+  if ($fetchCode) { return @{ code = 3; msg = "refuse: fetch of $remote failed (exit $fetchCode); upstream freshness unverified" } }
   $head = GitLine $r @('rev-parse', 'HEAD'); $target = GitLine $r @('rev-parse', $up)
   if (-not $head -or -not $target) { return @{ code = 3; msg = 'skip: could not read HEAD or the upstream tip (git returned nothing)' } }
   if ($head -eq $target) { return @{ code = 0; msg = 'in sync' } }
@@ -773,8 +778,10 @@ function Sync-Repo([string]$r) {
       if ($rcv -eq '0') {
         G $r push -q --no-verify $remote ":refs/heads/$($job.topic)" 2>&1 | Out-Null
         Set-State $st
-        G $r fetch -q $remote 2>&1 | Out-Null
-        $target = (G $r rev-parse $up).Trim()
+        G $r fetch -q --prune $remote 2>&1 | Out-Null
+        if ($LASTEXITCODE) { return @{ code = 3; msg = "refuse: fetch of $remote after replay failed; upstream freshness unverified" } }
+        $target = GitLine $r @('rev-parse', $up)
+        if (-not $target) { return @{ code = 3; msg = 'refuse: could not read the upstream tip after replay' } }
         $twinSet = @($twins | ForEach-Object { $_.c })
         # A land can be followed by local commits that needed no landing at all: an (A)-skip (same
         # author date + subject upstream) or a replay that landed as a no-op leaves a commit whose
@@ -1033,7 +1040,8 @@ if ($Report) {
   foreach ($r in $Repo) {
     if (-not (Test-Path (Join-Path $r '.git'))) { continue }
     $n = Split-Path $r -Leaf
-    G $r fetch -q 2>&1 | Out-Null
+    G $r fetch -q --prune 2>&1 | Out-Null
+    if ($LASTEXITCODE) { $rows += "$($n): fetch failed; upstream freshness unverified"; continue }
     $u = (G $r rev-parse --abbrev-ref '@{u}' 2>$null); if (-not $u) { continue }
     $ab = ((G $r rev-list --left-right --count "HEAD...$u") -split '\s+')
     if ([int]$ab[1] -eq 0) { continue }
@@ -1043,7 +1051,7 @@ if ($Report) {
     elseif ($last) { ($last -split ' ', 3)[2] } else { 'no autosync log line' }
     $rows += "$n behind $($ab[1]) ahead $($ab[0]): $($why.Substring(0, [Math]::Min(240, $why.Length)))"
   }
-  $msg = if ($rows.Count) { "git-autosync drift report: $($rows.Count) repo(s) behind upstream - " + ($rows -join ' | ') } else { 'git-autosync drift report: every repo is at its upstream' }
+  $msg = if ($rows.Count) { "git-autosync drift report: $($rows.Count) repo(s) behind upstream or unverified - " + ($rows -join ' | ') } else { 'git-autosync drift report: every repo is at its upstream' }
   $msg
   $aq = Join-Path $HOME '.copilot\bin\agentq.ps1'
   if ($rows.Count -and (Test-Path $aq)) { & pwsh -NoProfile -ExecutionPolicy Bypass -File $aq note -Message $msg *> $null }
@@ -1184,7 +1192,8 @@ if ($Superseded.Count) {
     if (-not (Test-Path (Join-Path $r '.git'))) { Write-Output '   not a repo'; continue }
     $branch = (G $r symbolic-ref --quiet --short HEAD 2>$null); if (-not $branch) { Write-Output '   skip: detached HEAD'; continue }
     $up = (G $r rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null); if (-not $up) { Write-Output '   skip: no upstream'; continue }
-    G $r fetch -q 2>&1 | Out-Null
+    G $r fetch -q --prune 2>&1 | Out-Null
+    if ($LASTEXITCODE) { Write-Output '   refuse: fetch failed; upstream freshness unverified'; $rcDrop = 3; continue }
     $head = GitLine $r @('rev-parse', 'HEAD'); $upTip = GitLine $r @('rev-parse', $up)
     if (-not $head -or -not $upTip) { Write-Output '   skip: could not read HEAD or the upstream tip'; continue }
     if ($head -eq $upTip) { Write-Output '   in sync, nothing to do'; continue }
@@ -1324,10 +1333,15 @@ $rc = 0
 do {
   if ($Loop -and $Repo.Count -gt 1) {
     # One parallel fetch round per pass (sequential fetches made a 24-repo pass take ~6 min).
+    $boundedFetch = (Get-Command Invoke-GitBounded).Definition
+    $script:FetchResults = @{}
     $Repo | ForEach-Object -ThrottleLimit $FetchThrottle -Parallel {
-      if (Test-Path (Join-Path $_ '.git')) { Invoke-GitBounded -Repo $_ -GitArgs @('fetch', '-q', '--all') | Out-Null }
-    }
-    $script:NoFetch = $true
+      if (Test-Path (Join-Path $_ '.git')) {
+        $fetch = [scriptblock]::Create($using:boundedFetch)
+        & $fetch -Repo $_ -GitArgs @('fetch', '-q', '--all', '--prune') | Out-Null
+        [pscustomobject]@{ repo = $_; code = $LASTEXITCODE }
+      }
+    } | ForEach-Object { $script:FetchResults[$_.repo] = $_.code }
     try {
       $st = Get-State; $chg = $false
       if ($st.ContainsKey('replayFail')) { foreach ($k in @($st['replayFail'].Keys)) { if (([DateTime]::UtcNow - [DateTime]$st['replayFail'][$k].at).TotalHours -gt 24) { $st['replayFail'].Remove($k); $chg = $true } } }

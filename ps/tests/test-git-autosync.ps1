@@ -49,6 +49,16 @@ $r = Fresh; Push-B $r 'x.txt' "2`n"; W "$($r.a)\y.txt" "local`n"
 Ok ((Run $r) -eq 0) '1 exit 0'; Ok ((git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main)) '1 at origin'
 Ok (((Get-Content "$($r.a)\x.txt" -Raw) -replace "`r", '') -eq "2`n") '1 incoming file updated'; Ok ((Get-Content "$($r.a)\y.txt" -Raw) -eq "local`n") '1 dirty edit kept'
 
+# A failed fetch cannot move the clone to a locally cached upstream or claim success.
+$r = Fresh; Push-B $r 'x.txt' "new`n"; git -C $r.a fetch -q
+$oldHead = git -C $r.a rev-parse HEAD
+git -C $r.a remote set-url origin (Join-Path $root 'unreachable.git')
+$unavailable = & pwsh -NoProfile -File $tool -Repo $r.a 2>&1 | Out-String
+Ok ($LASTEXITCODE -eq 3 -and $unavailable -match 'upstream freshness unverified') '1b failed fetch is an explicit refusal' $unavailable
+Ok ((git -C $r.a rev-parse HEAD) -eq $oldHead) '1b cached upstream did not move HEAD'
+git -C $r.a remote set-url origin $r.o
+Ok ((Run $r) -eq 0 -and (git -C $r.a rev-parse HEAD) -eq (git -C $r.b rev-parse HEAD)) '1b retry after remote recovery reaches the new tip'
+
 # 2 duplicate local commit (same patch pushed from worktree) + dirty == upstream
 $r = Fresh; W "$($r.a)\x.txt" "dup`n"; git -C $r.a commit -qam 'dup local'; Push-B $r 'x.txt' "dup`n"; Push-B $r 'y.txt' "y2`n"; W "$($r.a)\y.txt" "y2`n"
 Ok ((Run $r) -eq 0) '2 exit 0'; Ok ((git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main)) '2 at origin'

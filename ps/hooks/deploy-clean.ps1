@@ -64,11 +64,14 @@ if (-not $Target) {
   else { $Target = 'any' }
 }
 $Target = $Target.ToLowerInvariant()
-$upstream = (git -C $Root rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null)
+$upstream = (git -C $mainRoot rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null)
 if (-not $PSBoundParameters.ContainsKey('Follow')) {
   # Follow the upstream branch only when deploying its tip (HEAD / the branch); a pinned sha/tag
   # is an explicit choice and is never superseded.
-  $Follow = if (-not $NoFollow -and $upstream -and $Ref -in 'HEAD', ($upstream -replace '^origin/', ''), $upstream) { $upstream -replace '^origin/', '' } else { '' }
+  $Follow = if (-not $NoFollow -and $upstream -like 'origin/*' -and $Ref -in 'HEAD', ($upstream -replace '^origin/', ''), $upstream) { $upstream -replace '^origin/', '' } else { '' }
+  if (-not $Follow -and $Ref -eq 'HEAD' -and -not $NoFollow -and -not $AllowUnpushed) {
+    throw 'deploy-clean: the shared checkout has no origin upstream. Configure it or pass an explicit pushed -Ref.'
+  }
 }
 if ($NoFollow) { $Follow = '' }
 
@@ -76,9 +79,11 @@ function Resolve-Sha([string]$r) {
   # Bounded: git has no transfer timeout, so a stalled fetch would freeze the whole deploy (it once
   # held a land for 55 minutes). The inline belt-and-braces abandons a transfer below 1 KB/s for 30 s,
   # and the rev-parse below then fails loudly instead of hanging forever.
-  git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 -C $Root fetch -q origin 2>$null
-  $s = (git -C $Root rev-parse --verify "$r^{commit}" 2>$null)
-  if ($LASTEXITCODE -ne 0 -or -not $s) { throw "deploy-clean: cannot resolve ref '$r'." }
+  git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 -C $Root fetch -q --prune origin 2>$null
+  if ($LASTEXITCODE) { throw 'deploy-clean: fetch from origin failed; release freshness cannot be verified.' }
+  $source = if ($Follow) { "refs/remotes/origin/$Follow" } else { $r }
+  $s = (git -C $Root rev-parse --verify "$source^{commit}" 2>$null)
+  if ($LASTEXITCODE -ne 0 -or -not $s) { throw "deploy-clean: cannot resolve ref '$source'." }
   $s.Trim()
 }
 
@@ -140,6 +145,15 @@ try {
         try { pnpm install --frozen-lockfile --ignore-scripts; if ($LASTEXITCODE) { throw 'deploy-clean: pnpm install failed.' } } finally { Pop-Location }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stamp) | Out-Null
         Set-Content -Path $stamp -Value $h -NoNewline
+      }
+    }
+    if ($Follow) {
+      $refreshed = Resolve-Sha $nextRef
+      if ($refreshed -ne $sha) {
+        Write-Host "deploy-clean: $Follow advanced during preparation; retrying with the newly fetched tip."
+        $nextRef = $refreshed
+        $code = 4
+        continue
       }
     }
     $rf = & pwsh -NoProfile -File $agentq release-begin -Repo $wt -Target $Target -Sha $sha -Ref $nextRef -Follow $Follow -OwnerPid $PID -Purpose $(if ($Purpose) { $Purpose } else { $Command }) | Select-Object -Last 1

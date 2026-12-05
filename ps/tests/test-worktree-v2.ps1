@@ -180,6 +180,35 @@ $out = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Com
   Check 'supersede: first run stopped, second run shipped the new tip' ($code -eq 0 -and $out -match 'superseded' -and $out -match "SHIPPED $tip" -and @([regex]::Matches($out, 'SHIPPED')).Count -eq 1) $out
   $j = @(Get-Content "$fx\coord\journal.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } | ForEach-Object event)
   Check 'journal: release-preempt + release-superseded + 2x release-begin' (($j -contains 'release-preempt') -and ($j -contains 'release-superseded') -and @($j | Where-Object { $_ -eq 'release-begin' }).Count -ge 3)
+  # Advance the remote without moving the shared clone or a task worktree.
+  $oldTip = (git -C "$fx\repo" rev-parse HEAD).Trim()
+  git -C "$fx\repo" commit --allow-empty -qm 'concurrent landing'
+  git -C "$fx\repo" push -q origin main
+  $remoteTip = (git -C "$fx\repo" rev-parse HEAD).Trim()
+  git -C "$fx\repo" reset -q --keep $oldTip
+  $o = Run -File $Aq lease -Repo "$fx\repo" -Slot scratch-1 -Purpose 'fresh remote base' -Json
+  $freshLease = $o -split "
+" | Select-Object -Last 1 | ConvertFrom-Json
+  Check 'lease reports the real slot HEAD and the fetched base even with stale shared HEAD' ($code -eq 0 -and $freshLease.base -eq $remoteTip -and $freshLease.head -eq $remoteTip.Substring(0,12)) $o
+  $o = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Command 'Write-Host "DEPLOYING $env:DEPLOY_SHA"'
+  Check 'default release follows fresh upstream over stale shared HEAD' ($code -eq 0 -and $o -match "DEPLOYING $remoteTip" -and $o -notmatch "DEPLOYING $oldTip") $o
+  $o = Run -File $Deploy -Root "$fx\repo" -Ref $oldTip -NoEnvCopy -NoInstall -Target web -Command 'Write-Host "DEPLOYING $env:DEPLOY_SHA"'
+  Check 'explicit pinned release still selects its exact committed SHA' ($code -eq 0 -and $o -match "DEPLOYING $oldTip") $o
+  git -C "$fx\repo" reset -q --keep $remoteTip
+  git -C "$fx\repo" commit --allow-empty -qm 'advance while a slot is held'
+  git -C "$fx\repo" push -q origin main
+  $reuseTip = (git -C "$fx\repo" rev-parse HEAD).Trim()
+  git -C "$fx\repo" reset -q --keep $oldTip
+  $o = Run -File $Aq lease -Repo "$fx\repo" -Slot scratch-1 -Purpose 'refresh existing lease' -Json
+  $reuseLease = $o -split "\n" | Select-Object -Last 1 | ConvertFrom-Json
+  Check 'a reused clean detached slot fetches and fast-forwards independently of the shared HEAD' ($code -eq 0 -and $reuseLease.leaseId -eq $freshLease.leaseId -and $reuseLease.head -eq $reuseTip.Substring(0,12)) $o
+  git -C "$fx\repo" remote set-url origin "$fx\unreachable.git"
+  $o = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Command 'Write-Host DEPLOY-PAYLOAD-RAN'
+  Check 'release stops before payload when origin fetch fails' ($code -ne 0 -and $o -match 'freshness cannot be verified' -and $o -notmatch 'DEPLOY-PAYLOAD-RAN') $o
+  $o = Run -File $Aq lease -Repo "$fx\repo" -Slot scratch-2 -Purpose 'unavailable remote' -Json
+  Check 'fresh lease refuses an unavailable origin even with a cached origin/main' ($code -ne 0 -and $o -match 'git fetch origin failed' -and -not (Test-Path "$fx\coord\leases\repo\scratch-2.json")) $o
+  git -C "$fx\repo" remote set-url origin "$fx\remote.git"
+  $o = Run -File $Aq unlease -Repo $freshLease.path -LeaseId $freshLease.leaseId
   Pop-Location
 } finally {
   if ($sleeper) { Stop-Process -Id $sleeper.Id -Force -ErrorAction SilentlyContinue }

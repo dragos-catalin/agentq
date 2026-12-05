@@ -1509,6 +1509,27 @@ function Invoke-Claim {
   Show-ClaimOverlaps $l.repo $l @($Claims)
 }
 
+function Update-LeaseOrigin([string]$main, [string]$repoName) {
+  if ($env:AGENTQ_NO_FETCH -eq '1') { return }
+  Invoke-GitNet @('-C', $main, 'fetch', '-q', '--prune', 'origin') -TimeoutSec 30 | Out-Null
+  $fetchCode = $LASTEXITCODE
+  if ($fetchCode) {
+    $remotes = @(& git -C $main remote)
+    if ($LASTEXITCODE -eq 0 -and $remotes -notcontains 'origin') { return }
+    Write-Journal @{ event = 'lease-fetch-failed'; resource = "slot:$repoName"; rc = $fetchCode; repo = $repoName }
+    throw "agentq lease: git fetch origin failed (exit $fetchCode) for $repoName. Cached refs cannot be used for a fresh checkout."
+  }
+}
+
+function Get-LeaseBaseRef([string]$main) {
+  $up = "$(& git -C $main rev-parse --symbolic-full-name '@{u}' 2>$null)".Trim()
+  if ($up) { return $up }
+  $baseBranch = "$(& git -C $main symbolic-ref --quiet --short HEAD)".Trim()
+  $remote = "$(& git -C $main config --get "branch.$baseBranch.remote" 2>$null)".Trim()
+  if ($remote -and $remote -ne '.') { throw "agentq lease: configured upstream for $baseBranch is unavailable. Specify a valid -Ref." }
+  'HEAD'
+}
+
 function Invoke-Lease {
   $script:TakeoverNote = ''
   $script:ReuseMine = $null
@@ -1566,6 +1587,7 @@ function Invoke-Lease {
   # D7: the owner (harness pid) is resolved BEFORE the reuse block, because a hand-back records it on the
   # lease it takes over. One Get-DefaultOwner per lease, exactly as before.
   $owner = Get-DefaultOwner
+  $main = Get-MainTop $repo
   # The pre-gate must OWN its slot (2026-11-30). D5 REUSE hands a session back a CLEAN slot it already holds
   # - exactly right for a worker, exactly wrong here: two lands of one session would both be given the same
   # pre-gate tree and the second would `git reset --hard origin/<onto>` a tree the first is gating, judging
@@ -1620,6 +1642,7 @@ function Invoke-Lease {
           if ($hraw -match '^ref:\s*refs/heads/(.+)$') { $slotBranch = $Matches[1] } elseif ($hraw -match '^[0-9a-f]{7,40}$') { $slotHead = $hraw }
         }
       } catch {}
+      if ($slotBranch) { $slotHead = "$(& git -C $rp rev-parse --verify HEAD 2>$null)".Trim() }
       $mainSha = "$(P $repo 'Sha' '')"
       $slotHeadShort = if ($slotHead) { $slotHead.Substring(0, [Math]::Min(12, $slotHead.Length)) } else { '' }
       # WHOSE slot it is (owner 2026-12-02). D5 reuse matches by SESSION, so the slot can be ANOTHER chat's:
@@ -1627,35 +1650,30 @@ function Invoke-Lease {
       # my own chat worked in (a D7 recovery) is NOT foreign - that tree is this conversation's own work.
       $boundChats = @(); try { $boundChats = @((Read-LeaseChat "$(P $reuse 'file' '')").chats) } catch {}
       $meChat = "$(Get-CurrentChatId)"
-      $foreign = [bool]($boundChats.Count -gt 0 -and $meChat -and -not ($boundChats -contains $meChat) -and -not $script:ReuseMine)
+      $foreign = [bool]($boundChats.Count -gt 0 -and -not ($boundChats -contains $meChat) -and -not $script:ReuseMine)
       if ($foreign) {
         Write-Journal @{ event = 'slot-reuse-foreign'; resource = "slot:$($repo.Name):$($reuse.slot)"; ticket = "$(P $reuse 'leaseId' '')"; session = $Session; chat = $meChat; bound = @($boundChats); chatIdleMin = (P $reuse 'chatIdleMin' $null); repo = $repo.Name; purpose = "$(P $reuse 'purpose')" }
       }
-      # Owner 2026-12-02: a CLEAN slot with NO local commits is reset to the upstream (a fresh base) instead
-      # of being handed back on an OLD one. `git merge-base --is-ancestor HEAD <up>` holds <=> HEAD has no
-      # commit the upstream lacks, so nothing of the previous holder is dropped (reuse already required the
-      # tree to be clean). Skipped for my own recovery (D7 keeps the tree) and for a slot left on a branch.
-      # Never fails the lease.
-      if (-not $script:ReuseMine -and -not $slotBranch -and $slotHead) {
-        try {
-          $up = "$(& git -C $repo.Top rev-parse --abbrev-ref '@{u}' 2>$null)".Trim()
-          if ($up) {
-            & git -C $rp merge-base --is-ancestor HEAD $up 2>$null
+      # Only refresh a detached slot from this chat. A non-forced checkout
+      # preserves edits that appeared after the clean check.
+      if (-not $script:ReuseMine -and -not $foreign -and -not $slotBranch -and $slotHead) {
+        Update-LeaseOrigin $main $repo.Name
+        $up = if ($Ref) { $Ref } else { Get-LeaseBaseRef $main }
+        if ($up -ne 'HEAD') {
+          $upSha = "$(& git -C $main log -1 --format=%H --end-of-options $up 2>$null)".Trim()
+          if ($LASTEXITCODE -or -not $upSha) { throw "agentq lease: cannot verify base '$up' for $($repo.Name)." }
+          if ($upSha -ne $slotHead) {
+            & git -C $rp merge-base --is-ancestor $slotHead $upSha 2>$null
             if ($LASTEXITCODE -eq 0) {
-              $upSha = "$(& git -C $repo.Top rev-parse $up 2>$null)".Trim()
-              if ($upSha -and $upSha -ne $slotHead) {
-                $was = $slotHeadShort
-                & git -C $rp checkout -q -f --detach $up 2>$null
-                if (-not $LASTEXITCODE) {
-                  & git -C $rp clean -fdq 2>$null
-                  $slotHead = "$(& git -C $rp rev-parse HEAD 2>$null)".Trim()
-                  $slotHeadShort = if ($slotHead) { $slotHead.Substring(0, [Math]::Min(12, $slotHead.Length)) } else { '' }
-                  Write-Journal @{ event = 'slot-reuse-freshbase'; resource = "slot:$($repo.Name):$($reuse.slot)"; ticket = "$(P $reuse 'leaseId' '')"; session = $Session; upstream = $up; was = $was; now = $slotHeadShort; repo = $repo.Name }
-                }
-              }
+              $was = $slotHeadShort
+              & git -C $rp checkout -q --detach $upSha
+              if ($LASTEXITCODE) { throw "agentq lease: could not refresh $rp to $up; inspect the worktree." }
+              $slotHead = $upSha
+              $slotHeadShort = $upSha.Substring(0,12)
+              Write-Journal @{ event = 'slot-reuse-freshbase'; resource = "slot:$($repo.Name):$($reuse.slot)"; ticket = "$(P $reuse 'leaseId' '')"; upstream = $up; was = $was; now = $slotHeadShort; repo = $repo.Name }
             }
           }
-        } catch {}
+        }
       }
       $res = [pscustomobject]@{ leaseId = "$(P $reuse 'leaseId')"; repo = $repo.Name; slot = "$($reuse.slot)"; role = "$(P $reuse 'role')"; path = $rp; branch = "$(P $reuse 'branch')"; head = "$(if ($slotHeadShort) { $slotHeadShort } else { $mainSha })"; reused = $true }
       if ($Json) { $res | ConvertTo-Json -Compress } else {
@@ -1679,7 +1697,6 @@ function Invoke-Lease {
       return
     }
   }
-  $main = Get-MainTop $repo
   $l = New-Lease $repo $Slot $Role $Purpose $Branch $owner $TimeoutMin $NoWait $Wait $MaxMin $MaxMinGiven
   # -Hold: an explicit, bounded, journalled claim that the holder runs a long job OUTSIDE the slot.
   if ($Hold -and $l) {
@@ -1692,30 +1709,11 @@ function Invoke-Lease {
     } catch { [Console]::Error.WriteLine("agentq: -Hold could not be recorded: $($_.Exception.Message)") }
   }
   try {
-    # AGENTQ_NO_FETCH follows the same opt-out idiom as AGENTQ_NO_PREP / NO_SIGNAL / NO_REGISTRY. The fetch
-    # exists so a rented slot starts at a fresh origin/<branch>; production keeps it. A caller that only pins
-    # lease BOOKKEEPING (unit suites, probes) paid 700-1800 ms per lease for it - measured 2026-11-27, the
-    # single largest item in 46 leases of one suite (197 s total). `@{u}` still resolves from the local
-    # remote-tracking ref, so the slot ref is chosen exactly as before.
-    if ($env:AGENTQ_NO_FETCH -ne '1') {
-      Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin') | Out-Null
-      # A FAILED fetch used to be discarded, so the slot silently checked out the LAST-FETCHED
-      # origin/<branch> - a stale base with no signal (the reported "my slot was on an old base"). Warn
-      # only when the clone actually HAS an origin: a fixture repo without one is not an incident. The
-      # origin test is a FILE read of .git\config, so it adds no git spawn to the lease hot path.
-      if ($LASTEXITCODE) {
-        $hasOrigin = $false
-        try {
-          $gc = Join-Path (Join-Path $main '.git') 'config'
-          if (Test-Path -LiteralPath $gc -PathType Leaf) { $hasOrigin = [bool]((Get-Content -LiteralPath $gc -Raw) -match '(?m)^\[remote "origin"\]') }
-        } catch {}
-        if ($hasOrigin) {
-          [Console]::Error.WriteLine("agentq: WARNING 'git fetch origin' failed (rc=$LASTEXITCODE) - the slot will start on the LAST-FETCHED origin/<branch>, which may be an OLD base. Verify before working: git -C <slot> log --oneline -1")
-          Write-Journal @{ event = 'lease-fetch-failed'; resource = "slot:$($repo.Name)"; rc = $LASTEXITCODE; repo = $repo.Name }
-        }
-      }
-    }
-    $refToUse = if ($Ref) { $Ref } else { $up = (& git -C $main rev-parse --abbrev-ref '@{u}' 2>$null); if ($up) { $up } else { 'HEAD' } }
+    # Verify the fetched ref before touching the slot.
+    Update-LeaseOrigin $main $repo.Name
+    $refToUse = if ($Ref) { $Ref } else { Get-LeaseBaseRef $main }
+    $baseTip = "$(& git -C $main log -1 --format=%H --end-of-options $refToUse 2>$null)".Trim()
+    if ($LASTEXITCODE -or -not $baseTip) { throw "agentq lease: cannot verify base '$refToUse' for $($repo.Name)." }
     # Anything still unique in the dir (previous holder crashed between backup and release, a legacy
     # tree) is backed up before the reset. A failed backup aborts the lease: nothing is discarded.
     # The backup used to be INVISIBLE (the ref was discarded with [void]): 2026-11-20 21:59 another session
@@ -1734,7 +1732,7 @@ function Invoke-Lease {
       }
       if ($prevRef) { Publish-SlotTakeover $repo.Name $l.slot $prevRef $l.leaseId $l.path @(P $l 'prevChats' @()) }
     }
-    Initialize-Slot $main $l.path $refToUse $Branch (-not $env:AGENTQ_NO_ENV_COPY)
+    Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY)
     if ($l.role -in 'task', 'pinned', 'scratch') { [void](Prepare-Slot $main $l.path $repo.Name) }
     if (@($Claims).Count) { Show-ClaimOverlaps $repo.Name $l @($Claims) }
     Add-SlotHistory $repo.Name $l.slot 'lease' $Session '' '' $Purpose
@@ -1743,9 +1741,13 @@ function Invoke-Lease {
     Remove-LeaseRecord $l 'lease-failed' "$($_.Exception.Message)" ''
     throw
   }
-  # Same as the reuse arm: `head` comes from the repo resolution's one combined rev-parse (`--short HEAD`),
-  # so the fresh lease no longer spawns a second `git rev-parse --short HEAD`. '' when HEAD is unborn.
-  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = "$(P $repo 'Sha' '')" }
+  # An existing topic can have commits of its own. Report its actual checkout.
+  $slotTip = if ($Branch) { "$(& git -C $l.path rev-parse --verify HEAD)".Trim() } else { $baseTip }
+  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip }
+  if ($slotTip -ne $baseTip) {
+    & git -C $l.path merge-base --is-ancestor $baseTip $slotTip 2>$null
+    if ($LASTEXITCODE) { [Console]::Error.WriteLine("agentq: branch '$Branch' does not contain $refToUse @ $(Short $baseTip 12). Reconcile in this slot before editing or publishing.") }
+  }
   if ($Json) { $res | ConvertTo-Json -Compress } else {
     Write-Output "leased $($l.repo)/$($l.slot) ($($l.leaseId)) -> $($l.path) @ $($res.head)$(if ($Branch) { " on $Branch" })"
     if ($script:TakeoverNote) { Write-Output $script:TakeoverNote }
