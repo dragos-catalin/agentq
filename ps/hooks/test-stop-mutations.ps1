@@ -129,7 +129,10 @@ $mutations = @(
     # Import-Module throws. The suite's parse guard (top of test-no-permission-stop.ps1)
     # is what kills this mutant -- before the guard existed the whole class was invisible
     # to this harness, and the file reached the installed hook by a direct edit.
-    @{ Name = 'dangling comma before a list close (syntax error)'; Do = { param($s) $s.Replace("left)\b'`n", "left)\b',`n") } }
+    # 2026-12-05: retargeted. The old anchor was the 'the rest' element, which the loop
+    # fix made the LAST element WITH a comma (so the mutant's search no longer matched and
+    # it reported BROKEN). Point it at the current last element of $script:StillWorking.
+    @{ Name = 'dangling comma before a list close (syntax error)'; Do = { param($s) $s.Replace("rand|problema)\b'`n", "rand|problema)\b',`n") } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed
