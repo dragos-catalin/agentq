@@ -1733,6 +1733,15 @@ function Invoke-Lease {
       if ($prevRef) { Publish-SlotTakeover $repo.Name $l.slot $prevRef $l.leaseId $l.path @(P $l 'prevChats' @()) }
     }
     Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY)
+    $slotTip = if ($Branch) { "$(& git -C $l.path rev-parse --verify HEAD)".Trim() } else { $baseTip }
+    if ($Branch -and $slotTip -and $slotTip -ne $baseTip) {
+      & git -C $l.path merge-base --is-ancestor $slotTip $baseTip 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        & git -C $l.path merge --ff-only --quiet $baseTip
+        if ($LASTEXITCODE) { throw "agentq lease: could not fast-forward '$Branch' to $refToUse." }
+        $slotTip = $baseTip
+      }
+    }
     if ($l.role -in 'task', 'pinned', 'scratch') { [void](Prepare-Slot $main $l.path $repo.Name) }
     if (@($Claims).Count) { Show-ClaimOverlaps $repo.Name $l @($Claims) }
     Add-SlotHistory $repo.Name $l.slot 'lease' $Session '' '' $Purpose
@@ -1742,7 +1751,6 @@ function Invoke-Lease {
     throw
   }
   # An existing topic can have commits of its own. Report its actual checkout.
-  $slotTip = if ($Branch) { "$(& git -C $l.path rev-parse --verify HEAD)".Trim() } else { $baseTip }
   $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip }
   if ($slotTip -ne $baseTip) {
     & git -C $l.path merge-base --is-ancestor $baseTip $slotTip 2>$null

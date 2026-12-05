@@ -20,6 +20,9 @@ $env:GIT_AUTOSYNC_LAND = Join-Path $PSScriptRoot 'fake-land.ps1'
 $env:FAKE_LAND_CALLS = Join-Path $root 'land-calls.txt'
 $env:GIT_AUTOSYNC_LAND_DIR = Join-Path $root 'land'
 $env:GIT_AUTOSYNC_OWNER_CHECK = 'off'
+# Keep the fixture independent of machine policy (for example opt-in parking).
+$env:AGENTQ_CONFIG = Join-Path $root 'agentq-config.json'
+'{"autosync":{"parkConflictingCommits":false}}' | Set-Content -LiteralPath $env:AGENTQ_CONFIG
 # replay is async: pass 1 starts the land, wait for its rc file, pass 2 collects + moves
 function RunLand($r) { $c = Run $r; $d = (Get-Date).AddSeconds(90); while ((Get-Date) -lt $d -and @(Get-ChildItem $env:GIT_AUTOSYNC_LAND_DIR -Filter *.rc -ErrorAction SilentlyContinue).Count -lt (@(Get-ChildItem $env:GIT_AUTOSYNC_LAND_DIR -Filter *.ps1 -ErrorAction SilentlyContinue).Count)) { Start-Sleep 1 }; Run $r }
 $env:GIT_AUTOSYNC_MUTEX = 'Local\gas-test-' + [guid]::NewGuid().ToString('N')

@@ -202,6 +202,11 @@ $out = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Com
   $o = Run -File $Aq lease -Repo "$fx\repo" -Slot scratch-1 -Purpose 'refresh existing lease' -Json
   $reuseLease = $o -split "\n" | Select-Object -Last 1 | ConvertFrom-Json
   Check 'a reused clean detached slot fetches and fast-forwards independently of the shared HEAD' ($code -eq 0 -and $reuseLease.leaseId -eq $freshLease.leaseId -and $reuseLease.head -eq $reuseTip.Substring(0,12)) $o
+  git -C "$fx\repo" branch stale-topic $oldTip
+  $o = Run -File $Aq lease -Repo "$fx\repo" -Slot scratch-2 -Branch stale-topic -Purpose 'fast-forward a stale topic' -Json
+  $topicLease = $o -split "\n" | Select-Object -Last 1 | ConvertFrom-Json
+  Check 'a stale topic without unique commits fast-forwards on its next lease' ($code -eq 0 -and $topicLease.head -eq $reuseTip.Substring(0,12) -and (git -C "$fx\repo" rev-parse stale-topic) -eq $reuseTip) $o
+  Run -File $Aq unlease -Repo $topicLease.path -LeaseId $topicLease.leaseId | Out-Null
   git -C "$fx\repo" remote set-url origin "$fx\unreachable.git"
   $o = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Command 'Write-Host DEPLOY-PAYLOAD-RAN'
   Check 'release stops before payload when origin fetch fails' ($code -ne 0 -and $o -match 'freshness cannot be verified' -and $o -notmatch 'DEPLOY-PAYLOAD-RAN') $o
