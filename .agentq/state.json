@@ -1,59 +1,6 @@
 {
-  "exportedAt": "2026-12-06T07:32:02.958Z",
-  "plans": [
-    {
-      "goal": "Audit complet Brivio + implementare la zi: module noi (marci/IP, whats-new, registre straine), core multinational UK/EU cu DEZUX LTD first-class, CLI+publicare, asistent, notificari, i18n/a11y, perf, guard-uri instant",
-      "next": [
-        {
-          "status": "todo",
-          "title": "R1..R8 research paralel"
-        },
-        {
-          "status": "todo",
-          "title": "implementare pe slot inchiriat"
-        },
-        {
-          "status": "todo",
-          "title": "CLI local+device-code"
-        },
-        {
-          "status": "todo",
-          "title": "modul IP"
-        },
-        {
-          "status": "todo",
-          "title": "whats-new+reaccept"
-        },
-        {
-          "status": "todo",
-          "title": "multinational+registre"
-        },
-        {
-          "status": "todo",
-          "title": "distributie"
-        },
-        {
-          "status": "todo",
-          "title": "asistent"
-        },
-        {
-          "status": "todo",
-          "title": "notificari"
-        },
-        {
-          "status": "todo",
-          "title": "i18n+a11y"
-        },
-        {
-          "status": "todo",
-          "title": "perf+guard-uri"
-        }
-      ],
-      "sessionId": "term-167788",
-      "updatedAt": "2026-11-29T07:10:17.411Z",
-      "version": 1
-    }
-  ],
+  "exportedAt": "2026-12-06T07:47:02.315Z",
+  "plans": [],
   "tasks": [],
   "version": 1
 }
