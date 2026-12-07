@@ -59,7 +59,7 @@ try { $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { Flush-St
 $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.name)"
 # Single source of truth for "this block is HARD" (no agent override). Deny-Exit and the blocked-
 # rules loop both read it; keeping one copy means a mutation to the list cannot desync the two.
-$script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete'
+$script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete|Deleting a live codai1 production GPU node'
 # VS Code reports an exit-2 hook as "NonBlockingError" and RUNS the tool (verified 2026-09-27:
 # 21 real blocks executed; a harmless probe string with a destructive pattern ran twice). It only
 # honours a JSON PreToolUse decision on stdout with EXIT 0. So every block goes through Deny-Exit:
@@ -755,6 +755,13 @@ $blocked = [ordered]@{
   # Filesystem.
   'rm\s+-[a-z]*rf?\s+[/~]\s*$'        = 'Recursive delete of a root or home path.'
   'Remove-Item.*-Recurse.*-Force.*(C:\\|/)\s*$' = 'Recursive force delete at a drive root.'
+  # Deleting a live codai1 SERVING node removes capacity the controller may NOT be able to replace:
+  # measured 2026-12-07, a4 (a4-highgpu-8g) was stockout in EVERY flex zone, and a deliberately deleted
+  # serving PD prefill was NOT recreated for over an hour (pd_repair_skipped reason=zone-cooldown plus
+  # pd_stockout_backoff), so the pool lost a whole prefill/decode pair. The controller deletes ORPHAN
+  # or DEAD nodes ITSELF via the compute REST API - never through this CLI - so the only agent reason
+  # to run this is a deliberate recycle, which the owner authorises with a command-ticket.
+  '\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(codai1|--filter|bulk)' = 'Deleting a live codai1 production GPU node removes serving capacity and may not be replaceable during a stockout. Recycle the ORPHAN, never a serving node. Owner command-ticket required.'
 }
 
 foreach ($pat in $blocked.Keys) {

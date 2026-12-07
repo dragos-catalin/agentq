@@ -40,6 +40,10 @@ $cases = [ordered]@{
   'read inside leased slot allowed' = @{ cmd = "Get-Content '$slot\a.txt'"; block = $false; rule = '' }
   'rmdir other dir; list wt root'   = @{ cmd = "cmd /c rmdir /s /q `"$fx\.wt\brivio\task-3`"; Get-ChildItem $fx\.wt -Directory"; block = $false; rule = '' }
   'list; then rm -r leased slot'    = @{ cmd = "Get-ChildItem $fx\.wt; Remove-Item -Recurse '$slot'"; block = $true; rule = 'lease-delete' }
+  'delete codai1 serving node blocked' = @{ cmd = "gcloud compute instances delete codai1-pd-prefill-47eaf09b --zone us-west3-c --project codai-inference --quiet"; block = $true; rule = 'node-delete' }
+  'delete by --filter blocked'         = @{ cmd = "gcloud compute instances delete --filter=`"name~k3probe`" --project codai-inference --quiet"; block = $true; rule = 'node-delete' }
+  'list instances allowed'             = @{ cmd = 'gcloud compute instances list --project codai-inference'; block = $false; rule = '' }
+  'delete unrelated vm allowed'        = @{ cmd = 'gcloud compute instances delete some-other-vm --zone us-central1-a'; block = $false; rule = '' }
 }
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
@@ -64,6 +68,7 @@ $mutations = [ordered]@{
   'lease-delete' = @('if ($hitsSlot -or $hitsParent) {', 'if ($false) {')
   'raw-add'      = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+add\b' -and `$cmd -notmatch '(?i)(worktree|agentq|deploy-clean)\.ps1') {", 'if ($false) {')
   'raw-remove'   = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+(remove|move)\b' -and", 'if ($false -and')
+  'node-delete'  = @("'\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(codai1|--filter|bulk)'", "'zzNEVERMATCHzz'")
 }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]
