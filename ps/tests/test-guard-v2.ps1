@@ -42,6 +42,9 @@ $cases = [ordered]@{
   'list; then rm -r leased slot'    = @{ cmd = "Get-ChildItem $fx\.wt; Remove-Item -Recurse '$slot'"; block = $true; rule = 'lease-delete' }
   'delete codai1 serving node blocked' = @{ cmd = "gcloud compute instances delete codai1-pd-prefill-47eaf09b --zone us-west3-c --project codai-inference --quiet"; block = $true; rule = 'node-delete' }
   'delete by --filter blocked'         = @{ cmd = "gcloud compute instances delete --filter=`"name~k3probe`" --project codai-inference --quiet"; block = $true; rule = 'node-delete' }
+  'delete serving unified blocked'     = @{ cmd = "gcloud compute instances delete codai1-auto-b200-d813eefe --zone us-west3-c --project codai-inference --quiet"; block = $true; rule = 'node-delete' }
+  'delete stock probe allowed'         = @{ cmd = "gcloud compute instances delete codai1-stock-probe-1a2b3c4d --zone us-west3-c --project codai-inference --quiet"; block = $false; rule = '' }
+  'delete bake instance allowed'       = @{ cmd = "gcloud compute instances delete codai1-bake-win-desktop-1 --zone europe-west1-b --project codai-inference --quiet"; block = $false; rule = '' }
   'list instances allowed'             = @{ cmd = 'gcloud compute instances list --project codai-inference'; block = $false; rule = '' }
   'delete unrelated vm allowed'        = @{ cmd = 'gcloud compute instances delete some-other-vm --zone us-central1-a'; block = $false; rule = '' }
 }
@@ -68,7 +71,7 @@ $mutations = [ordered]@{
   'lease-delete' = @('if ($hitsSlot -or $hitsParent) {', 'if ($false) {')
   'raw-add'      = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+add\b' -and `$cmd -notmatch '(?i)(worktree|agentq|deploy-clean)\.ps1') {", 'if ($false) {')
   'raw-remove'   = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+(remove|move)\b' -and", 'if ($false -and')
-  'node-delete'  = @("'\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(codai1|--filter|bulk)'", "'zzNEVERMATCHzz'")
+  'node-delete'  = @("'\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(--filter|\bbulk\b|codai1-(?!(stock-?probe|bake|sandbox|test|selftest|probe)\b))'", "'zzNEVERMATCHzz'")
 }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]

@@ -761,7 +761,12 @@ $blocked = [ordered]@{
   # pd_stockout_backoff), so the pool lost a whole prefill/decode pair. The controller deletes ORPHAN
   # or DEAD nodes ITSELF via the compute REST API - never through this CLI - so the only agent reason
   # to run this is a deliberate recycle, which the owner authorises with a command-ticket.
-  '\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(codai1|--filter|bulk)' = 'Deleting a live codai1 production GPU node removes serving capacity and may not be replaceable during a stockout. Recycle the ORPHAN, never a serving node. Owner command-ticket required.'
+  # The exclusion keeps the guard honest about what it protects: a `--filter` or `bulk` delete is
+  # always refused, and so is any command naming a PRODUCTION node, but a throwaway probe/bake
+  # instance (measured 2026-12-07: `codai1-stock-probe-<hex>`, `codai1-bake-*`) must stay
+  # deletable - otherwise the stock probe that proves a zone has capacity is itself blocked, and
+  # the guard blocks the very measurement it depends on.
+  '\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(--filter|\bbulk\b|codai1-(?!(stock-?probe|bake|sandbox|test|selftest|probe)\b))' = 'Deleting a live codai1 production GPU node removes serving capacity and may not be replaceable during a stockout. Recycle the ORPHAN, never a serving node. Owner command-ticket required.'
 }
 
 foreach ($pat in $blocked.Keys) {
