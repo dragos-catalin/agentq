@@ -102,6 +102,26 @@ case ",$TOOLCHAINS," in *,android-jdk21,*)
   printf 'JAVA_HOME=%s\nANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$J" "$A" "$A" >> /etc/devcloud/env.new
   ;;
 esac
+# browser = the OS libraries a headless Chromium needs, for a workspace that runs a BROWSER gate
+# (e.g. adonivo `scripts/cloud-gate.sh e2e`). Opt in with `-Toolchains browser`; WITHOUT it Chromium
+# fails to launch ("libnspr4.so: cannot open shared object file") and the lane can honestly report
+# only "cannot run here" (agentq runs jobs as `dev`, which has no passwordless sudo to install them).
+# Mirrors the `chrome` + "Playwright's OS dependencies" layers of the CI-runner image
+# (vmui infra/devcloud/images/image-setup.sh), which are BAKED there instead of installed per VM.
+case ",$TOOLCHAINS," in *,browser,*)
+  if [ ! -f /opt/devcloud/.browser-v1 ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+    apt-get install -y /tmp/chrome.deb
+    apt-get install -y --no-install-recommends \
+      fonts-freefont-ttf fonts-noto-color-emoji fonts-unifont fonts-wqy-zenhei \
+      libfontenc1 libxfont2 x11-xkb-utils xfonts-encodings xfonts-scalable xfonts-utils xserver-common xvfb
+    rm -f /tmp/chrome.deb
+    touch /opt/devcloud/.browser-v1
+  fi
+  ;;
+esac
 # jdk21 = Temurin 21 and nothing else. Added 2026-11-26 for ws-brivio, whose land gate runs
 # `@brivio/tax-ro:test`: that suite shells out to scripts/validate-declaration.mjs, which builds
 # tools/duk/shim/BrivioDuk.java with javac and EXITS 2 when there is no JVM on PATH - on purpose
