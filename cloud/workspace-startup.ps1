@@ -84,6 +84,37 @@ while ($true) {
   $tDaily.Repetition = $tRep.Repetition
   Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
   Register-ScheduledTask -TaskName $task -Action $act -Settings $set -Trigger $tStartup, $tDaily -User dev -Password $pw -RunLevel Highest | Out-Null
+
+  # Watchdog (OQ-085): the main task's own repetition is USELESS once a suspend freezes its instance - the
+  # task keeps reading as Running, so -MultipleInstances IgnoreNew refuses to relaunch it, while node is dead
+  # (measured on ws-vitals-win-2: after a resume the heartbeat stayed frozen and the 1-minute repetition on
+  # devcloud-agent never fired a new agent). This is a SEPARATE, SHORT task: it runs every minute, and if no
+  # node is running it STOPS the (possibly frozen) instance and starts a clean one. Short-lived, so a suspend
+  # is very unlikely to catch it, and -MultipleInstances Parallel means a frozen tick can never block the next.
+  $ensure = @'
+$task = 'devcloud-agent'
+function RunningNode {
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'runner-agent\.mjs' }
+}
+if (RunningNode) { exit 0 }
+# nothing running: either the wrapper is gone, or its task instance is stuck in Running with node dead.
+# Re-check after 5 s so a normal 3 s restart window is never mistaken for a dead agent.
+Start-Sleep -Seconds 5
+if (RunningNode) { exit 0 }
+Stop-ScheduledTask  -TaskName $task -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+'@
+  Set-Content -Path "$D\agent-ensure.ps1" -Value $ensure -Encoding ascii
+  $ensureTask = 'devcloud-agent-ensure'
+  $eact = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $D\agent-ensure.ps1" -WorkingDirectory $work
+  $eset = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::FromMinutes(2)) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances Parallel
+  $eRep = New-ScheduledTaskTrigger -Once -At '00:00' -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 1)
+  $eDaily = New-ScheduledTaskTrigger -Daily -At '00:00'
+  $eDaily.Repetition = $eRep.Repetition
+  Unregister-ScheduledTask -TaskName $ensureTask -Confirm:$false -ErrorAction SilentlyContinue
+  Register-ScheduledTask -TaskName $ensureTask -Action $eact -Settings $eset -Trigger $eDaily -User dev -Password $pw -RunLevel Highest | Out-Null
+  Start-ScheduledTask -TaskName $ensureTask
   $pw = $null; $sec = $null
   Start-ScheduledTask -TaskName $task
   Say "::devcloud-agent started (uptime $([int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds)s)"

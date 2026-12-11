@@ -35,4 +35,19 @@ describe("devcloud-agent scheduled task registration", () => {
     it("keeps -MultipleInstances IgnoreNew so the repetition never starts a second agent", () => {
         expect(ps1).toMatch(/New-ScheduledTaskSettingsSet[^\n]*-MultipleInstances IgnoreNew/);
     });
+
+    // The main task's own repetition cannot recover a FROZEN instance (its state stays Running, so IgnoreNew
+    // refuses to relaunch it). The watchdog is a separate short task that stops a stuck instance and starts a
+    // clean one; it must not depend on the main task's state, so it checks for a node process itself.
+    it("writes a watchdog that restarts the agent when node is gone", () => {
+        expect(ps1).toContain("$D\\agent-ensure.ps1");
+        expect(ps1).toMatch(/Where-Object \{ \$_.CommandLine -match 'runner-agent\\\.mjs' \}/);
+        expect(ps1).toMatch(/Stop-ScheduledTask\s+-TaskName \$task/);
+        expect(ps1).toMatch(/Start-ScheduledTask\s+-TaskName \$task\b/);
+    });
+
+    it("registers the watchdog as its own task that can run in parallel with a frozen tick", () => {
+        expect(ps1).toMatch(/Register-ScheduledTask -TaskName \$ensureTask[^\n]*-Trigger \$eDaily/);
+        expect(ps1).toMatch(/New-ScheduledTaskSettingsSet[^\n]*-MultipleInstances Parallel/);
+    });
 });
