@@ -154,6 +154,7 @@ $suites = [ordered]@{
   # content with no conflict (the `publish/agentq-spawn-round2` incident). Isolated in %TEMP% with its
   # own bare origins; paired with the install.ps1 map entry in this same slice ('install wiring' pins it).
   'land stale base' = @('-File', (Join-Path $PSScriptRoot 'test-land-stale-base.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land noop guard'    = @('-File', (Join-Path $PSScriptRoot 'test-land-noop-guard.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land reclaim'   = @('-File', (Join-Path $PSScriptRoot 'test-land-reclaim.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-28: a NETWORK git verb has no timeout of its own - `git fetch` inside a land sat 10 minutes
   # (2.9 s from another shell) and an earlier one 55 minutes, both holding `land:<repo>` while every

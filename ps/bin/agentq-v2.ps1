@@ -3784,6 +3784,18 @@ function Invoke-LandSet([object[]]$set) {
       Initialize-Slot $main $wt "origin/$Onto" '' $false
       $o.failExit = 8; return
     }
+    # 2026-12-11: refuse a SILENT no-op. If HEAD still equals origin/$Onto after the picks, the push
+    # below is an "Everything up-to-date" no-op that exits 0, and the land would report
+    # "landed @ <main sha>" and REAP the branch - losing the topic's content. Fail closed: nothing
+    # pushed, nothing reaped, exit 11, the topic left for a human/rebase (reset the slot, re-land).
+    $noopHead = "$(& git -C $wt rev-parse HEAD 2>$null)".Trim()
+    $noopOnto = "$(& git -C $wt rev-parse "origin/$Onto" 2>$null)".Trim()
+    if (Test-LandNoop $noopHead $noopOnto) {
+      Write-Journal @{ event = 'land-noop-refused'; resource = $res; branch = $Onto; paths = @($picked | ForEach-Object { $_.branch }); head = $noopHead; base = $noopOnto; reason = "the land produced NO change (HEAD == origin/$Onto after the picks); refusing the silent no-op that otherwise reported 'landed' and reaped the branch"; repo = $repo.Name }
+      [Console]::Error.WriteLine("land: REFUSED a silent no-op for $names - HEAD == origin/$Onto after the picks, so there is nothing to push. Nothing landed and the branch is NOT reaped. The topic's change was not applied (a stale land-slot base, or every pick became empty): reset the slot and re-land.")
+      Initialize-Slot $main $wt "origin/$Onto" '' $false
+      $o.failExit = 11; return
+    }
     $pushed = $false; $noVerify = $false; $isRace = $false
     # The pre-push hook may re-run the land gate (codai .husky/pre-push runs `pnpm gate:platform`): tell it
     # which tree just passed which gate so it can skip a second run of the same check on the SAME tree. A
@@ -3996,6 +4008,15 @@ function Format-LandTiming {
   $qm = [math]::Round($queueSec / 60.0, 1)
   $tm = [math]::Round($totalSec / 60.0, 1)
   return "land: queue $qm min, gate $gateSec s in $runs run(s), total $tm min"
+}
+# 2026-12-11: a land must PRODUCE a change. If, after the picks (and the optional finalize commit),
+# HEAD is still the land target, `git push HEAD:$Onto` is an "Everything up-to-date" no-op that exits
+# 0 - so the land reported "landed <branch> @ <main sha>" and REAPED the branch while nothing was
+# pushed: a silent loss of the topic's content (measured twice on 2026-12-11, codai: picks went
+# non-empty yet the tree was unchanged). Test-LandNoop is the fail-closed predicate: both shas known
+# and equal => the push would change nothing, so the land must refuse instead of "landing".
+function Test-LandNoop([string]$headSha, [string]$ontoSha) {
+  return [bool]($headSha -and $ontoSha -and ($headSha -eq $ontoSha))
 }
 function Invoke-Land {
   $repo = Get-RepoInfo $RepoArg
