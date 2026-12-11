@@ -272,7 +272,7 @@
     "caelia-android": "caelia-android",
     "caelia": "caelia",
     "agentq": "agentq",
-    "vitals": "vitals-win",
+    "vitals": ["vitals-win", "vitals-win-2"],
     "watch-faces": "watch-faces",
     "money": "codai",
     "titi": "codai",
@@ -326,6 +326,10 @@
       "project": "codai-training",
       "zone": "europe-west4-a"
     },
+    "vitals-win-2": {
+      "project": "codai-training",
+      "zone": "europe-west4-a"
+    },
     "watch-faces": {
       "project": "codai-training",
       "zone": "europe-west4-a"
@@ -334,6 +338,9 @@
       "project": "codai-training",
       "zone": "europe-west4-a"
     }
+  },
+  "cloudLaneWorkspaces": {
+    "vitals": { "rust": "vitals-win", "android": "vitals-win-2" }
   },
   "cloudAutoMinSec": 240,
   "cloudDefaultWhere": "cloud",

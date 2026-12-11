@@ -144,6 +144,21 @@ try {
   Check '3c an installed array gains the checkout items, keeping its own and its order' ($code -eq 0 -and $got.Count -eq ($ga.Count + 1) -and $got[0] -eq $ga[0] -and $got[1] -eq $ga[1] -and ($got -contains 'suite only the local copy has') -and $got[-1] -eq $ga[-1] -and $o -match 'gateSuites\.agentq \+=') "count=$($got.Count) got=$($got -join ', ') || $o"
   Check '3c the union is in sync afterwards (a re-install changes nothing)' ((Install $Src @('-Check')) -match 'in sync')
 
+  # 3e. a SCALAR the checkout turned into an ARRAY (2026-12-11): `cloudWorkspaces.vitals` went from
+  # "vitals-win" (string) to ["vitals-win","vitals-win-2"] so vitals' rust and android lanes run on two
+  # VMs instead of serialising. The generic installed-wins branch kept the STRING, and the placement
+  # short-circuits for a string (`Resolve-WorkspaceForLane` returns it verbatim), so the lane pin was
+  # silently ignored and the array never reached the live config. Mutation: drop the shape branch in
+  # Merge-ConfigMap and this Check goes red (the installed value stays a string).
+  $cs = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $cs['cloudWorkspaces']['vitals'] = "$(@($srcCfg['cloudWorkspaces']['vitals'])[0])"
+  [IO.File]::WriteAllText($cfgDst, ($cs | ConvertTo-Json -Depth 8))
+  $o = Install $Src @('-SkipTests')
+  $cs2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $sv = @($srcCfg['cloudWorkspaces']['vitals']); $gv = @($cs2['cloudWorkspaces']['vitals'])
+  Check '3e a scalar the checkout made an array takes the checkout value (shape change propagates)' ($code -eq 0 -and ($gv -join ',') -eq ($sv -join ',') -and $o -match 'changed cloudWorkspaces\.vitals') "got=$($gv -join ',') || $o"
+  Check '3e the shape change is in sync afterwards (a re-install changes nothing)' ((Install $Src @('-Check')) -match 'in sync')
+
   # 4. a hand-edited installed file: reported, restored, the edit kept in the backup
   Start-Sleep -Milliseconds 1100   # backup folders are named to the second
   $victim = Join-Path $dst 'hooks\hook-pre.ps1'

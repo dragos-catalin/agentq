@@ -470,6 +470,21 @@ function Merge-ConfigMap([string]$prefix, $to, $from) {
         elseif ("$($tv[$rk])" -ne "$($fv[$rk])") { $script:CfgChanged = @($script:CfgChanged) + @("$path.$rk = $($fv[$rk])") }
       }
       $o[$k] = $g
+    } elseif ($null -ne $fv -and (($fv -is [Collections.IList]) -ne ($tv -is [Collections.IList]))) {
+      # A SHAPE change (installed scalar <-> checkout list, or the reverse): the checkout owns it, exactly
+      # as for landGate. Without this a key can NEVER change shape: on 2026-12-11 the checkout turned
+      # `cloudWorkspaces.vitals` from "vitals-win" (string) into ["vitals-win","vitals-win-2"] (array) so
+      # two lanes run on two VMs, the merge kept the installed STRING, and the placement short-circuits for
+      # a string (`Resolve-WorkspaceForLane` returns it verbatim) -> the lane pin was silently ignored.
+      # BUT a SINGLE-element array and its scalar are the SAME value: ConvertTo-Json collapses `["db-live"]`
+      # to `"db-live"` on the first install, so taking that as a change reported drift on every later
+      # install (measured: `changed pinned.codai = db-live ...` on the second install). Only a REAL change
+      # (the scalar is not the array's sole element) takes the checkout value.
+      $lv = @($fv)
+      if (-not ($lv.Count -eq 1 -and "$($lv[0])" -eq "$tv")) {
+        $o[$k] = $fv
+        $script:CfgChanged = @($script:CfgChanged) + @("$path = $(@($fv) -join ', ')")
+      } else { $o[$k] = $tv }
     } elseif ($fv -is [Collections.IDictionary] -and $tv -is [Collections.IDictionary]) {
       $o[$k] = Merge-ConfigMap $path $tv $fv
     } else { $o[$k] = $tv }
