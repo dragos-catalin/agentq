@@ -602,6 +602,9 @@ function Start-ReplayLand([string]$r, [string]$remote, [string]$upBranch, [strin
   $body = @(
     "Set-Location -LiteralPath $(& $q $r)",
     "`$env:AGENTQ_SHARED_CLONE_COMMIT_OK = '1'",
+    # 2026-12-11: the guard requires BOTH vars (agentq.ps1:739); COMMIT_OK alone refuses identically, so
+    # every replay of a refuse-mode clone (codai, brivio) failed with exit 3 and drift persisted.
+    "`$env:AGENTQ_SHARED_CLONE_REASON = $(& $q 'git-autosync replay of deferred commits on the shared clone (journaled owner-tool override)')",
     "& pwsh -NoProfile -ExecutionPolicy Bypass -File $(& $q $land) land -Branch $(& $q $topic) -Onto $(& $q $upBranch) -Purpose $(& $q "git-autosync replay of deferred commits on $branch") *> $(& $q $logf)",
     "[IO.File]::WriteAllText($(& $q $rcf), [string]`$LASTEXITCODE)"
   ) -join "`n"
