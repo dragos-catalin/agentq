@@ -2718,10 +2718,17 @@ function Get-LandStallStreak { $c = Get-Config; if ($c -and $c.ContainsKey('land
 # Events that prove a resource is being WORKED. Deliberately a whitelist: the machinery writes noise on
 # every poll (queued, bump, acquired, perf, reap, land-requeue), so "any event" is useless and "the
 # holder's session" is too strict (several gate events carry no session at all).
+# 2026-12-11: a FAILURE event is the ABSENCE of progress, not progress. `land-gate-failed`,
+# `land-push-failed`, `land-pregate-failed` and `land-finalize-failed` used to be in this whitelist, so a
+# holder whose gate failed ONCE and then sat idle kept `$prog` non-empty and MASKED the STALLED branch
+# below, while the FUTILE branch requires >=2 failures: none of the three reap branches fired and it held
+# cap-1 land:<repo> until a manual break (measured: holder 823f1b87, gate failed 11:41, then idle 24+ min
+# at ~0 CPU - 0.06 s/15 s - with 5 land waiters stalled behind it). Failures stay OUT; the CPU-idle proof
+# and the stall budget still protect a genuinely long gate.
 function Test-ProgressEvent([string]$e) {
-  return $e -in @('land', 'land-batch', 'land-pregate-ok', 'land-pregate-failed', 'land-pregate-conflict',
-    'land-gate-failed', 'land-gate-skipped-green', 'land-install', 'land-install-ok', 'land-push-failed',
-    'land-finalize-failed', 'land-oversized', 'flake', 'post-land', 'start', 'done', 'fail', 'conflict')
+  return $e -in @('land', 'land-batch', 'land-pregate-ok', 'land-pregate-conflict',
+    'land-gate-skipped-green', 'land-install', 'land-install-ok',
+    'land-oversized', 'flake', 'post-land', 'start', 'done', 'conflict')
 }
 # CPU seconds burned by the WHOLE process tree rooted at $RootPid over $Sec seconds. A working tree runs
 # gates/turbo/git and burns CPU; a wedged one is parked on a wait. Returns -1 when it cannot be measured,
