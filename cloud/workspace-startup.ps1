@@ -68,8 +68,22 @@ while ($true) {
   Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
   $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $D\agent-loop.ps1" -WorkingDirectory $work
   $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+  # A WINDOWS SUSPEND KILLS SCHEDULED-TASK PROCESSES (OQ-085, 2026-12-11). GCE suspend sends ACPI S3 and the
+  # guest hibernates; on resume the memory returns but the task's process tree - the agent-loop.ps1 wrapper
+  # AND node - is gone, and with NO trigger nothing relaunches it: the workspace comes back RUNNING with a
+  # frozen heartbeat and never claims a job. Measured on ws-vitals-win-2: suspended 10:42:44Z, resumed
+  # 10:46:09Z, heartbeat stuck at 10:41:52Z for 6+ min and no new agent-log-tail. The supervisor was started
+  # ONCE by this script (which runs at BOOT, not on resume), so a resume had no path back. The canonical fix
+  # (Windows Task Scheduler, MS community: "scheduled task killed on sleep"): an extra trigger that fires
+  # when the task is NOT running, combined with -MultipleInstances IgnoreNew so a second agent is never
+  # launched while one is alive. AtStartup covers a boot; the once-a-minute repetition covers a RESUME (and a
+  # crashed wrapper). The daily trigger carries the repetition so it recurs past the first day.
+  $tStartup = New-ScheduledTaskTrigger -AtStartup
+  $tRep = New-ScheduledTaskTrigger -Once -At '00:00' -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 1)
+  $tDaily = New-ScheduledTaskTrigger -Daily -At '00:00'
+  $tDaily.Repetition = $tRep.Repetition
   Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-  Register-ScheduledTask -TaskName $task -Action $act -Settings $set -User dev -Password $pw -RunLevel Highest | Out-Null
+  Register-ScheduledTask -TaskName $task -Action $act -Settings $set -Trigger $tStartup, $tDaily -User dev -Password $pw -RunLevel Highest | Out-Null
   $pw = $null; $sec = $null
   Start-ScheduledTask -TaskName $task
   Say "::devcloud-agent started (uptime $([int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds)s)"
