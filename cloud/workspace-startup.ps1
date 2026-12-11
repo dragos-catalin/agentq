@@ -39,6 +39,16 @@ try {
   if ($agent.Length -gt 1000) { [IO.File]::WriteAllText("$D\runner-agent.mjs", $agent, (New-Object Text.UTF8Encoding $false)) }
   if (-not (Test-Path "$D\runner-agent.mjs")) { throw 'runner-agent missing in metadata' }
 
+  # The runner STATICALLY imports this sibling module (`import { isAbandonedSpec } from "./spec-marker.mjs"`,
+  # 2026-12-03). It must be delivered beside runner-agent.mjs or node exits at load with
+  # ERR_MODULE_NOT_FOUND before main() runs: no heartbeat, no agent-log-tail, no job ever claimed - the
+  # workspace looks idle to devcloud-cost-watch and is suspended. That is exactly OQ-084 (2026-12-11):
+  # ws-vitals-win-2 booted with the import but no sibling and never wrote ws/vitals-win-2/heartbeat.
+  # Written only when present so a workspace whose (older) runner-agent carries no such import - the
+  # metadata pushed before this fix - still boots exactly as it does today.
+  $marker = MetaAttr 'spec-marker' ''
+  if ($marker.Length -gt 100) { [IO.File]::WriteAllText("$D\spec-marker.mjs", $marker, (New-Object Text.UTF8Encoding $false)) }
+
   # Wrapper = systemd Restart=always: node exits -> restart after 3 s. Log rotates at 20 MB.
   $wrapper = @'
 $D = 'C:\devcloud'

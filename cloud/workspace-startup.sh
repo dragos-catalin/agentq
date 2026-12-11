@@ -290,6 +290,11 @@ fi
 # --- runner-agent from metadata (always the latest pushed by the provisioner)
 mkdir -p /opt/devcloud
 md runner-agent > /opt/devcloud/runner-agent.mjs.new && [ -s /opt/devcloud/runner-agent.mjs.new ] && mv /opt/devcloud/runner-agent.mjs.new /opt/devcloud/runner-agent.mjs
+# The runner STATICALLY imports this sibling module (`import { isAbandonedSpec } from "./spec-marker.mjs"`,
+# 2026-12-03). Delivering only runner-agent.mjs made node exit at load with ERR_MODULE_NOT_FOUND on every
+# VM whose metadata carried the import: the agent never heartbeated nor claimed a job (OQ-084, 2026-12-11).
+# Written only when present so a workspace whose runner-agent predates the import still boots unchanged.
+md spec-marker > /opt/devcloud/spec-marker.mjs.new && [ -s /opt/devcloud/spec-marker.mjs.new ] && mv /opt/devcloud/spec-marker.mjs.new /opt/devcloud/spec-marker.mjs
 cat > /etc/systemd/system/devcloud-agent.service <<'EOF'
 [Unit]
 Description=devcloud runner-agent
