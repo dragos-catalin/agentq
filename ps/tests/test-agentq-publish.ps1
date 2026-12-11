@@ -160,6 +160,30 @@ try {
   $o = AQ publish -Paths 'g.txt' -Message 'chore: drop g' -Purpose 'test delete with force' -Onto main -NoPush -Force
   Check '10 -Force deletes (commit created)' ($code -eq 0 -and $o -match 'publish: [0-9a-f]{12}') $o
 
+  # 11 FORMAT (PUBLISHFORMAT20261130): publish runs the repo's own formatter over the listed paths before
+  #    hashing, so an unformatted file can no longer reach CI. There is no real prettier in the temp repo, so
+  #    a stub appends a marker to every file it is handed; the published blob must carry it. Three assertions
+  #    keep it non-vacuous: the marker appears WITH the step, is ABSENT with the opt-out, and a non-formattable
+  #    extension (.ps1) is never handed to the formatter.
+  git -C $repo fetch -q origin; git -C $repo checkout -q -f -B main origin/main 2>$null
+  New-Item -ItemType Directory -Force "$repo\node_modules\.bin" | Out-Null
+  W "$repo\.prettierrc" "{ }`n"
+  [IO.File]::WriteAllText("$repo\node_modules\.bin\prettier.cmd", "@echo off`r`nfor %%F in (%*) do ( if exist ""%%~F"" echo // fmt>>""%%~F"" )`r`nexit /b 0`r`n")
+  W "$repo\m1.mjs" "const a=1`n"
+  W "$repo\p1.ps1" "`$a=1`n"
+  $o = AQ publish -Paths 'm1.mjs,p1.ps1' -Message 'feat: fmt' -Purpose 'test format' -Onto main -NoPush
+  $sha11 = ([regex]::Match($o, 'publish: ([0-9a-f]{12})')).Groups[1].Value
+  Check '11 exit 0' ($code -eq 0 -and [bool]$sha11) $o
+  Check '11 .mjs formatted (marker committed)' ($sha11 -and ((git -C $repo show "$($sha11):m1.mjs") -join "`n") -match '// fmt') $o
+  Check '11 .ps1 NOT handed to prettier' ($sha11 -and -not (((git -C $repo show "$($sha11):p1.ps1") -join "`n") -match '// fmt'))
+  Check '11 publish-format journaled' ((Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Raw) -match '"event":"publish-format"')
+  W "$repo\m2.mjs" "const b=2`n"
+  $env:AGENTQ_PUBLISH_NO_FORMAT = '1'
+  $o = AQ publish -Paths 'm2.mjs' -Message 'feat: nofmt' -Purpose 'test format optout' -Onto main -NoPush
+  Remove-Item Env:AGENTQ_PUBLISH_NO_FORMAT -ErrorAction SilentlyContinue
+  $sha11b = ([regex]::Match($o, 'publish: ([0-9a-f]{12})')).Groups[1].Value
+  Check '11 opt-out publishes unformatted' ($code -eq 0 -and $sha11b -and -not (((git -C $repo show "$($sha11b):m2.mjs") -join "`n") -match '// fmt'))
+
   # 7 journal has publish + publish-refused
   $j = Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Raw
   Check '7 journal publish' ($j -match '"event":"publish"')

@@ -358,6 +358,25 @@ function Save-CloudEvidence {
   $add = Add-RunJournalRow $journal $JobId $res.journalRow
   $res.journalAdded = $add.Added
   $res.journalSkipped = $add.Reason
+  # 2026-12-10 (proposal 20261203-agentqcloud-evidence): the RUNS.md table is a GENERATED view; the file a
+  # repo's `journal_runs.py --check` actually reads is `runs/cloud-jobs.jsonl`. Append the same fact there
+  # too so the source of truth gains the row without a separate regeneration step. OPT-IN per repo: only
+  # when the jsonl already exists (never create it), never fatal, and never touches the RUNS.md view.
+  $res | Add-Member -NotePropertyName journalJsonlPath -NotePropertyValue '' -Force
+  $res | Add-Member -NotePropertyName journalJsonlAdded -NotePropertyValue $false -Force
+  try {
+    $jcand = Join-Path $RepoDir 'runs\cloud-jobs.jsonl'
+    if (Test-Path -LiteralPath $jcand) {
+      $jrow = [ordered]@{ date = $Date; job_id = $JobId
+        region = $(if ($Region) { $Region } else { 'unknown' })
+        purpose = "$Purpose"; state = ('cloud (exit {0})' -f $ExitCode)
+        actual_cost = ''; expected_cost = ''; name = ''; source = 'agentq-cloud-journal' }
+      $jline = ($jrow | ConvertTo-Json -Compress)
+      [IO.File]::AppendAllText($jcand, $jline + "`n", (New-Object Text.UTF8Encoding $false))
+      $res.journalJsonlPath = $jcand
+      $res.journalJsonlAdded = $true
+    }
+  } catch { }
   # A SECOND journal target (2026-12-03). The land's pre-gate runs the repo gate inside a slot it RENTS,
   # and the land publishes exactly the tree the gate judged - so the gate's own row is written into the
   # rented slot and is one land behind by construction. When the caller names its own tree here, the same

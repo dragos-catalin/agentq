@@ -488,21 +488,32 @@ function Read-LeaseChat([string]$leaseFile) {
 #      and a silent clobber is not.
 function Get-CurrentChatId {
   if ($env:AGENTQ_CHAT_ID) { return "$env:AGENTQ_CHAT_ID" }
-  try {
-    $f = Join-Path (Join-Path $Root 'chats') '.last.json'
-    if (-not [IO.File]::Exists($f)) { return $null }
-    $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json -AsHashtable
-    $id = "$(P $j 'chatId' '')"; $at = P $j 'at' $null
-    if (-not $id -or $null -eq $at) { return $null }
-    # ParseUtc takes the RAW value: ConvertFrom-Json already turned the ISO-8601 string into a [datetime]
-    # (Kind=Utc), and casting it back with "$( )" renders it in the host culture with no zone, which ParseUtc
-    # then reads as LOCAL time. On this UTC+2 box that made a marker written a second ago 7215 s old, so the
-    # freshness window never matched and the suppression never fired (measured 2026-11-27, D1 of the takeover
-    # suite). A [datetime] goes through ToUniversalTime, a string through DateTimeOffset.Parse.
-    $win = [double](P (Get-Config) 'chatNowSec' 30)
-    if (((Now) - (ParseUtc $at)).TotalSeconds -gt $win) { return $null }
-    return $id
-  } catch { return $null }
+  # CHATHINTPERSESSION20261128: prefer a per-WINDOW hint (the guard writes <coord>/chats/.last-<agentHostPid>.json
+  # when it can resolve the pid cheaply) over the single machine-wide .last.json that ANY chat of ANY window
+  # rewrites on every tool call. Our own session already names the host -- Get-SessionId returns `term-<pid>`
+  # (see Get-AgentHostPid) -- so the pid costs nothing here. Absent that file (a 5.1 hook that could not get the
+  # pid, or no hook at all) it falls back to .last.json, i.e. exactly today's behaviour.
+  $candFiles = @()
+  $tm = [regex]::Match("$Session", '^term-(\d+)$')
+  if ($tm.Success) { $candFiles += (Join-Path (Join-Path $Root 'chats') ('.last-' + $tm.Groups[1].Value + '.json')) }
+  $candFiles += (Join-Path (Join-Path $Root 'chats') '.last.json')
+  # ParseUtc takes the RAW value: ConvertFrom-Json already turned the ISO-8601 string into a [datetime]
+  # (Kind=Utc), and casting it back with "$( )" renders it in the host culture with no zone, which ParseUtc
+  # then reads as LOCAL time. On this UTC+2 box that made a marker written a second ago 7215 s old, so the
+  # freshness window never matched and the suppression never fired (measured 2026-11-27, D1 of the takeover
+  # suite). A [datetime] goes through ToUniversalTime, a string through DateTimeOffset.Parse.
+  foreach ($f in $candFiles) {
+    try {
+      if (-not [IO.File]::Exists($f)) { continue }
+      $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json -AsHashtable
+      $id = "$(P $j 'chatId' '')"; $at = P $j 'at' $null
+      if (-not $id -or $null -eq $at) { continue }
+      $win = [double](P (Get-Config) 'chatNowSec' 30)
+      if (((Now) - (ParseUtc $at)).TotalSeconds -gt $win) { continue }
+      return $id
+    } catch { continue }
+  }
+  return $null
 }
 # D6 (owner 2026-11-28, proposal SHAREPERCHAT): the fair-share KEY must be MY chat, and `.last.json` alone
 # cannot say which chat that is - the guard rewrites it on EVERY tool call of EVERY chat, so it usually
@@ -4469,6 +4480,41 @@ function Invoke-Publish {
     & git -C $top read-tree $tip; if ($LASTEXITCODE) { throw 'read-tree failed' }
     $present = @($plist | Where-Object { Test-Path -LiteralPath (Join-Path $top $_) -PathType Leaf })
     $absent = @($plist | Where-Object { $present -notcontains $_ })
+    # PUBLISHFORMAT20261130: `agentq publish` builds its commit with plumbing (commit-tree) and never
+    # runs husky, so an unformatted file reached CI while the normal commit path refuses one - an
+    # asymmetry between two ways of committing, measured 2026-11-29 (6 of 31 files in one topic) and
+    # again the next day. Run the repo's OWN formatter over the paths being published, the way
+    # .husky/pre-commit step 1 does, and hash the FORMATTED bytes. Best-effort by construction: a repo
+    # with no prettier config, no prettier binary, or a formatter error never fails the publish - the
+    # outcome is journalled (publish-format / -skipped / -failed) so a skip is visible, not silent.
+    #   AGENTQ_PUBLISH_NO_FORMAT=1 opts out (for a caller that has already formatted).
+    if ($present.Count -and $env:AGENTQ_PUBLISH_NO_FORMAT -ne '1') {
+      try {
+        $fmtCfgNames = @('.prettierrc', '.prettierrc.json', '.prettierrc.yml', '.prettierrc.yaml', '.prettierrc.js', '.prettierrc.cjs', '.prettierrc.mjs', 'prettier.config.js', 'prettier.config.cjs', 'prettier.config.mjs', '.prettierrc.toml')
+        $fmtCfg = $fmtCfgNames | Where-Object { Test-Path -LiteralPath (Join-Path $top $_) } | Select-Object -First 1
+        if (-not $fmtCfg) {
+          $pj = Join-Path $top 'package.json'
+          if (Test-Path $pj) { try { if ((Get-Content $pj -Raw | ConvertFrom-Json).PSObject.Properties.Name -contains 'prettier') { $fmtCfg = 'package.json' } } catch { } }
+        }
+        $fmtBin = Join-Path $top 'node_modules\.bin\prettier.cmd'
+        if (-not (Test-Path $fmtBin)) { $fmtBin = Join-Path $top 'node_modules\.bin\prettier' }
+        if ($fmtCfg -and (Test-Path $fmtBin)) {
+          # Prettier owns only some extensions; pass those, mirroring the format step in the hooks
+          # (a .ps1 / .sql / .kt passed to prettier would only produce "no parser" noise).
+          $fmtExt = '\.(js|jsx|ts|tsx|mjs|cjs|json|jsonc|json5|md|mdx|css|scss|less|html|vue|svelte|ya?ml|graphql|gql)$'
+          $fmtPaths = @($present | Where-Object { $_ -match $fmtExt })
+          if ($fmtPaths.Count) {
+            Push-Location $top
+            try { $fmtOut = @(& $fmtBin '--write' '--log-level' 'warn' @fmtPaths 2>&1) } finally { Pop-Location }
+            Write-Journal @{ event = 'publish-format'; resource = "commit:$($repo.Name)"; purpose = $Purpose; files = $fmtPaths.Count; out = @($fmtOut | Select-Object -Last 3); repo = $repo.Name }
+          }
+        } else {
+          Write-Journal @{ event = 'publish-format-skipped'; resource = "commit:$($repo.Name)"; purpose = $Purpose; reason = $(if (-not $fmtCfg) { 'no prettier config in the repo' } else { 'prettier binary not found' }); repo = $repo.Name }
+        }
+      } catch {
+        Write-Journal @{ event = 'publish-format-failed'; resource = "commit:$($repo.Name)"; purpose = $Purpose; reason = $_.Exception.Message; repo = $repo.Name }
+      }
+    }
     $blobs = @()
     if ($present.Count) {
       # --stdin-paths hashes each file AS its path, so .gitattributes clean filters / eol apply like --path.

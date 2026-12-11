@@ -332,6 +332,19 @@ if ($chatId -and $env:AGENTQ_NO_CHAT_KEEPALIVE -ne '1') {
       $chatDir0 = Join-Path $script:CoordG 'chats'
       [void][IO.Directory]::CreateDirectory($chatDir0)
       [IO.File]::WriteAllText((Join-Path $chatDir0 '.last.json'), (@{ chatId = $chatId; at = $nowG.ToString('o') } | ConvertTo-Json -Compress), $utf8G)
+      # CHATHINTPERSESSION20261128: ALSO write a per-WINDOW hint keyed by the agent-host pid (the hook's
+      # parent), so agentq can prefer the hint of ITS window over the single machine-wide .last.json that any
+      # chat of any window rewrites. The parent pid is CHEAP only under PowerShell 7 ((Get-Process -Id $PID).Parent,
+      # ~60 ms); under Windows PowerShell 5.1 - how VS Code spawns this hook - .Parent is null and the fallback
+      # would be a CIM query at ~1557 ms on EVERY tool call (measured 2026-12-11), which is refused: no pid, the
+      # extra hint is simply skipped and agentq keeps today's behaviour. Cost when it cannot resolve: a try/catch
+      # around one property read. Never blocks, never fails the call.
+      try {
+        $hostProcG = (Get-Process -Id $PID -ErrorAction Stop).Parent
+        if ($hostProcG -and $hostProcG.Id) {
+          [IO.File]::WriteAllText((Join-Path $chatDir0 ('.last-' + $hostProcG.Id + '.json')), (@{ chatId = $chatId; at = $nowG.ToString('o'); hostPid = $hostProcG.Id } | ConvertTo-Json -Compress), $utf8G)
+        }
+      } catch { }
     } catch { }
     $chatDir = Join-Path $script:CoordG 'chats'
     $chatFile = Join-Path $chatDir (($chatId -replace '[^A-Za-z0-9._-]', '_') + '.json')

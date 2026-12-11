@@ -816,6 +816,10 @@ function Test-DoctorDaemons {
     $out
   }
 
+  # A repo's cloudWorkspaces value is a STRING (the original shape) or an ARRAY (PARALLELLANES20261125:
+  # two lanes that must not share a machine). Treat both as a member list so this check does not call a
+  # correctly-configured multi-workspace repo an "orphan".
+  function Get-CloudWorkspaceMembers($v) { if ($v -is [string]) { @($v) } else { @($v | Where-Object { $_ }) } }
   function Test-DoctorCloudLanes {
     $cfg = Get-Config
     $map = if ($cfg.ContainsKey('cloudWorkspaces') -and $cfg['cloudWorkspaces']) { $cfg['cloudWorkspaces'] } else { @{} }
@@ -830,16 +834,18 @@ function Test-DoctorDaemons {
     }
     if (-not $profiles.Count) { Add-DoctorSummary 'cloud-lanes' "no repo under $(@(Get-DoctorRepoRoots) -join ', ') declares .devcloud/profile.json"; return }
     $unmapped = @($profiles | Where-Object { -not $map.ContainsKey($_.repo) })
-    $orphan = @($profiles | Where-Object { $map.ContainsKey($_.repo) -and -not $reg.ContainsKey("$($map[$_.repo])") })
+    # Reachable when ANY member workspace is registered (an array may name one not yet provisioned; the
+    # placement code filters those out, so it is not an orphan until NONE of its members is registered).
+    $orphan = @($profiles | Where-Object { $map.ContainsKey($_.repo) -and -not @(Get-CloudWorkspaceMembers $map[$_.repo] | Where-Object { $reg.ContainsKey("$_") }).Count })
     foreach ($p in $unmapped) {
       Add-DoctorRow 'cloud-lanes' 'warn' $p.repo "declares $($p.lanes.Count) devcloud lane(s) but is absent from cloudWorkspaces: '-Where cloud' throws and the work stays LOCAL" "add `"$($p.repo)`": `"<ws>`" to cloudWorkspaces in ps/bin/agentq-config.json and the ws to cloudRegistry"
     }
     foreach ($p in $orphan) {
-      Add-DoctorRow 'cloud-lanes' 'warn' $p.repo "mapped to workspace '$($map[$p.repo])' which has no cloudRegistry entry (project + zone)" 'add the workspace to cloudRegistry, or fix the mapping'
+      Add-DoctorRow 'cloud-lanes' 'warn' $p.repo "mapped to workspace(s) '$(Get-CloudWorkspaceMembers $map[$p.repo] -join ', ')' none of which has a cloudRegistry entry (project + zone)" 'add the workspace(s) to cloudRegistry, or fix the mapping'
     }
     if ($All) {
-      foreach ($p in @($profiles | Where-Object { $map.ContainsKey($_.repo) -and $reg.ContainsKey("$($map[$_.repo])") })) {
-        Add-DoctorRow 'cloud-lanes' 'ok' $p.repo "cloud $($map[$p.repo]): $($p.lanes.Count) lane(s) [$($p.lanes -join ', ')]"
+      foreach ($p in @($profiles | Where-Object { $map.ContainsKey($_.repo) -and @(Get-CloudWorkspaceMembers $map[$_.repo] | Where-Object { $reg.ContainsKey("$_") }).Count })) {
+        Add-DoctorRow 'cloud-lanes' 'ok' $p.repo "cloud $(Get-CloudWorkspaceMembers $map[$p.repo] -join '+'): $($p.lanes.Count) lane(s) [$($p.lanes -join ', ')]"
       }
     }
     $ok = $profiles.Count - $unmapped.Count - $orphan.Count
@@ -893,6 +899,43 @@ function Write-DoctorReport([object[]]$rows, [string[]]$order, [string]$header, 
   "doctor: $fails problem(s), $warns warning(s)"
 }
 
+# CHATHINTPERSESSION20261128: report WHICH chat hint agentq can see. The guard writes a per-window file
+# (<coord>/chats/.last-<agentHostPid>.json) when it can resolve the pid cheaply, and agentq prefers it;
+# the machine-wide .last.json is rewritten by every chat of every window and can name a SIBLING. This is
+# a read-only diagnostic - it never changes state - so a `doctor` run says whether the ambiguity is even
+# in play for this window (per-window hint present, or only the shared file).
+function Test-DoctorChatHint {
+  $chDir = Join-Path $Root 'chats'
+  $last = Join-Path $chDir '.last.json'
+  $lastId = $null; $lastAt = $null
+  if (Test-Path -LiteralPath $last) {
+    try { $j = Get-Content -LiteralPath $last -Raw | ConvertFrom-Json; $lastId = "$($j.chatId)"; $lastAt = "$($j.at)" } catch { }
+  }
+  $sess = "$(Get-SessionId)"
+  $m = [regex]::Match($sess, '^term-(\d+)$')
+  $winFile = if ($m.Success) { Join-Path $chDir ('.last-' + $m.Groups[1].Value + '.json') } else { $null }
+  $winId = $null; $winPresent = $false
+  if ($winFile) {
+    if (Test-Path -LiteralPath $winFile) {
+      $winPresent = $true
+      try { $winId = "$((Get-Content -LiteralPath $winFile -Raw | ConvertFrom-Json).chatId)" } catch { }
+    }
+  }
+  $resolved = "$(Get-CurrentChatId)"
+  $short = { param($s) if ($s) { ($s -replace '(.{8}).*', '$1..') } else { '(none)' } }
+  if ($winPresent) {
+    # A per-window hint exists: the ambiguity is gone for this window. Report (summary only - this is a
+    # diagnostic, not a finding, so it never moves the exit code or the FAIL/warn count).
+    $agree = if ($lastId) { $(if ($winId -eq $lastId) { 'agrees with .last.json' } else { "differs from .last.json ($(& $short $lastId)) - the shared file named a sibling" }) } else { '.last.json absent' }
+    Add-DoctorSummary 'chat-hint' "per-window hint present: session $sess -> $(& $short $winId) ($agree); agentq resolves $(& $short $resolved)"
+  } elseif ($lastId) {
+    # No per-window hint: the shared .last.json is all agentq has, and a SIBLING chat may have written it.
+    # Report it (summary only; it is a documented residual, not a fault).
+    Add-DoctorSummary 'chat-hint' "machine-wide hint only (.last-<host>.json absent): .last.json names $(& $short $lastId) (written $lastAt) - a sibling chat may have written it; agentq resolves $(& $short $resolved). Residual: the guard writes the per-window hint only where .Parent is cheap (PowerShell 7); under the 5.1 hook it is skipped by design (CIM ~1557 ms/tool call)"
+  } else {
+    # No hint on disk at all (a fresh state): nothing to report, and nothing that should move any count.
+  }
+}
 function Invoke-Doctor {
   $script:DoctorExit = 0
   $script:DoctorRows = [System.Collections.Generic.List[object]]::new()
@@ -922,6 +965,7 @@ function Invoke-Doctor {
     'daemons'             = { Test-DoctorDaemons }
     'cloud-lanes'         = { Test-DoctorCloudLanes $scope }
     'prewarm'             = { Test-DoctorPrewarm }
+    'chat-hint'           = { Test-DoctorChatHint }
   }
   # -Only <check[,check]>: run just those checks. An unknown name is a USAGE error, never an empty
   # report - a caller that typo'd `cloud-lane` and was answered "0 problem(s)" would read a green gate

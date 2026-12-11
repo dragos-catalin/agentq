@@ -3549,7 +3549,7 @@ $script:AqHelp = [ordered]@{
   'notify-landing' = @{ g = 'Land & release (ADR 0001)'; u = 'notify-landing -Repo <r> -Branch <b> [-Sha <sha>] [-Target <t>]'; d = 'tell running releases that a commit landed (called by commit/land)'; e = 'agentq notify-landing -Repo codai -Branch main -Sha <sha>' }
   'workspace' = @{ g = 'Cloud workspaces (devcloud F2)'; u = 'workspace take|release|list -Name <ws>'; d = 'register or look up a warm cloud workspace used by run -Where cloud'; e = 'agentq workspace list' }
   'prune' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'prune [-WhatIf] [-Days n] [-All] [-Json]'; d = 'remove state nobody needs any more (sweep runs it too)'; e = 'agentq prune -WhatIf' }
-  'doctor' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'doctor [-All] [-Src <checkout>/ps] [-Json] [-Only <check[,check]>] [-Quiet]'; d = 'health report read-only; exit 1 when a check fails. -Only runs just those checks (an unknown name exits 2 and prints the valid list), -Quiet prints the findings only. checks: stale-index-lock, empty-package-store, install-drift, config-drift, install-proof, stale-install, dead-owner, lease-hygiene, dead-keeper, marks, machine-memory, state-size, scheduled-tasks, git-autosync, daemons, cloud-lanes'; e = 'agentq doctor -Only cloud-lanes,install-drift -Quiet' }
+  'doctor' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'doctor [-All] [-Src <checkout>/ps] [-Json] [-Only <check[,check]>] [-Quiet]'; d = 'health report read-only; exit 1 when a check fails. -Only runs just those checks (an unknown name exits 2 and prints the valid list), -Quiet prints the findings only. checks: stale-index-lock, empty-package-store, install-drift, config-drift, install-proof, stale-install, dead-owner, lease-hygiene, dead-keeper, marks, machine-memory, state-size, scheduled-tasks, git-autosync, daemons, cloud-lanes, prewarm, chat-hint'; e = 'agentq doctor -Only cloud-lanes,install-drift -Quiet' }
   'slo' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'slo [-Hours 168] [-Json] [-Track]'; d = 'queue time, waits over 10 min, hook cost per day, slots lost with a live chat'; e = 'agentq slo -Hours 168' }
   'scale' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'scale [-Json]'; d = 'why N/N is not a small pool: the machine-wide slot room, its formula and the live numbers'; e = 'agentq scale' }
   'flakes' = @{ g = 'Health (ADR 0003/0006/0009)'; u = 'flakes [-Id <test key or substring> -Reason "why"]'; d = 'quarantine report; -Id lifts a quarantine'; e = 'agentq flakes' }
@@ -3833,7 +3833,23 @@ switch ($Verb.ToLowerInvariant()) {
   'release-end' { Invoke-ReleaseEnd }
   'release-cancel' { Invoke-ReleaseCancel }
   'notify-landing' { Invoke-NotifyLanding }
-  'land' { Invoke-Land; exit $script:LandExit }
+  'land' {
+    Invoke-Land
+    # 2026-12-10 (proposal AGENTQLANDALSOREAL): `-Also a,b` was advertised in `help land` but Invoke-Land
+    # never read it, so the extra topics were silently dropped. Land each extra topic AFTER the primary one
+    # succeeds, one at a time (each is a full land of its own ref). Stop at the first failure so the exit
+    # code points at the topic that broke; the ones already landed stay landed.
+    if ($script:LandExit -eq 0 -and $Also -and @($Also).Count) {
+      foreach ($t in @($Also)) {
+        if (-not "$t".Trim()) { continue }
+        Write-Output "land: -Also $t"
+        $script:Branch = "$t"
+        Invoke-Land
+        if ($script:LandExit -ne 0) { break }
+      }
+    }
+    exit $script:LandExit
+  }
   'publish' { Invoke-Publish; if ($DoLand) { exit $script:LandExit } }
   # ADR 0009 stage 0 (OQ-006, OQ-011): state pruning and a health report, each in its own file.
   'prune' { . (Join-Path $PSScriptRoot 'agentq-prune.ps1'); Invoke-Prune }
