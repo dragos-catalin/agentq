@@ -1,6 +1,14 @@
 {
-  "exportedAt": "2026-12-13T14:02:09.455Z",
-  "plans": [],
+  "exportedAt": "2026-12-13T14:17:24.276Z",
+  "plans": [
+    {
+      "goal": "Complete Vatra Play listing EN+RO + closed-testing release",
+      "next": [],
+      "sessionId": "term-listing",
+      "updatedAt": "2026-12-13T14:15:18.063Z",
+      "version": 1
+    }
+  ],
   "tasks": [],
   "version": 1
 }
