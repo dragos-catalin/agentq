@@ -202,6 +202,22 @@ function Get-CloudBeatLine([string]$JobId, [double]$WaitMin, [int]$QuietSec, [do
   $kb = $PrintedKB.ToString('0.0', $ic)
   "[agentq-cloud] {0} still in flight (queued {1} min ago, remote log silent {2}s, {3} KB streamed, deadline {4:HH:mm:ss}Z)" -f $JobId, $wMin, $QuietSec, $kb, $DeadlineUtc
 }
+# A cloud job can WEDGE mid-run: the runner streams for a while, then stops while the client keeps polling
+# GCS. The heartbeat above makes that silence VISIBLE (so a wedge watchdog does not reap a healthy wait),
+# but visibility does not FREE the resource: the client still holds the cap-1 verify:<repo> and
+# gate:machine until the deadline, and a wedged run blocks every land behind it for up to TimeoutMin.
+# MEASURED 2026-11-28: an 86-minute silent wait held verify:agentq and blocked every land. MEASURED
+# 2026-12-14: a wedged job silent ~11 min held verify:codai with four lands queued behind it. So bound the
+# silence: once the job HAS streamed something and then goes quiet past the threshold, abort the wait as an
+# infrastructure outcome (exit 3 = timed out waiting, which the land gate already treats as NOT the topic).
+# Pure, so the suite drives it. 0 (or a negative) disables it.
+function Get-CloudStallAbortReason {
+  param([int]$QuietSec, [bool]$Streamed, [double]$WaitedMin, [int]$AbortSec)
+  if ($AbortSec -le 0) { return '' }
+  if (-not $Streamed) { return '' }
+  if ($QuietSec -lt $AbortSec) { return '' }
+  "the run stopped logging for $([math]::Round($QuietSec / 60.0, 1)) min after streaming output (waited $([math]::Round($WaitedMin, 1)) min): the runner wedged mid-run, so the wait is aborted to free verify:<repo> and gate:machine for other lands"
+}
 # WHY a cloud run failed, in one line (2026-11-30). A `cloud-fail` row carried `reason` only when the run
 # timed out OR the client threw; a run whose result.json DID arrive but whose command exited non-zero wrote
 # NO reason at all. Measured over 7 days: 1007 of 1062 `cloud-fail` rows were empty, so neither the
@@ -921,6 +937,13 @@ try {
   $beatSec = if ($env:AGENTQ_CLOUD_BEAT_SEC) { [double]$env:AGENTQ_CLOUD_BEAT_SEC } else { 150 }
   $lastBeat = [DateTime]::UtcNow
   $lastLogAt = [DateTime]::UtcNow
+  # Bound the remote silence (see Get-CloudStallAbortReason): a wedged run must not hold the shared gate
+  # resource for the whole timeout. Config agentqCloudStallAbortSec / env AGENTQ_CLOUD_STALL_ABORT_SEC.
+  $stallAbortSec = 900
+  if ("$($env:AGENTQ_CLOUD_STALL_ABORT_SEC)" -match '^\d+$') { $stallAbortSec = [int]$env:AGENTQ_CLOUD_STALL_ABORT_SEC }
+  $cfgO = Get-Variable -Name cfgObj -ValueOnly -ErrorAction SilentlyContinue
+  if ($cfgO -and $cfgO.PSObject.Properties['agentqCloudStallAbortSec']) { $sv = $cfgO.PSObject.Properties['agentqCloudStallAbortSec'].Value; if ("$sv" -match '^\d+$') { $stallAbortSec = [int]$sv } }
+  $stallReason = ''
   # Repeated, BOUNDED, backed-off heal. The old one-shot $healedAt guard meant a SECOND failure was never
   # healed and the run died at the deadline with "no result before deadline" (38 in the journal). Each
   # attempt is (a) taken only when the workspace is stale, idle AND no peer job is in flight, (b) counted,
@@ -992,7 +1015,11 @@ try {
       $logTxt = Read-Gcs "$Bucket/jobs/$id/log"; if ($logTxt -and $logTxt.Length -gt $printed) { [Console]::Out.Write($logTxt.Substring($printed)) }
       break
     }
-    if ($beatSec -gt 0 -and ([DateTime]::UtcNow - $lastBeat).TotalSeconds -ge $beatSec) {
+    if ($stallAbortSec -gt 0) {
+      $quietNow = [int][math]::Round(([DateTime]::UtcNow - $lastLogAt).TotalSeconds)
+      $why = Get-CloudStallAbortReason -QuietSec $quietNow -Streamed ([bool]($printed -gt 0)) -WaitedMin (([DateTime]::UtcNow - $queuedAt).TotalMinutes) -AbortSec $stallAbortSec
+      if ($why) { $stallReason = $why; Out-Line ("[agentq-cloud] ABORTING the wait for {0}: {1}" -f $id, $why); break }
+    }    if ($beatSec -gt 0 -and ([DateTime]::UtcNow - $lastBeat).TotalSeconds -ge $beatSec) {
       $lastBeat = [DateTime]::UtcNow
       $waitMin = [math]::Round(([DateTime]::UtcNow - $queuedAt).TotalMinutes, 1)
       $quietSec = [int][math]::Round(([DateTime]::UtcNow - $lastLogAt).TotalSeconds)
@@ -1002,7 +1029,8 @@ try {
   }
   $end = [DateTime]::UtcNow
   if (-not $result) {
-    Write-Journal @{ event = 'cloud-fail'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; reason = 'no result before the deadline - the run never reported back, so this is the machine or the network, not the command'; holdSec = [math]::Round(($end - $t0).TotalSeconds, 1); waitSec = 0 }
+    $failReason = if ($stallReason) { "the run stopped logging and the WAIT WAS ABORTED to free the shared gate resource - $stallReason" } else { 'no result before the deadline - the run never reported back, so this is the machine or the network, not the command' }
+    Write-Journal @{ event = 'cloud-fail'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; stalled = [bool]$stallReason; reason = $failReason; holdSec = [math]::Round(($end - $t0).TotalSeconds, 1); waitSec = 0 }
     # A run with no result still owes the repo its evidence: whatever log had been streamed, so a wedged
     # run is a dated artefact rather than a story (exit 3 = timed out waiting after submit).
     try {

@@ -22,7 +22,7 @@ function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
 # ---- the policy helpers, straight out of the production file --------------------------------------
 $tok = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tok, [ref]$errs)
-$fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match '(?i)CloudHeal|HealBackoff|HealFirstInterval|CloudPeerBusy|StaleBundle' }, $true))
+$fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match '(?i)CloudHeal|HealBackoff|HealFirstInterval|CloudPeerBusy|StaleBundle|CloudStall' }, $true))
 Check 'the heal-policy helpers are defined in agentq-cloud.ps1' ($fns.Count -ge 3) "found $($fns.Count) in $Source"
 if ($fns.Count) { . ([scriptblock]::Create((($fns | ForEach-Object { $_.Extent.Text }) -join "`n"))) }
 if (-not (Get-Command Get-CloudHealDecision -ErrorAction SilentlyContinue)) {
@@ -152,4 +152,17 @@ Check '(retry) the claim is repaired before the re-submission' ($src.Contains('R
 Check '(retry) the repair only ever REMOVES one sha (a shorter claim is always safe)' ($src.Contains('Where-Object { "$_" -ne $BadSha }')) 'not a removal'
 Check '(retry) the repair is best effort, never fatal' ($src.Contains('} catch { return $false }')) 'not fail-safe'
 
+# ---- the bounded remote-silence ABORT (2026-12-14): a wedged run must not hold the shared gate resource
+# The heartbeat makes a silent cloud wait VISIBLE, but the client still held verify:<repo> (cap 1) and
+# gate:machine until the deadline: MEASURED 2026-12-14, a job silent ~11 min held verify:codai with four
+# lands queued behind it (same class as the 2026-11-28 86-minute verify:agentq wait). The abort is pure,
+# driven here from the production definition, plus wiring pins.
+Check '(stall) a run silent past the threshold after streaming output is aborted' ((Get-CloudStallAbortReason -QuietSec 900 -Streamed $true -WaitedMin 20 -AbortSec 900) -ne '') ''
+Check '(stall) a run still under the threshold is left alone' ((Get-CloudStallAbortReason -QuietSec 899 -Streamed $true -WaitedMin 20 -AbortSec 900) -eq '') ''
+Check '(stall) a run that never streamed output is NOT aborted by this rule' ((Get-CloudStallAbortReason -QuietSec 5000 -Streamed $false -WaitedMin 20 -AbortSec 900) -eq '') ''
+Check '(stall) 0 disables the abort' ((Get-CloudStallAbortReason -QuietSec 99999 -Streamed $true -WaitedMin 99 -AbortSec 0) -eq '') ''
+Check '(stall) the message names the silence in minutes' ((Get-CloudStallAbortReason -QuietSec 1260 -Streamed $true -WaitedMin 21 -AbortSec 900) -match '21 min') ''
+Check '(stall) the loop computes it every tick and breaks on it' ($src.Contains('if ($stallAbortSec -gt 0)') -and $src.Contains('$stallReason = $why; Out-Line') -and $src.Contains('break }')) ''
+Check '(stall) the abort is recorded on the cloud-fail row (stalled + reason)' ($src.Contains('stalled = [bool]$stallReason')) ''
+Check '(stall) the threshold is configurable and defaults to 900 s' ($src.Contains('$stallAbortSec = 900') -and $src.Contains('agentqCloudStallAbortSec')) ''
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
