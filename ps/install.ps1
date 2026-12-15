@@ -78,6 +78,10 @@ $map = [ordered]@{
   # formatted FOR the agent (PostToolUse), instead of the agent being refused later.
   'hooks\post-create-format.ps1' = 'hooks\post-create-format.ps1'
   'tests\test-land-changelog.ps1' = 'bin\test-land-changelog.ps1'
+  # 2026-12-15: e9189e8 added the suite and registered it in run-all.ps1, but the install map was not
+  # given the matching entry, so 'install wiring' went red with "the install map is missing
+  # test-land-noop-guard.ps1" - a red gate for every land until this pair existed.
+  'tests\test-land-noop-guard.ps1' = 'bin\test-land-noop-guard.ps1'
   'bin\repo-migrate.ps1' = 'bin\repo-migrate.ps1'; 'tests\test-repo-migrate.ps1' = 'bin\test-repo-migrate.ps1'
   # background jobs: bounded wait + registry (mirrored by agentq-sync)
   'bin\agentq-jobs-lib.ps1' = 'bin\agentq-jobs-lib.ps1'; 'bin\wait-job.ps1' = 'bin\wait-job.ps1'; 'bin\job-start.ps1' = 'bin\job-start.ps1'
