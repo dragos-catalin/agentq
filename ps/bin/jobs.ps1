@@ -118,6 +118,31 @@ function Stop-Tree([int]$procId) {
   @($out | ForEach-Object { "$_" })
 }
 
+# A kill that stops only the LOCAL waiter is not a kill. The devcloud run keeps holding its workspace
+# (one runner per VM), so the next land queues behind it behind a job nobody wants - measured 2026-12-15:
+# `jobs.ps1 kill` stopped the waiter and the abandoned run held ws-agentq for another 25 min while the
+# relaunched land sat in the queue. The pool client prints `queued <id> on ws-<name>` in the job log, so
+# the newest such line identifies the remote job; writing `jobs/<id>/cancel` makes the runner retire it
+# (still queued) or kill its process tree (already running). Best-effort by design: a job with no cloud
+# line is a purely local job, and a cancel that fails must never mask the kill the caller asked for.
+function Stop-RemoteCloudJob([string]$LogPath) {
+  try {
+    if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath)) { return }
+    $hits = @(Select-String -LiteralPath $LogPath -Pattern 'queued ([0-9]{8}-[0-9]{6}-[0-9a-f]{6}) on ws-([a-z0-9-]+)' -AllMatches -ErrorAction SilentlyContinue)
+    if (-not $hits.Count) { return }
+    $last = $hits[$hits.Count - 1].Matches[$hits[$hits.Count - 1].Matches.Count - 1]
+    $id = $last.Groups[1].Value; $ws = $last.Groups[2].Value
+    $bucket = 'dragos-devcloud-devcloud-jobs'
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "aq-cancel-$id.json"
+    $body = @{ at = ([DateTime]::UtcNow.ToString('o')); by = "$env:COMPUTERNAME"; reason = 'jobs.ps1 kill' } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($tmp, $body)
+    $out = & gcloud storage cp $tmp "gs://$bucket/jobs/$id/cancel" --quiet 2>&1
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    if ($LASTEXITCODE -eq 0) { "cancelled remote cloud job $id (ws-$ws)" }
+    else { "remote cancel of $id failed (ws-$ws): $($out -join ' ')" }
+  } catch { "remote cancel skipped: $($_.Exception.Message)" }
+}
+
 function Invoke-Kill {
   $targets = @(Get-Targets)   # resolve every id first, so a bad id aborts before killing anything
   foreach ($j in $targets) {
@@ -126,6 +151,7 @@ function Invoke-Kill {
     else { "pid $procId is not running (or was recycled); marking killed" }
     Update-Job $j['id'] @{ state = 'killed'; endedAt = (Get-JobIso ([DateTime]::UtcNow)) }
     try { [IO.File]::AppendAllText("$($j['log'])", "KILLED by jobs.ps1 kill at $(Get-JobIso ([DateTime]::UtcNow))`n") } catch { }
+    Stop-RemoteCloudJob $j['log'] | ForEach-Object { "  $_" }
     "killed $($j['id'])"
   }
 }

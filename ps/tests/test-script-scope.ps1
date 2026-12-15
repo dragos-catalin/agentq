@@ -31,7 +31,11 @@ $script:Skip = @('Error', 'PSScriptRoot', 'PSCommandPath', 'Verb', 'true', 'fals
 
 function Get-SourceMap([string]$dir) {
   $h = @{}
-  foreach ($f in (Get-ChildItem $dir -Recurse -Filter '*.ps1' | Where-Object { $_.FullName -notmatch '\\tests\\' })) { $h[$f.Name] = @(Get-Content $f.FullName) }
+  # The exclusion must accept EITHER separator: `'\\tests\\'` never matches a Unix path like
+  # `/work/agentq/ps/tests/x.ps1`, so on Linux the SUITE files were scanned as if they were production
+  # code and their own fixture resets were reported as rule-A findings (measured 2026-12-15 on the pool's
+  # Linux lane: test-stalled-reap-hook.ps1, test-agentq-bump.ps1, test-session-key.ps1).
+  foreach ($f in (Get-ChildItem $dir -Recurse -Filter '*.ps1' | Where-Object { $_.FullName -notmatch '[\\/]tests[\\/]' })) { $h[$f.Name] = @(Get-Content $f.FullName) }
   $h
 }
 # every `NAME = <rhs>` assignment on a line, for both `$script:NAME` and bare `$NAME`
