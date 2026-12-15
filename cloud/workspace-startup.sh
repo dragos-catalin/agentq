@@ -147,6 +147,22 @@ case ",$TOOLCHAINS," in *,jdk21,*)
   printf 'JAVA_HOME=%s\n' "$J" >> /etc/devcloud/env.new
   ;;
 esac
+# pwsh = PowerShell 7 only. Added 2026-12-15 for ws-agentq-lx: agentq's land gate IS PowerShell
+# (ps/tests/run-all.ps1 drives every suite), so a Linux lane without pwsh can honestly report only
+# "cannot run here" and every agentq land falls back to a workstation. `android-jdk21` also ships pwsh
+# but drags Temurin + the Android SDK (~1.5 GB) onto a runner that compiles no APK; `jdk21` ships no
+# pwsh. Same Microsoft prod repo as the android layer, same Ubuntu release.
+case ",$TOOLCHAINS," in *,pwsh,*)
+  if [ ! -f /opt/devcloud/.pwsh-v1 ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    curl -fsSL -o /tmp/msprod.deb https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb && dpkg -i /tmp/msprod.deb >/dev/null
+    apt-get update
+    apt-get install -y --no-install-recommends powershell
+    command -v pwsh >/dev/null || { echo "::pwsh-missing"; exit 1; }
+    touch /opt/devcloud/.pwsh-v1
+  fi
+  ;;
+esac
 # python-uv = uv (Astral) in /usr/local/bin + a managed CPython, for every Python repo on the VM. Added
 # 2026-11-25: the image had no uv, so each frontier gate bootstrapped it into $HOME/.local/bin on every
 # fresh job (~20 s + a network dependency on astral.sh inside a run that should be measuring math).

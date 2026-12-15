@@ -128,7 +128,12 @@ try {
   #    1 (taskSlotsMachine 2 + floor 0, pinned with the AGENTQ_TEST_SLOT_BUDGET seam) -> share 1, and this
   #    session already holds 1, so a land is refused. A lone session is never capped, so deleting the other
   #    lease mid-wait is what "the share frees" looks like from a real caller.
-  Set-Content $cfg '{"taskSlotsPerRepo":2,"taskSlotsMachine":2,"taskSlotsMachineFloor":0,"scratchSlots":2,"scratchSlotsMax":4,"scratchMinFreeGB":0,"minFreeCommitGB":0,"leaseIdleMin":45,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseMaxIdleMin":1440,"machineCap":2}'
+  # `landTicketExempt` DEFAULTS TO TRUE since 2026-12-15 (owner: a land's order is already FIFO by ticket,
+  # so the fair-share refusal in FRONT of the cap-1 land ticket only delayed a repo's whole queue). Section
+  # (c) is precisely the suite that exercises that refusal, so it must OPT OUT of the exemption - without
+  # this the share probe is skipped, no refusal is ever produced, and every (c) check reads the land's own
+  # output instead (measured 2026-12-15: 5 red on an idle box, `land: NO GATE ... -> landed`).
+  Set-Content $cfg '{"taskSlotsPerRepo":2,"taskSlotsMachine":2,"taskSlotsMachineFloor":0,"scratchSlots":2,"scratchSlotsMax":4,"scratchMinFreeGB":0,"minFreeCommitGB":0,"leaseIdleMin":45,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseMaxIdleMin":1440,"machineCap":2,"landTicketExempt":false,"landWaitShareMin":0}'
   $env:AGENTQ_TEST_SLOT_BUDGET = '8,8'
   $env:AGENTQ_NO_PREP = '1'; $env:AGENTQ_NO_ENV_COPY = '1'; $env:AGENTQ_NO_REGISTRY = '1'
   $env:AGENTQ_NO_ADMISSION = '1'; $env:AGENTQ_NO_AGENT_LIMIT = '1'; $env:AGENTQ_NO_PRUNE = '1'
