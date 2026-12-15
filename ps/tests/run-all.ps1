@@ -49,6 +49,13 @@ $suites = [ordered]@{
   # real tool against 6 property assertions and 4 mutants that must each break one.
   'archive drafts' = @('-File', (Join-Path $PSScriptRoot 'test-git-archive-drafts.ps1'), '-Sut', (Join-Path $bin 'git-archive-drafts.ps1'))
   'agentq v3'      = @('-File', (Join-Path $stage 'test-agentq-v3.ps1'))
+  # 2026-12-15: the profiler is the only instrument that measures the FLEET (per-repo land wait, gate
+  # cost, workspace sharing) and it was registered nowhere - not installed, not gated - so a regression
+  # in its verdict would have shipped green. The suite drives Compare-ProfileBaseline out of
+  # bin\agentq-profile.ps1 by AST and pins both directions: a regression is reported, and an unchanged
+  # (or improved) shape is NOT. It deliberately asserts that `depth` alone is never a finding, because a
+  # depth-based gate would fail on the land it just queued itself.
+  'profiler regression' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-profile.ps1'))
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-30 (priority classes): the class layer over the already non-FIFO rank (ADR 0002). The class
   # offsets live in bin\agentq-v2.ps1, so the suite drives the LIVE agentq.ps1. Registered here AND in
@@ -495,24 +502,53 @@ $selected = if ($onlyNames.Count) { @($names | Where-Object { $onlyNames -contai
 # ---- -LogDir / -TimeoutMin: the suite runs under cmd.exe with stdout+stderr redirected to a FILE, and
 # only the process is waited for. Waiting on a pipe instead never returns when a suite leaves a
 # background process holding the inherited handle. The file is read after the process has exited.
+# PORTABILITY (2026-12-15): this used to be cmd.exe-only, which quietly made the agentq gate a
+# WINDOWS-ONLY gate. `-Parallel` (what the pool runs) goes through Start-Logged, so on a LINUX workspace
+# every one of the 70 suites failed with "could not start the suite: ... 'cmd.exe' with working directory
+# '/work/agentq'. No such file or directory" in 1.1 s - measured on ws-codai, while ws-agentq (a Windows
+# workspace) ran the same list fine. That is a real single point of failure: the gate could only ever run
+# on the one Windows VM, so a dead ws-agentq failed every land. The shell, the kill and the cleanup now
+# follow the platform.
+# $IsWindows is a PowerShell 7 automatic variable; 5.1 (which only runs on Windows) has no such variable,
+# so testing it alone would read Windows as "not Windows" there. Resolve once, explicitly.
+$isWin = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 function ConvertTo-CmdArg([string]$Text) {
   if ($Text -match '["%]') { throw "argument not supported with -LogDir/-TimeoutMin (double quote or percent sign): $Text" }
   '"' + ($Text -replace '(\\+)$', '$1$1') + '"'
 }
+# POSIX single-quoting: the only character that needs care inside '...' is the quote itself.
+function ConvertTo-ShArg([string]$Text) { "'" + ("$Text" -replace "'", "'\''") + "'" }
 function Start-Logged([string]$Exe, [string[]]$Argv, [string]$Log) {
-  $line = (@($Exe) + $Argv | ForEach-Object { ConvertTo-CmdArg $_ }) -join ' '
   $psi = [Diagnostics.ProcessStartInfo]::new()
-  $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-  $psi.Arguments = '/d /s /c "' + $line + ' > ' + (ConvertTo-CmdArg $Log) + ' 2>&1 < NUL"'
+  if ($isWin) {
+    $line = (@($Exe) + $Argv | ForEach-Object { ConvertTo-CmdArg $_ }) -join ' '
+    $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $psi.Arguments = '/d /s /c "' + $line + ' > ' + (ConvertTo-CmdArg $Log) + ' 2>&1 < NUL"'
+  } else {
+    # ArgumentList, NOT Arguments: on Unix .NET RE-TOKENISES the Arguments string before exec, so a
+    # carefully built `'/bin/sh -c 'quoted''` reaches sh with the escaping already mangled - measured
+    # 2026-12-15 as `'\''-NoProfile'\'': 1: Syntax error: Unterminated quoted string` for every suite.
+    # ArgumentList hands each element to execve verbatim, so the script below is quoted exactly once.
+    $line = (@($Exe) + $Argv | ForEach-Object { ConvertTo-ShArg $_ }) -join ' '
+    $psi.FileName = '/bin/sh'
+    $psi.ArgumentList.Add('-c')
+    $psi.ArgumentList.Add("$line > " + (ConvertTo-ShArg $Log) + ' 2>&1 </dev/null')
+  }
   $psi.UseShellExecute = $false
   [Diagnostics.Process]::Start($psi)
+}
+function Stop-Logged($Proc) {
+  if ($isWin) { & taskkill.exe /T /F /PID $Proc.Id 2>&1 | Out-Null; return }
+  # Killing the direct child is not enough: a suite spawns pwsh -> node -> a toolchain, so signal the
+  # GROUP when there is one and always signal the child as the backstop.
+  & /bin/sh -c "kill -KILL -$($Proc.Id) 2>/dev/null; kill -KILL $($Proc.Id) 2>/dev/null" 2>&1 | Out-Null
 }
 function Wait-Logged($Proc, [int]$TimeoutSec) {
   $timedOut = $false
   if ($TimeoutSec -gt 0) {
     if (-not $Proc.WaitForExit([int][math]::Min([int]::MaxValue, [long]$TimeoutSec * 1000))) {
       $timedOut = $true
-      & taskkill.exe /T /F /PID $Proc.Id 2>&1 | Out-Null
+      Stop-Logged $Proc
       $null = $Proc.WaitForExit(15000)
     }
   } else { $Proc.WaitForExit() }
@@ -625,7 +661,7 @@ function Finish-Suite($j) {
   $expired = $j.TimeoutSec -gt 0 -and $j.Sw.Elapsed.TotalSeconds -gt $j.TimeoutSec
   if ($expired -and -not $j.Proc.HasExited) {
     $j.TimedOut = $true; $j.TimeoutSec = 0
-    & taskkill.exe /T /F /PID $j.Proc.Id 2>&1 | Out-Null
+    Stop-Logged $j.Proc
     $null = $j.Proc.WaitForExit(15000)
   }
   $r = Complete-Suite $j
@@ -683,7 +719,8 @@ foreach ($k in $selected) {
   if ($barrier) { Write-Host "BARRIER $k done (pool resumes)" }
 }
 if ($running.Count) { Drain-Pool }
-cmd /c rmdir /s /q "`"$stage`"" 2>$null
+  # Platform-aware: `cmd /c rmdir` is meaningless on Linux, where it also SPAMMED an error per run.
+  Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue
 if ($null -ne $prevNoAdmission) { $env:AGENTQ_NO_ADMISSION = $prevNoAdmission } else { Remove-Item Env:AGENTQ_NO_ADMISSION -ErrorAction SilentlyContinue }
 Write-Host ("TOTAL sec={0} suites={1} failed={2} skipped={3}" -f [int][math]::Round($total.Elapsed.TotalSeconds), $ran, $bad.Count, $skipped)
 if ($bad) { Write-Host "FAILED: $($bad -join ', ')"; exit 1 }
