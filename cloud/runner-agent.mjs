@@ -13,7 +13,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 // A spec the client retired before any runner claimed it (2026-12-03); see the module for why marking
 // replaced this runner's habit of simply never seeing it.
-import { isAbandonedSpec } from "./spec-marker.mjs";
+import { isAbandonedSpec, isCancelledJob } from "./spec-marker.mjs";
 
 const MD = "http://metadata.google.internal/computeMetadata/v1";
 const isWin = process.platform === "win32";
@@ -318,6 +318,9 @@ async function runJob(spec) {
     const out = [];
     let dirty = true;
     let lastFlush = 0;
+    // The child of the step currently running, so the cancel watcher below can kill it. Kept at runJob
+    // scope because `step` is defined here and one job runs at most one child at a time.
+    let currentChild = null;
     const append = (s) => {
         out.push(s);
         dirty = true;
@@ -341,6 +344,7 @@ async function runJob(spec) {
                 windowsHide: true,
             });
             let killed = false;
+            currentChild = p;
             const timer = o.timeoutSec
                 ? setTimeout(() => {
                       killed = true;
@@ -369,6 +373,7 @@ async function runJob(spec) {
             const settle = (code) => {
                 if (settled) return;
                 settled = true;
+                if (currentChild === p) currentChild = null;
                 if (timer) clearTimeout(timer);
                 res(killed ? 124 : (code ?? 1));
             };
@@ -391,6 +396,22 @@ async function runJob(spec) {
             "application/json",
         )
         .catch(() => {});
+    // Watch for a client CANCELLATION while this job runs (2026-12-15). Queued jobs are covered by the
+    // claim loop; a CLAIMED job has had its spec deleted, so the marker is the only way to stop it. Why it
+    // matters, measured: `jobs.ps1 kill` stopped only the LOCAL waiter, and the abandoned run held the
+    // workspace for another 25 min while the next land queued behind it on a one-runner VM. The marker is
+    // polled (not pushed) because the runner has no inbound channel; 5 s is far below any suite's cost.
+    let cancelled = false;
+    const cancelTimer = setInterval(async () => {
+        if (cancelled) return;
+        const m = await gs.get(cfg.bucket, `jobs/${spec.id}/cancel`).catch(() => null);
+        if (!isCancelledJob(m)) return;
+        cancelled = true;
+        append("\n[devcloud] cancelled by the client, killing the job and freeing this workspace\n");
+        await flush(true);
+        killTree(currentChild);
+    }, 5000);
+    cancelTimer.unref();
     let exit = 0;
     try {
         // --- sync: fetch new commits from the bundle, checkout sha, clean (keep warm caches), apply patch
@@ -502,6 +523,15 @@ async function runJob(spec) {
         append(`\n[devcloud] ERROR: ${e.message}\n`);
         if (!exit) exit = 1;
     }
+    // Stop watching for a cancel and PUBLISH a result either way. The result is what ends the client's
+    // wait, so a killed job must still write one - otherwise a cancel would trade a 25-min hold for a
+    // 60-min timeout, which is the bug this whole marker exists to remove. 125 is "command not run to
+    // completion" (the shell's own convention for a killed child), distinct from a red suite (exit 1).
+    clearInterval(cancelTimer);
+    if (cancelled) {
+        exit = exit || 125;
+        append("\n[devcloud] exit 125 (cancelled by the client)\n");
+    }
     append(`\n[devcloud] exit ${exit}\n`);
     await flush(true);
     const result = {
@@ -512,6 +542,7 @@ async function runJob(spec) {
         phases,
         host: cfg.name,
         vcpu: os.cpus().length,
+        cancelled: cancelled || undefined,
         finishedAt: new Date().toISOString(),
     };
     await gs.put(cfg.bucket, `jobs/${spec.id}/result.json`, JSON.stringify(result), "application/json");
@@ -644,6 +675,18 @@ async function main() {
         if (items.length) {
             const it = items[0];
             const raw = await gs.get(cfg.bucket, it.name).catch(() => null);
+            // The client cancelled a job that is still QUEUED (2026-12-15): retire it without running it.
+            // The id is read from the queue object NAME rather than the spec body, so a spec the client
+            // could not parse still retires - the marker is the client's instruction either way.
+            const qid = String(it.name)
+                .replace(/\.json$/, "")
+                .split("/")
+                .pop();
+            if (qid && isCancelledJob(await gs.get(cfg.bucket, `jobs/${qid}/cancel`).catch(() => null))) {
+                await gs.claim(cfg.bucket, it.name, it.generation);
+                log("cancelled while queued, retired without running", it.name);
+                continue;
+            }
             if (raw && isAbandonedSpec(raw)) {
                 // Retire it through the normal path (delete-on-claim, so no second runner can also take
                 // it) and run nothing: the client has already recorded this job as result-less.
