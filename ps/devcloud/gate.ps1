@@ -170,6 +170,63 @@ if (-not $gateList.Count) {
     exit 1
 }
 
+# --- (i-b) a lane that cannot RUN is not a lane ---------------------------------------------------
+# `-Workspace` defaults to a HARD-CODED 'agentq' and is passed on as `-Ws`, so this gate never consulted
+# `cloudWorkspaces`: a dead ws-agentq failed EVERY agentq land (measured 2026-12-15), i.e. the single
+# machine that gates this repo was a single point of failure while healthy lanes sat idle. Two checks,
+# cheapest first:
+#   1. the `cloud-down` breaker (a LOCAL file): skip a candidate it has parked;
+#   2. the runner HEARTBEAT (`ws/<ws>/heartbeat` in the job bucket): a workspace can be RUNNING with a
+#      DEAD runner. ws-agentq's heartbeat froze at the second a job was claimed, survived a reset AND a
+#      full stop/start, and its ssh timed out - yet a submit to it still succeeds, nothing ever claims the
+#      job, and the land dies on an abort that reads exactly like a mid-run wedge.
+# A lane is live when its heartbeat is younger than $LaneHeartbeatMaxSec. If NONE is live, run the SAME
+# suite list on THIS host through the -LocalOnly path: the same gate, on the machine the gate was
+# originally moved off, chosen only because there is nowhere else to run it. A land that never completes is
+# worse than a gate that runs on the workstation. Self-healing: a live lane resumes the pooled path with no
+# further change. An explicitly named -Workspace is honoured unless it has no live runner either.
+$LaneHeartbeatMaxSec = 240
+$JobBucket = 'dragos-devcloud-devcloud-jobs'
+$cands = @()
+if ($PSBoundParameters.ContainsKey('Workspace') -and $Workspace) { $cands = @($Workspace) }
+else {
+  $cw = if ($cfg -is [Collections.IDictionary] -and $cfg.ContainsKey('cloudWorkspaces')) { $cfg['cloudWorkspaces'] } else { $null }
+  if ($cw -is [Collections.IDictionary] -and $cw.ContainsKey($RepoKey)) { $cands = @($cw[$RepoKey] | Where-Object { $_ }) }
+}
+if (-not $cands.Count) { $cands = @($Workspace) }
+$downDir = Join-Path (Join-Path $env:USERPROFILE '.codai\coord') 'cloud-down'
+$live = @()
+foreach ($w in $cands) {
+  $parked = $false
+  $f = Join-Path $downDir "$w.json"
+  if (Test-Path -LiteralPath $f) {
+    try {
+      $d = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+      $u = if ($d.until -is [datetime]) { $d.until } else { [DateTime]::Parse("$($d.until)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+      $parked = ($u.ToUniversalTime() -gt [DateTime]::UtcNow)   # expired = usable again
+    } catch { $parked = $false }                                   # unreadable = do not block
+  }
+  $age = [int]::MaxValue
+  if (-not $parked) {
+    try {
+      $hb = (& gcloud storage cat "gs://$JobBucket/ws/$w/heartbeat" 2>$null | Out-String).Trim()
+      if ($hb -match '"at":"([^"]+)"') {
+        $a = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        $age = [int]([datetime]::UtcNow - $a).TotalSeconds
+      }
+    } catch { }
+  }
+  if ($age -lt $LaneHeartbeatMaxSec) { $live += $w; continue }
+  "AGENTQ-CLOUD-GATE: ws-$w cannot run this gate ($(if ($parked) { 'parked by the cloud-down breaker' } else { "no live runner: last heartbeat $([math]::Round($age / 60.0, 1)) min ago" }))."
+}
+if ($live.Count) {
+  if ($live[0] -ne $Workspace) { "AGENTQ-CLOUD-GATE: using ws-$($live[0]) instead ($($cands -join ' -> '))." }
+  $Workspace = $live[0]
+} else {
+  "AGENTQ-CLOUD-GATE: NO candidate lane has a live runner ($($cands -join ', ')) - running this gate on $env:COMPUTERNAME instead of submitting a job no runner would claim."
+  $LocalOnly = $true
+}
+
 # --- the suite SELECTION: which of the $gateList suites did THIS change actually touch? -------------
 # Computed HERE, where the git range (origin/main...HEAD) exists - a pool checkout has no origin refs,
 # so it can only be TOLD the result. Every uncertainty falls back to the FULL list (see

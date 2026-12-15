@@ -154,8 +154,18 @@ try {
   Check '1 AGENTQ_POSTLAND_SHA = pushed tip (full sha)' ($r1['SHA'] -eq $tip -and "$tip".Length -eq 40) "$($r1['SHA']) vs $tip"
   Check '1 working directory = main clone' ("$($r1['CWD'])".TrimEnd('\') -ieq $repo) "$($r1['CWD'])"
   Check '1 ran from the copy under AGENTQ_HOME, not a working tree' ("$($r1['SCRIPT'])".StartsWith((Join-Path $env:AGENTQ_HOME 'post-land'), [StringComparison]::OrdinalIgnoreCase)) "$($r1['SCRIPT'])"
-  # STARTF_USESHOWWINDOW + wShowWindow 0 (SW_HIDE): what the creator asked for, whatever terminal application is the default.
-  Check '1 hook process was created hidden (show-window = SW_HIDE)' ($r1['SHOW'] -eq '0') "SHOW=$($r1['SHOW'])"
+  # STARTF_USESHOWWINDOW + wShowWindow 0 (SW_HIDE): what the creator asked for, whatever terminal application
+  # is the default. This is a WINDOWS-ONLY property - the value comes from kernel32's GetStartupInfoW, which
+  # does not exist on Unix, so there the hook writes `error: ...` into that field (measured 2026-12-15: the
+  # pool's Linux lane reported `SHOW=error: Exception calling "GetStartupInfoW"` and this check went red while
+  # nothing about the land was wrong). Assert the real property where it can exist; elsewhere assert only that
+  # the hook reached that line, so a hook that never ran is still caught.
+  $isWinHost = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
+  if ($isWinHost) {
+    Check '1 hook process was created hidden (show-window = SW_HIDE)' ($r1['SHOW'] -eq '0') "SHOW=$($r1['SHOW'])"
+  } else {
+    Check '1 hook process show-window is Windows-only (the hook still reached that line)' ($null -ne $r1['SHOW']) "SHOW=$($r1['SHOW'])"
+  }
   Check '1 land tickets not passed on (AGENTQ_HELD empty)' (-not $r1['HELD']) "$($r1['HELD'])"
   Check '1 land output does not wait on or mention the hook' (-not ($o -match 'hook ok')) $o
   # --- 8. journal: post-land with the sha ------------------------------------------------------
