@@ -114,9 +114,9 @@ function CallCmd([string]$command) {
 # Rule A. Every case passes a pathspec: `git commit` with NO `--` is caught by the older pathspec-less
 # rule, which is still a HARD block, and a hard block would exit before Rule A ever printed.
 $r = CallCmd "Set-Location $root\repo; git commit -m x -- a.ts"
-Ok ($r.code -eq 0 -and $r.out -match 'SHARED clone' -and $r.out -match 'agentq.ps1' -and $r.out -notmatch '"permissionDecision":"deny"') 'shell: a raw commit in the shared clone WARNS (never denies)'
+Ok ($r.code -eq 0 -and $r.out -match 'SHARED clone' -and $r.out -match 'agentq.ps1' -and $r.out -match '"permissionDecision":"deny"') 'shell: a raw commit in the shared clone DENIES (HARD, ADR 0004)'
 $r = CallCmd "git -C $root\repo commit -m x -- a.ts"
-Ok ($r.out -match 'SHARED clone' -and $r.out -notmatch '"deny"') 'shell: git -C <shared clone> commit warns'
+Ok ($r.out -match 'SHARED clone' -and $r.out -match '"deny"') 'shell: git -C <shared clone> commit denies'
 $r = CallCmd "Set-Location $root\.wt\repo\task-1; git commit -m x -- a.ts"
 Ok ($r.code -eq 0 -and $r.out -notmatch 'SHARED clone') 'shell: a commit in a leased slot is silent'
 $r = CallCmd "Set-Location $root\repo; git log --grep commit"
@@ -127,6 +127,10 @@ $env:AGENTQ_SHARED_CLONE_COMMIT_OK = '1'
 $r = CallCmd "Set-Location $root\repo; git commit -m x -- a.ts"
 Ok ($r.out -notmatch 'SHARED clone') 'shell: the journaled one-off (AGENTQ_SHARED_CLONE_COMMIT_OK) silences it'
 Remove-Item Env:AGENTQ_SHARED_CLONE_COMMIT_OK
+# Rule A3 (2026-12-15, owner): the escape is the OWNER's manual one-off; an AGENT setting it from a
+# tool call is the shared-clone drift the guard stops, so it is a HARD deny.
+$r = CallCmd "`$env:AGENTQ_SHARED_CLONE_COMMIT_OK='1'; git commit -m x -- a.ts"
+Ok ($r.out -match 'owner' -and $r.out -match 'permissionDecision":"deny') 'shell: an agent setting the owner-only shared-clone escape is DENIED'
 # Rule B: a plan CSV is exempt from the source-write rule above (tracker rows are edited in place),
 # which is exactly why it needs its own rule - those uncommitted rows are what wedged codai for ~4 h.
 $r = Call 'replace_string_in_file' @{ filePath = "$root\repo\plan\dev-cloud-CANONICAL.csv"; oldString = 'x'; newString = 'y' }
