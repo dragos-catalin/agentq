@@ -4694,6 +4694,37 @@ function Invoke-Publish {
     }
     if ($onTip -and -not $ours -and $onBase -ne $onTip) { $reverts += "$p (deleted, but origin/$onto changed it after your base)" }
   }
+  # APPENDONLYGUARD20261215: an append-only journal (`*.ledger.jsonl`, the union-merged Codwen ledger)
+  # must never lose a record that origin/<onto> already has. The revert guard ABOVE only sees lines that
+  # landed BETWEEN -Base and the tip, so when -Base is taken at publish time (base == tip, the default
+  # path) a worktree copy that is stale relative to the tip can drop records that were already there,
+  # invisibly. MEASURED 2026-12-15: a tracker note landed on main and was then DELETED twice by later
+  # sibling publishes whose worktree ledger predated the note; the ledger's LINE COUNT stayed equal (a
+  # line REPLACED, which is the tell). This check is content-based and independent of -Base, and it
+  # applies ONLY to ledger paths, so an ordinary file may still have lines legitimately removed.
+  if (-not $Force) {
+    $ledgerDrops = @()
+    foreach ($lp in @($plist | Where-Object { $_ -match '\.ledger\.jsonl$' })) {
+      $tipBlob = & $blobOf $tipMap $lp
+      $ourBlob = & $blobOf $oursMap $lp
+      if (-not $tipBlob -or -not $ourBlob) { continue }
+      $ourSet = @{}
+      foreach ($ln in @(& git -C $top cat-file blob $ourBlob 2>$null)) { if ($ln.Trim()) { $ourSet[$ln.Trim()] = $true } }
+      $gone = @()
+      foreach ($ln in @(& git -C $top cat-file blob $tipBlob 2>$null)) {
+        if ($ln.Trim() -and -not $ourSet.ContainsKey($ln.Trim())) { $gone += $ln }
+      }
+      if ($gone.Count) {
+        $sample = (@($gone | Select-Object -First 2) | ForEach-Object { $_.Substring(0, [Math]::Min(70, $_.Length)) }) -join ' || '
+        $ledgerDrops += "$lp ($($gone.Count) record(s) on origin/$onto are absent from your copy, e.g. $sample)"
+      }
+    }
+    if ($ledgerDrops.Count) {
+      Write-Journal @{ event = 'publish-refused'; resource = "commit:$($repo.Name)"; purpose = $Purpose; paths = $plist; reason = 'append-only ledger would lose records'; detail = $ledgerDrops; repo = $repo.Name }
+      [Console]::Error.WriteLine("publish: REFUSED - the append-only ledger(s) below would LOSE records that origin/$onto already has:" + [Environment]::NewLine + "  " + ($ledgerDrops -join ([Environment]::NewLine + "  ")) + [Environment]::NewLine + "Materialise origin/$onto's copy first, re-apply your records, then publish (or pass -Force if the removal is intended).")
+      exit 6
+    }
+  }
   if ($reverts.Count -and -not $Force) {
     Write-Journal @{ event = 'publish-refused'; resource = "commit:$($repo.Name)"; purpose = $Purpose; paths = $plist; reason = ($reverts -join '; '); repo = $repo.Name }
     [Console]::Error.WriteLine("publish: REFUSED - would revert work that landed on origin/$onto after your base $(Short $base):`n  " + ($reverts -join "`n  ") + "`nRebase those files on origin/$onto (or pass -Force if the removal is intended).")
