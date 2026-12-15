@@ -1,6 +1,6 @@
 {
   "taskSlotsPerRepo": 12,
-  "taskSlotsMachine": 32,
+  "taskSlotsMachine": 48,
   "taskSlotsMachineFloor": 10,
   "releaseSlots": {
     "codai": 2
@@ -252,6 +252,8 @@
   "landPregateFromMain": true,
   "landPregateRounds": 2,
   "landPregateScratchWaitMin": 5,
+  "landTicketExempt": true,
+  "landWaitShareMin": 10,
   "landGateRunsMax": 4,
   "landCapacity": 1,
   "landMergeWaitMin": 90,

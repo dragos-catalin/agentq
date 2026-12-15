@@ -663,10 +663,23 @@ if (-not $isEditTool -and $cmd -and $cmd -match '(?i)(^|[;&|]\s*)git\s+(?:-[^;&|
     $tnA = $targetA.Replace('/', '\') -replace '^(?i)file:\\+', ''
     $scA = Get-GuardSharedClone $tnA
     if ($scA) {
-      $script:SharedWarn = "WARNING (shared clone): a git commit run in $($scA.top) (the SHARED clone of $($scA.repo)). A raw commit here becomes an UNPUSHED commit, and git-autosync cannot fast-forward the clone while one exists - it refuses (2026-11-22: 5f3f1a3b did exactly this to codai). Commit from a leased slot, or publish the paths: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" publish -Paths a,b -Message `"type(scope): msg`" -Purpose `"why`" [-Onto main]. Deliberate one-off: set AGENTQ_SHARED_CLONE_COMMIT_OK=1 (journaled)."
-      [Console]::Error.WriteLine($script:SharedWarn)
+      [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004, sharedCloneMode=refuse): a raw 'git commit' run in $($scA.top) (the SHARED clone of $($scA.repo)). A raw commit here becomes an UNPUSHED commit and git-autosync cannot fast-forward the clone while one exists (2026-11-22: 5f3f1a3b did exactly this to codai). Work in a leased slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>]; or publish the paths: agentq publish -Paths a,b -Message `"type(scope): msg`" -Purpose `"why`" [-Onto main].")
+      Deny-Exit -HardBlock -HardBlockNote 'a raw git commit in a refuse shared clone; lease a slot or use agentq publish'
     }
   }
+}
+
+# ---- Rule A3: an AGENT must not use the shared-clone write escape (2026-12-15, owner) ---------
+# CODAI_SHARED_CLONE_WRITE_OK / AGENTQ_SHARED_CLONE_COMMIT_OK are the OWNER's manual one-off escapes
+# (the owner never runs through this guard). An agent SETTING them from a tool call is bypassing
+# ADR 0004 - the exact shared-clone drift this guard stops. Deny only a WRITE form (assignment,
+# setx, SetEnvironmentVariable): merely NAMING the variable - e.g. in a message that explains the
+# rule - must not be blocked (a mention is not an escape).
+$escapeName = '(CODAI_SHARED_CLONE_WRITE_OK|AGENTQ_SHARED_CLONE_COMMIT_OK)'
+$escapeWrite = "(?i)(\`$(env:)?$escapeName\s*=|setx\s+['""]?$escapeName|SetEnvironmentVariable\(\s*['""]?$escapeName)"
+if (-not $isEditTool -and $cmd -and $cmd -match $escapeWrite) {
+  [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004): an agent must NOT set CODAI_SHARED_CLONE_WRITE_OK / AGENTQ_SHARED_CLONE_COMMIT_OK - that is the OWNER's manual one-off escape, and using it from a tool call is the shared-clone drift this guard exists to stop. Do the work in a leased slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>], commit + push there, then unlease.")
+  Deny-Exit -HardBlock -HardBlockNote 'the shared-clone write/commit escape is owner-only; lease a slot'
 }
 
 # ---- ADR 0001: slot leases (E:\gh\.wt\<repo>\<slot>) --------------------------------------
