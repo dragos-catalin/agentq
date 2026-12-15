@@ -317,13 +317,21 @@ try {
 }
 
 # ---------------------------------------------------------------------------
-# Shared-clone shell commit (Rule A) and plan/*.csv write (Rule B), 2026-11-22.
-# Both are WARNINGS (D-40 warn-by-default), never denials: a raw `git commit` in a shared clone
-# becomes an unpushed commit that git-autosync refuses to move past, and a tracker CSV left
-# uncommitted blocks it the same way. test-guard-shared.ps1 builds a real git fixture and covers
-# them exhaustively; the cases here only pin the payload SHAPES, and they run the SOURCE hook,
-# because the copy in ~/.copilot\hooks is a release artifact (install.ps1 ships this file, and the
-# rule does not exist in the installed copy until that has run).
+# Shared-clone shell commit (Rule A), plan/*.csv write (Rule B) and the write ESCAPE (Rule A3),
+# 2026-11-22; Rule A became a HARD DENY on 2026-12-15.
+# Rule A: a raw `git commit` in a SHARED clone (sharedCloneMode=refuse) is DENIED - it becomes an
+# unpushed commit that git-autosync refuses to move past (2026-11-22: 5f3f1a3b did exactly that to
+# codai). The owner's documented one-off escape is STILL honoured (Get-GuardSharedClone returns
+# $null for it), which the fourth check below pins.
+# Rule B: a tracker CSV left uncommitted blocks autosync the same way, and stays a WARNING
+# (D-40 warn-by-default).
+# Rule A3 (2026-12-15): an agent SETTING that escape from a tool call is denied - the escape is the
+# owner's manual one-off, and using it programmatically is the drift this guard exists to stop. A
+# mere MENTION of the variable stays allowed (a mention is not an escape).
+# test-guard-shared.ps1 builds a real git fixture and covers them exhaustively; the cases here only
+# pin the payload SHAPES, and they run the SOURCE hook, because the copy in ~/.copilot\hooks is a
+# release artifact (install.ps1 ships this file, and the rule does not exist in the installed copy
+# until that has run).
 # ---------------------------------------------------------------------------
 $srcGuard = Join-Path $PSScriptRoot '..\hooks\guard-tooluse.ps1'
 if (Test-Path $srcGuard) {
@@ -365,7 +373,15 @@ if (Test-Path $srcGuard) {
   }
   $scWarn = @()
   $r = Invoke-SrcGuard 'run_in_terminal' @{ command = 'git commit -m x -- a.ts'; cwd = $sharedRepo }
-  if (-not ($r.code -eq 0 -and $r.out -match 'SHARED clone' -and $r.out -notmatch '"deny"')) { $scWarn += 'Rule A: a raw commit in the shared clone did not warn' }
+  # A hook always exits 0; the refusal rides in the JSON (`"permissionDecision":"deny"`). Verified
+  # 2026-12-15 against the real hook: exit=0, permissionDecision=deny, reason names the SHARED clone.
+  $denyRe = '"permissionDecision"\s*:\s*"deny"'
+  if (-not ($r.out -match $denyRe -and $r.out -match 'SHARED clone')) { $scWarn += 'Rule A: a raw commit in the shared clone was not DENIED' }
+  # Rule A3 (2026-12-15): setting the escape from a tool call is denied; merely naming it is not.
+  $r = Invoke-SrcGuard 'run_in_terminal' @{ command = '$env:AGENTQ_SHARED_CLONE_COMMIT_OK = 1'; cwd = $sharedRepo }
+  if (-not ($r.out -match $denyRe)) { $scWarn += 'Rule A3: an agent setting the shared-clone escape was not DENIED' }
+  $r = Invoke-SrcGuard 'run_in_terminal' @{ command = 'echo AGENTQ_SHARED_CLONE_COMMIT_OK is owner-only'; cwd = $sharedRepo }
+  if ($r.out -match 'permissionDecision') { $scWarn += 'Rule A3: merely NAMING the escape was denied' }
   $r = Invoke-SrcGuard 'run_in_terminal' @{ command = 'git commit -m x -- a.ts'; cwd = $sharedSlot }
   if ($r.out -match 'SHARED clone') { $scWarn += 'Rule A: warned for a commit in a leased slot' }
   $r = Invoke-SrcGuard 'run_in_terminal' @{ command = 'git log --grep commit'; cwd = $sharedRepo }
@@ -380,7 +396,7 @@ if (Test-Path $srcGuard) {
   if ($r.out -match 'SHARED clone') { $scWarn += 'Rule B: warned for a plan CSV in a leased slot' }
   $r = Invoke-SrcGuard 'create_file' @{ filePath = "$otherRepo\plan\x.csv"; content = 'a' }
   if ($r.out -match 'SHARED clone') { $scWarn += 'Rule B: warned outside a refuse shared clone' }
-  Write-Host ("shared-clone warn rules   : {0} / {1}" -f (7 - $scWarn.Count), 7)
+  Write-Host ("shared-clone warn rules   : {0} / {1}" -f (9 - $scWarn.Count), 9)
   if ($scWarn) {
     Write-Host 'HOLES (shared-clone warn rules):' -ForegroundColor Red
     $scWarn | ForEach-Object { Write-Host "  $_" }
