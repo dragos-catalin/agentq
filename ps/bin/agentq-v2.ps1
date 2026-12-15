@@ -387,6 +387,18 @@ function Renew-ForSession {
   try {
     $ri = Get-RepoInfo $(if ($RepoArg) { $RepoArg } else { (Get-Location).Path })
     $rn = if ($ri) { $ri.Name } else { $null }
+    # PER-CHAT renewal (2026-12-15). ADR 0012 made this per-REPO (a call for repo A no longer kept a
+    # lease in repo B alive), but within a repo it was still per-SESSION - and ONE VS Code window is ONE
+    # session shared by every chat in it. So a call from ANY chat renewed EVERY lease of that window in
+    # that repo, including leases whose own bound chat had been gone for hours. Measured 2026-12-15
+    # 12:0xZ: one window held 10 of the 18 task slots; several had a bound chat idle 5-6 h yet kept a
+    # ~2 min heartbeat (renewed by sibling chats), so `sweep` saw none stale and every OTHER session was
+    # refused with "my session is at its slot share" - the land pre-gate then found no scratch slot, was
+    # SKIPPED, and ran the whole 5-40 min gate inside the cap-1 land lock (the land waits agents report).
+    # Now a lease is renewed only by a call from ITS OWN chat. A lease with no chat recorded
+    # (legacy/external harness) or a call whose chat cannot be resolved keeps the OLD behaviour, so this
+    # is strictly narrower than before - it can only stop renewing, never start.
+    $myChat = "$(Get-CurrentChatId)"
     foreach ($f in @(Get-ChildItem -LiteralPath $LDir -Recurse -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
       $raw = [IO.File]::ReadAllText($f.FullName)
       if (-not ($raw.Contains("`"$Session`"") -or ($LeaseId -and $raw.Contains("`"$LeaseId`"")))) { continue }
@@ -394,6 +406,8 @@ function Renew-ForSession {
       if ($LeaseId -and (P $l 'leaseId') -eq $LeaseId) { Touch-Lease ([pscustomobject]@{ file = $f.FullName }); continue }
       if ((P $l 'session') -ne $Session) { continue }
       if (-not $rn -or (P $l 'repo') -ne $rn) { continue }
+      $lChat = "$(P $l 'chat' '')"
+      if ($myChat -and $lChat -and $lChat -ne $myChat) { continue }
       Touch-Lease ([pscustomobject]@{ file = $f.FullName })
     }
   } catch {}
@@ -2763,6 +2777,39 @@ function Measure-TreeCpu([int]$RootPid, [int]$Sec = 12) {
   if (-not $n) { return -1 }
   return [math]::Round($delta, 2)
 }
+# Fail-closed LIVENESS for the advisory break lines (2026-12-15). A ticket's `stale` flag means its
+# HEARTBEAT file has not been touched for StaleMin - it says NOTHING about the process. A land whose
+# pre-gate runs in the CLOUD touches no heartbeat for many minutes while its pwsh is ALIVE (measured:
+# `status` read STALE(13.6m) on pid 118268 - alive, 51.9 s CPU, its pre-gate running in the cloud - and a
+# sibling chat ran the printed `agentq break ... -Reason 'stale 15.1m'`, so a CORRECT land applied
+# NOTHING). So an advisory `agentq break` may only be printed once the holder is provably DEAD: read the
+# pid from the ticket JSON on disk (falling back to the in-memory ticket), then Get-Process. $true only
+# when the pid is alive AND - when the ticket records procStart - it is the SAME process (a recycled pid
+# is not our holder). Anything unreadable returns $false, so the caller stays fail-closed and never
+# advises a break on a holder it could not prove dead.
+function Test-HolderPidAlive([object]$t) {
+  if (-not $t) { return $false }
+  $pid0 = 0; $start = ''
+  $file = "$(P $t 'file' '')"
+  if ($file -and [IO.File]::Exists($file)) {
+    try {
+      $raw = [IO.File]::ReadAllText($file)
+      try { $raw = $raw | ConvertFrom-Json -DateKind String } catch { $raw = $raw | ConvertFrom-Json }
+      $pid0 = [int](P $raw 'pid' 0); $start = "$(P $raw 'procStart' '')"
+    } catch { $pid0 = 0 }
+  }
+  if ($pid0 -le 0) { $pid0 = [int](P $t 'pid' 0); $start = "$(P $t 'procStart' '')" }
+  if ($pid0 -le 0) { return $false }
+  $p = $null
+  try { $p = Get-Process -Id $pid0 -ErrorAction Stop } catch { return $false }
+  if (-not $p) { return $false }
+  if ($start) {
+    $st = $null
+    try { $st = $p.StartTime.ToUniversalTime() } catch { $st = $null }
+    if ($st -and [math]::Abs(($st - (ParseUtc $start)).TotalSeconds) -ge 3) { return $false }
+  }
+  return $true
+}
 # The shared stalled-holder test. Returns a REASON string when the holder is provably parked - alive, held
 # past the budget, NOTHING journaled on $Res since it took the lock, and a process tree that burns ~no CPU -
 # or '' when it may still be a long gate. Fail closed at every step: an unreadable ticket, an empty repo
@@ -3115,10 +3162,22 @@ function Get-PregateScratchSlot($repo, [string]$onto) {
   if ((Get-PregateSlotCount $repo.Name) -gt 0) { $roles += 'pregate' }
   $roles += 'scratch'
   $out = @(); $code = 1
-  foreach ($rl in $roles) {
-    $out = @(& pwsh -NoProfile -File $aq lease -Role $rl -Json -Wait -MaxMin $waitMin -Ref "origin/$onto" -Purpose "land pre-gate for $Branch (held for the gate only)" 2>&1 | ForEach-Object { "$_" })
-    $code = [int]$LASTEXITCODE
-    if (-not $code) { break }
+  # 2026-12-15: the pre-gate slot is a SYSTEM requirement, not a fan-out, so it is admitted with the
+  # fair-share override. A refusal here is the most expensive one in the whole bus: the land then runs the
+  # 5-40 min gate INSIDE the cap-1 land lock, so every OTHER land waits for it (measured: 39 of 349
+  # `land-pregate-skipped` in 7 days were lease exit 3 "my session is at its slot share", each adding a full
+  # gate to the queue). The excess is bounded - at most one pre-gate slot per repo, released in the land's
+  # `finally` - and the override is journaled (`fair-share-override`) exactly like the suite's inner land.
+  $prevNoFair = $env:AGENTQ_NO_FAIRSHARE
+  $env:AGENTQ_NO_FAIRSHARE = '1'
+  try {
+    foreach ($rl in $roles) {
+      $out = @(& pwsh -NoProfile -File $aq lease -Role $rl -Json -Wait -MaxMin $waitMin -Ref "origin/$onto" -Purpose "land pre-gate for $Branch (held for the gate only)" 2>&1 | ForEach-Object { "$_" })
+      $code = [int]$LASTEXITCODE
+      if (-not $code) { break }
+    }
+  } finally {
+    if ($prevNoFair) { $env:AGENTQ_NO_FAIRSHARE = $prevNoFair } else { Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue }
   }
   if ($code) {
     $why = @($out | Where-Object { $_ -match 'agentq:' } | Select-Object -First 1)
@@ -4176,18 +4235,44 @@ function Invoke-Land {
   # divisor stays machine-wide, so the machine task budget is unchanged; what changes is that a land is no
   # longer billed for leases this session holds in OTHER repos. Measured 2026-11-28: 12 leases across four repos
   # (agentq/brivio/marcai/codai) against a share of 4 refused a codai land that needed one codai scratch.
-  $swLand = Test-SlotShareRefusal $repo.Name 'land' -PerRepo
+  # 2026-12-15 (owner): a LAND is machinery whose order is already FIFO by ticket, and `land:<repo>` (cap 1)
+  # is the real serialiser - the fair-share refusal in FRONT of it only delays the repo's whole queue and makes
+  # the caller re-run the land by hand (losing the green pre-gate it just paid for). Config `landTicketExempt`
+  # (default true) admits it with the same fair-share override the pre-gate slot uses; `Test-SlotShareRefusal`
+  # still journals `fair-share-override` with the numbers it overrode, so the evidence survives. Set it to
+  # `false` to restore the 2026-11-28 behaviour (refuse, or wait - see the implicit bound below).
+  $cfgLand = Get-Config
+  $landExempt = $true
+  if ($cfgLand.ContainsKey('landTicketExempt')) { $landExempt = [bool]$cfgLand['landTicketExempt'] }
+  $prevNoFair = $env:AGENTQ_NO_FAIRSHARE
+  if ($landExempt) { $env:AGENTQ_NO_FAIRSHARE = '1' }
+  try {
+    $swLand = Test-SlotShareRefusal $repo.Name 'land' -PerRepo
+  } finally {
+    if ($landExempt) {
+      if ($prevNoFair) { $env:AGENTQ_NO_FAIRSHARE = $prevNoFair } else { Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue }
+    }
+  }
+  # (b) 2026-12-15: the wait is now IMPLICIT when the exemption above is off. Config `landWaitShareMin`
+  # (default 0 = refuse at once, exactly as before) is the bound a caller gets without passing `-WaitShare`;
+  # an explicit `-WaitShare [-WaitShareMin n]` still wins over it.
+  $effWait = [bool]$WaitShare
+  $effWaitMin = [double]$WaitShareMin
+  if (-not $effWait -and $cfgLand.ContainsKey('landWaitShareMin')) {
+    $nWait = [int]$cfgLand['landWaitShareMin']
+    if ($nWait -gt 0) { $effWait = $true; $effWaitMin = $nWait }
+  }
   # (c) owner 2026-11-28: `land -WaitShare` waits for the share to ADMIT instead of refusing at once. The
   # share only moves when a competing unit goes away, and a land's whole cost is the cap-1 ticket plus a slot,
   # so a caller that is willing to wait should not have to re-run the land by hand (and lose the pre-gate's
   # green ledger entry it just paid for). Opt-in and BOUNDED: on the bound the old refusal is returned
   # verbatim, so nothing that relied on "refuse fast" changes unless it asks for the wait.
-  if ($swLand -and $WaitShare) {
+  if ($swLand -and $effWait) {
     $wsStart = Now
-    Write-Journal @{ event = 'land-share-wait'; resource = $res; branch = $Onto; boundMin = [int]$WaitShareMin; held = "$swLand"; reason = 'land -WaitShare: waiting for the fair share to admit a land slot instead of refusing'; repo = $repo.Name }
-    [Console]::Error.WriteLine("land: the fair share refuses a land slot - waiting up to $([int]$WaitShareMin) min for it to free (nothing queued, no ticket held yet): $swLand")
+    Write-Journal @{ event = 'land-share-wait'; resource = $res; branch = $Onto; boundMin = [int]$effWaitMin; held = "$swLand"; reason = 'land -WaitShare: waiting for the fair share to admit a land slot instead of refusing'; repo = $repo.Name }
+    [Console]::Error.WriteLine("land: the fair share refuses a land slot - waiting up to $([int]$effWaitMin) min for it to free (nothing queued, no ticket held yet): $swLand")
     $wsLast = "$swLand"
-    $wsDeadline = $wsStart.AddMinutes([double]$WaitShareMin)
+    $wsDeadline = $wsStart.AddMinutes($effWaitMin)
     while ($swLand -and (Now) -lt $wsDeadline) {
       Start-Sleep -Seconds 10
       $swLand = Test-SlotShareRefusal $repo.Name 'land' -PerRepo

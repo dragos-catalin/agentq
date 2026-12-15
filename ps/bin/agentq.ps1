@@ -2838,6 +2838,7 @@ function Show-Status {
         ageMin = [math]::Round(((Now) - (ParseUtc $t.created)).TotalMinutes, 1)
         session = $t.session; purpose = $t.purpose; id = $t.id
         landBranch = "$(P $t 'landBranch' '')"; quarantine = $qtxt; eta = $etaTxt
+        pid = [int](P $t 'pid' 0); file = "$(P $t 'file' '')"
       }
     }
   }
@@ -2867,7 +2868,13 @@ function Show-Status {
     # Owner (2026-12-01): the two ACTIONABLE lists, as data - a STALE holder (the queue is provably not
     # advancing) and an IDLE lease (freed backup-first). Same content the text status prints, so a consumer
     # (hub/ops) can offer the break/unlease without a second pass.
-    $o.breakableTickets = @($rows | Where-Object { "$($_.state)" -match '^STALE' } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; command = "agentq break -Resource $($_.resource) -Id $($_.id) -Reason 'stale, reclaiming'" } })
+    # (2026-12-15) FAIL CLOSED on liveness: a STALE row means the HEARTBEAT is old, not that the process is
+    # gone, so a row is "breakable" only once its pid is provably dead. An ALIVE stale holder is reported
+    # SEPARATELY (a staleAliveTickets row carries NO break command) - a cloud pre-gate parks the heartbeat
+    # while the holder's pwsh lives, and acting on a break there applies NOTHING.
+    $staleRows = @($rows | Where-Object { "$($_.state)" -match '^STALE' })
+    $o.breakableTickets = @($staleRows | Where-Object { -not (Test-HolderPidAlive $_) } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; command = "agentq break -Resource $($_.resource) -Id $($_.id) -Reason 'stale, reclaiming'" } })
+    $o.staleAliveTickets = @($staleRows | Where-Object { Test-HolderPidAlive $_ } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; pid = $_.pid } })
     $o.reapableLeases = @($v2.leases | Where-Object { $_.stale -or ([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) } | ForEach-Object { [ordered]@{ repo = $_.repo; slot = $_.slot; leaseId = $_.leaseId; idleMin = $_.idleMin; ownerAlive = [bool]$_.alive; command = "agentq unlease -Repo `"$(P $_ 'path' '')`" -LeaseId $($_.leaseId) -Reason 'idle, reclaiming'" } })
     $o | ConvertTo-Json -Depth 5; return
   }
@@ -2909,15 +2916,28 @@ function Show-Status {
   # reclaims a queue that is provably not advancing, and `unlease` backs unsaved state up to
   # refs/backup/wt/<repo>/<slot>/<ts> BEFORE it resets (nothing is lost). The dead-owner subset is ALSO
   # freed automatically by the reaper; the line is printed regardless so an agent never has to wait for it.
-  $breakable = @($rows | Where-Object { "$($_.state)" -match '^STALE' })
+  # (2026-12-15) FAIL CLOSED on liveness. A STALE row is only a HEARTBEAT verdict - a cloud pre-gate parks
+  # the heartbeat for many minutes while the holder's pwsh is ALIVE (measured: status read STALE(13.6m) on
+  # pid 118268, alive, 51.9 s CPU, its pre-gate in the cloud, and a sibling ran the printed break, so a
+  # CORRECT land applied NOTHING). A break is advised ONLY once the pid is provably dead; an alive holder is
+  # reported as ALIVE and is never described as breakable.
+  $staleRows = @($rows | Where-Object { "$($_.state)" -match '^STALE' })
+  $breakable = @($staleRows | Where-Object { -not (Test-HolderPidAlive $_) })
+  $staleAlive = @($staleRows | Where-Object { Test-HolderPidAlive $_ })
   # REAPABLE = stale (owner provably gone) OR simply IDLE past leaseIdleMin (owner alive but the slot has
   # not been touched for hours - the owner's exact case: 20 lease rows under one session, none advancing).
   # `unlease` backs the worktree up first, so freeing it loses nothing.
   $reapable = @($v2.leases | Where-Object { $_.stale -or ([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) })
-  if ($breakable.Count -or $reapable.Count) {
+  if ($breakable.Count -or $staleAlive.Count -or $reapable.Count) {
     Write-Output '== BREAKABLE NOW (provably not advancing - break at once, no further check needed)'
     foreach ($b in $breakable) {
       Write-Output ("  {0,-26} {1,-9} {2,-24} idle {3}m -> agentq break -Resource {4} -Id {5} -Reason 'stale {3}m, reclaiming'" -f $b.resource, $b.id, $b.purpose, $b.ageMin, $b.resource, $b.id)
+    }
+    if ($staleAlive.Count) {
+      Write-Output '== HOLDER ALIVE (heartbeat stale but the pid lives - a pre-gate may be running in the cloud; DO NOT break)'
+      foreach ($b in $staleAlive) {
+        Write-Output ("  {0,-26} {1,-9} {2,-24} age {3}m -> holder ALIVE (pid {4}); the wait is expected, let it finish" -f $b.resource, $b.id, $b.purpose, $b.ageMin, $b.pid)
+      }
     }
     foreach ($l in $reapable) {
       $own = if ($l.alive) { 'owner ALIVE but idle' } else { 'owner dead' }
