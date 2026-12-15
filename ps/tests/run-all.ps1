@@ -49,6 +49,13 @@ $suites = [ordered]@{
   # real tool against 6 property assertions and 4 mutants that must each break one.
   'archive drafts' = @('-File', (Join-Path $PSScriptRoot 'test-git-archive-drafts.ps1'), '-Sut', (Join-Path $bin 'git-archive-drafts.ps1'))
   'agentq v3'      = @('-File', (Join-Path $stage 'test-agentq-v3.ps1'))
+  # 2026-12-15: the profiler is the only instrument that measures the FLEET (per-repo land wait, gate
+  # cost, workspace sharing) and it was registered nowhere - not installed, not gated - so a regression
+  # in its verdict would have shipped green. The suite drives Compare-ProfileBaseline out of
+  # bin\agentq-profile.ps1 by AST and pins both directions: a regression is reported, and an unchanged
+  # (or improved) shape is NOT. It deliberately asserts that `depth` alone is never a finding, because a
+  # depth-based gate would fail on the land it just queued itself.
+  'profiler regression' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-profile.ps1'))
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-30 (priority classes): the class layer over the already non-FIFO rank (ADR 0002). The class
   # offsets live in bin\agentq-v2.ps1, so the suite drives the LIVE agentq.ps1. Registered here AND in
