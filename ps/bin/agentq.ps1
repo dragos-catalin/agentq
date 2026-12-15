@@ -2155,6 +2155,13 @@ function Resolve-WorkspaceForLane($cfg, [string]$repoName, $value, [string]$cmdL
   $known = @($list | Where-Object { $reg.ContainsKey("$_") })
   if ($known.Count) { $list = $known }
   if ($list.Count -eq 1) { return $list[0] }
+  # 2026-12-15: drop candidates the cloud-down breaker has parked BEFORE choosing. Without this the hash can
+  # land on the down workspace and Resolve-Placement then falls back to LOCAL - so a repo that HAS a live
+  # fallback lane (cloudWorkspaces "<repo>": ["<own>", "codai"]) silently runs its gate on this laptop while
+  # the healthy workspace sits idle. Get-CloudDown reads a LOCAL file, so this costs nothing.
+  $up = @($list | Where-Object { -not (Get-CloudDown "$_") })
+  if ($up.Count) { $list = $up }
+  if ($list.Count -eq 1) { return $list[0] }
   $lane = $null
   if ($cmdLine -and $cmdLine -match '(?:^|\s)-Lane\s+([A-Za-z0-9._-]+)') { $lane = $Matches[1].ToLowerInvariant() }
   if ($lane -and $cfg.ContainsKey('cloudLaneWorkspaces') -and $cfg['cloudLaneWorkspaces']) {
