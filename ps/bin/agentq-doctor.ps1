@@ -852,6 +852,68 @@ function Test-DoctorDaemons {
     Add-DoctorSummary 'cloud-lanes' "$($profiles.Count) repo(s) declare devcloud lanes: $ok reachable in the cloud, $($unmapped.Count) unmapped, $($orphan.Count) mapped to an unregistered workspace"
   }
 
+  # ---- 4d. cloud-live: a mapped workspace the placement code will HOP OVER ---------------------------
+  # `cloudWorkspaces` names the VM that is supposed to serve a repo. When a submit cannot reach it at all
+  # (VM gone, auth, quota) agentq-cloud writes `cloud-down/<ws>.json` and placement silently falls back to
+  # LOCAL until it expires - so the repo's heavy gate runs on the owner's laptop again, which is the exact
+  # thing the devcloud lanes exist to prevent. That file is the only LOCAL evidence a workspace is dead and
+  # it costs one stat to read. It is not hypothetical: on 2026-12-15 `ws-frontiers` sat TERMINATED with
+  # nobody noticing while all 15 frontier repos quietly shared one machine. Warn, never fail: this is a
+  # machine-config / ops fact, not a fault in any repo.
+  function Test-DoctorCloudLive {
+    $cfg = Get-Config
+    $map = if ($cfg.ContainsKey('cloudWorkspaces') -and $cfg['cloudWorkspaces']) { $cfg['cloudWorkspaces'] } else { @{} }
+    $dir = Join-Path $Root 'cloud-down'
+    if (-not [IO.Directory]::Exists($dir)) { Add-DoctorSummary 'cloud-live' 'no cloud-down record: every mapped workspace is reachable'; return }
+    $seen = @{}; $parked = @()
+    foreach ($e in $map.GetEnumerator()) {
+      foreach ($w in @(Get-CloudWorkspaceMembers $e.Value)) {
+        if (-not $w -or $seen.ContainsKey($w)) { continue }
+        $seen[$w] = $true
+        $f = Join-Path $dir "$w.json"
+        if (-not [IO.File]::Exists($f)) { continue }
+        $d = $null
+        try { $d = [IO.File]::ReadAllText($f) | ConvertFrom-Json -DateKind String } catch { continue }
+        $until = $null; try { $until = ParseUtc (P $d 'until' '') } catch { }
+        if (-not $until -or $until -le (Now)) { continue }
+        $repos = @($map.GetEnumerator() | Where-Object { @(Get-CloudWorkspaceMembers $_.Value) -contains $w } | ForEach-Object { $_.Key })
+        $parked += [pscustomobject]@{ ws = $w; until = $until; reason = (P $d 'reason' ''); repos = $repos }
+      }
+    }
+    foreach ($p in $parked) {
+      Add-DoctorRow 'cloud-live' 'warn' $p.ws "parked by the cloud-down breaker until $(Iso $p.until): '$($p.reason)' - $($p.repos.Count) repo(s) fall back to LOCAL ($(@($p.repos) -join ', '))" "fix the workspace (pwsh -NoProfile -File E:\gh\vmui\infra\devcloud\workspace.ps1 -Ws $($p.ws)), then delete $Root\cloud-down\$($p.ws).json (it self-expires anyway)"
+    }
+    Add-DoctorSummary 'cloud-live' "$($seen.Count) workspace(s) referenced by cloudWorkspaces: $($parked.Count) parked (falling back to LOCAL)"
+  }
+
+  # ---- 4e. land-wait: a shared workspace is only a COST when a second job actually waits ------------
+  # `agentq status` prints one "== LAND ETA land:<repo>: depth N (M waiting); holder Xm in; hold p50 A /
+  # p90 B (n, days)" line PER REPO THAT HAS A QUEUE. This is the only place the difference between
+  # "shared" and "contended" is measured, and it matters: on 2026-12-15 all 15 frontier repos shared one
+  # workspace with depth 0 / p90 0m, so splitting them onto 15 VMs would have cost ~4.5 TB of disk and
+  # bought nothing, while `brivio` showed depth 2 / p90 13.8m and was worth chasing. Warn only on
+  # evidence: depth > 0 (someone is queued right now) or p90 at/over the floor (it keeps happening).
+  function Test-DoctorLandWait {
+    if ($env:AGENTQ_DOCTOR_NO_QUEUE -eq '1') { Add-DoctorSummary 'land-wait' 'skipped (AGENTQ_DOCTOR_NO_QUEUE=1)'; return }
+    $cfg = Get-Config
+    $floor = if ($cfg.ContainsKey('doctorLandWaitP90Min')) { [double]$cfg['doctorLandWaitP90Min'] } else { 5.0 }
+    $tool = Join-Path $PSScriptRoot 'agentq.ps1'
+    if (-not [IO.File]::Exists($tool)) { Add-DoctorSummary 'land-wait' "skipped: $tool not found"; return }
+    $lines = @()
+    try { $lines = @(& $tool status -All 2>&1 | ForEach-Object { "$_" }) } catch { Add-DoctorSummary 'land-wait' "skipped: agentq status failed ($($_.Exception.Message))"; return }
+    $rows = 0; $over = 0
+    foreach ($l in $lines) {
+      $m = [regex]::Match($l, 'LAND ETA land:(\S+?):\s+depth\s+(\d+)\s*\((\d+) waiting\);\s*holder\s+[\d.]+m in;\s*hold p50\s+([\d.]+) / p90\s+([\d.]+)')
+      if (-not $m.Success) { continue }
+      $rows++
+      $repo = $m.Groups[1].Value; $depth = [int]$m.Groups[2].Value; $waiting = [int]$m.Groups[3].Value; $p90 = [double]$m.Groups[5].Value
+      if ($depth -le 0 -and $p90 -lt $floor) { continue }
+      $over++
+      Add-DoctorRow 'land-wait' 'warn' "land:$repo" "depth $depth ($waiting waiting), hold p90 $p90 m (floor $floor m) - a job is queued behind the $repo land" "start from agentq-profile (it prints per-repo sharing + hold); give $repo its own pregate slot (config pregateSlots) or workspace, or raise landBatchMax"
+    }
+    Add-DoctorSummary 'land-wait' "$rows repo(s) report a land queue; $over over the wall (depth > 0, or p90 >= $floor m)"
+  }
+
 # ---- report -----------------------------------------------------------------------------------
 function Format-DoctorText($row) { if ($row.subject) { "$($row.subject): $($row.detail)" } else { "$($row.detail)" } }
 function Write-DoctorReport([object[]]$rows, [string[]]$order, [string]$header, [int]$fails, [int]$warns, [bool]$quiet = $false) {
@@ -964,6 +1026,8 @@ function Invoke-Doctor {
     'git-autosync'        = { Test-DoctorGitAutosync }
     'daemons'             = { Test-DoctorDaemons }
     'cloud-lanes'         = { Test-DoctorCloudLanes $scope }
+    'cloud-live'          = { Test-DoctorCloudLive }
+    'land-wait'           = { Test-DoctorLandWait }
     'prewarm'             = { Test-DoctorPrewarm }
     'chat-hint'           = { Test-DoctorChatHint }
   }
