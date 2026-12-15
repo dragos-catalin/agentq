@@ -27,3 +27,28 @@ export function isAbandonedSpec(raw) {
         return false;
     }
 }
+
+/**
+ * True when the client CANCELLED this job after it was queued or after it was claimed (2026-12-15).
+ *
+ * Why a second marker rather than reusing `abandonedAt`: the two mean different things and travel
+ * different paths. `abandonedAt` is written INTO the spec, so it only exists while the spec does - and
+ * the runner deletes the spec the instant it claims it, which is exactly when a cancellable job is most
+ * expensive. A cancel therefore lives in its OWN object, `jobs/<id>/cancel`, which the runner can read
+ * both before claiming (a queued job) and while the job runs (kill the process tree).
+ *
+ * Measured 2026-12-15: `jobs.ps1 kill` stopped only the LOCAL waiter; the remote run kept holding the
+ * workspace for another 25 min and the next land queued behind it. A local kill that leaves the work
+ * running is not a kill.
+ *
+ * The body is best-effort: ANY object at that key means "stop", because the only thing that reads it is
+ * a process about to be terminated, and the client has already recorded why.
+ *
+ * @param {unknown} raw the `jobs/<id>/cancel` object's body, or null when it does not exist
+ * @returns {boolean}
+ */
+export function isCancelledJob(raw) {
+    if (raw === null || raw === undefined) return false;
+    const s = raw.toString().trim();
+    return s.length > 0;
+}
