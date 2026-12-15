@@ -1,6 +1,6 @@
 {
   "taskSlotsPerRepo": 12,
-  "taskSlotsMachine": 32,
+  "taskSlotsMachine": 48,
   "taskSlotsMachineFloor": 10,
   "releaseSlots": {
     "codai": 2
@@ -85,7 +85,7 @@
   "leaseScratchIdleMin": 15,
   "scratchSlots": 12,
   "scratchSlotsMax": 16,
-  "pregateSlots": 1,
+  "pregateSlots": { "codai": 3, "brivio": 6 },
   "scratchMinFreeGB": 25,
   "holdDefaultMin": 180,
   "unleasedRemoveIdleHours": 168,
@@ -108,7 +108,7 @@
     "minFreeCommitGB": 12,
     "everySec": 15
   },
-  "gateMachineCap": 3,
+  "gateMachineCap": 8,
   "quickBurst": 2,
   "agingMin": 5,
   "idleYieldMin": 5,
@@ -251,7 +251,9 @@
   "landPregate": true,
   "landPregateFromMain": true,
   "landPregateRounds": 2,
-  "landPregateScratchWaitMin": 5,
+  "landPregateScratchWaitMin": 25,
+  "landTicketExempt": true,
+  "landWaitShareMin": 10,
   "landGateRunsMax": 4,
   "landCapacity": 1,
   "landMergeWaitMin": 90,
