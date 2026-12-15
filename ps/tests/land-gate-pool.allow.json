@@ -2,8 +2,10 @@
   "v": 1,
   "_why": "landGate.<repo> entries that are NOT recognisably pool-delegating and are NOT a regression, each with a one-line reason. Read by ps/tests/test-land-gate-pool.ps1. Add a line only when the gate genuinely cannot name a wrapper under ps/devcloud/, scripts/devcloud/, infra/devcloud/ or tool/*cloud*, and say why - an allow-listed local gate is a local gate that runs on this workstation.",
   "allow": {
+    "standard": "the gate is three cheap Node checks in the standard repo itself (node bin/codwen.mjs validate + check + npm test); MEASURED 2026-12-15: validate 1.9 s, check 2.8 s on this workstation. There is no devcloud wrapper to name and nothing worth a pool round-trip",
+    "watch-faces": "the catalog test suite lives in the watch-faces repo (tools/land-gate.ps1) and there is no devcloud wrapper to name. It is the expensive one: the FULL form is a ~20-min Gradle catalog suite (no Android SDK, no APK), so a land should scope it with -Changed or -Face; the face-building tools/gate.ps1 stays the release check",
     "codai": "pool-delegating, but the wrapper is scripts/ops/cloud-land-gate.ps1 - outside the four recognised directories",
-    "agentq": "LOCAL until ws-agentq exists; the pool gate is staged at ps/devcloud/gate.ps1 and run-all took 2160 s here on 2026-11-25",
+    "agentq": "kept for the record only: ps/devcloud/gate.ps1 is pool-delegating, and since 2026-12-15 cloudWorkspaces.agentq names two live lanes (agentq-lx n4d-highcpu-64, agentq-win c4d-standard-16). Before that ws-agentq was the only lane and run-all took 2160 s on this workstation",
     "frontiers-index": "one shared registry gate for the fifteen frontiers repos (E:\\gh\\frontiers\\frontiers-index\\scripts\\land-gate.ps1); it is not under a devcloud directory",
     "frontier-kit": "shares the frontiers registry gate (E:\\gh\\frontiers\\frontiers-index\\scripts\\land-gate.ps1)",
     "arc-prize-2027": "shares the frontiers registry gate (E:\\gh\\frontiers\\frontiers-index\\scripts\\land-gate.ps1)",

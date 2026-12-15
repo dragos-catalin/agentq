@@ -60,6 +60,26 @@ $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.nam
 # Single source of truth for "this block is HARD" (no agent override). Deny-Exit and the blocked-
 # rules loop both read it; keeping one copy means a mutation to the list cannot desync the two.
 $script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete|Deleting a live codai1 production GPU node'
+# ---- path separators are PLATFORM-specific --------------------------------------------------------
+# Every rule in this file compares PATHS, and each comparison normalised with a hard-coded
+# `.Replace('/', '\')`. On a Unix host that turns `/work/agentq` into `\work\agentq`, so every Test-Path
+# and every segment match against it fails and the rule SILENTLY never fires - measured 2026-12-15 on a
+# Linux workspace: `guard format` reported `block=False` for 27 denying cases (and its refusal text showed
+# the mock repo as `\tmp\gf-...\cfgless`) while the same payload denied correctly on Windows. Normalise to
+# the HOST separator instead. AltDirectorySeparatorChar is '/' on every platform and equals
+# DirectorySeparatorChar on Unix, so the Replace below is the identity there and unchanged on Windows.
+$script:SepChar = [string][IO.Path]::DirectorySeparatorChar
+function Get-GuardNativePath([string]$p) {
+  if (-not $p) { return $p }
+  $t = ([string]$p).Trim()
+  if ($t -match '^(?i)file:') {
+    # `file:///C:/x` -> `C:/x` and `file:///work/x` -> `/work/x`: drop the scheme and the authority
+    # slashes, but KEEP the one that belongs to the path.
+    $t = $t -replace '^(?i)file:[\\/]{2}', ''
+    $t = $t -replace '^[\\/](?=[A-Za-z]:[\\/])', ''
+  }
+  $t.Replace([IO.Path]::AltDirectorySeparatorChar, [IO.Path]::DirectorySeparatorChar)
+}
 # VS Code reports an exit-2 hook as "NonBlockingError" and RUNS the tool (verified 2026-09-27:
 # 21 real blocks executed; a harmless probe string with a destructive pattern ran twice). It only
 # honours a JSON PreToolUse decision on stdout with EXIT 0. So every block goes through Deny-Exit:
@@ -298,12 +318,13 @@ foreach ($container in $payload.tool_input, $payload.toolInput) {
     foreach ($m in [regex]::Matches("$($container.input)", '\*\*\* (?:Update|Add|Delete) File: ([^\r\n]+)')) { $touchText += " $($m.Groups[1].Value.Trim())" }
   }
 }
-$touchNorm = $touchText.Replace('/', '\')
-# A literal \.wt\ segment (the default root, as before) OR the configured slot root (CODAI_WT_ROOT):
-# with a root not named ".wt" nothing matched, so neither the heartbeat nor the chat binding ran.
-# For the default root both tests select exactly the same calls.
-$wtRootN = $script:WtRootG.Replace('/', '\').TrimEnd('\') + '\'
-$touchesWt = (($touchNorm -match '(?i)\\\.wt\\') -or ($touchNorm.IndexOf($wtRootN, [StringComparison]::OrdinalIgnoreCase) -ge 0)) -and (Test-Path $script:LeaseRootG)
+$touchNorm = Get-GuardNativePath $touchText
+# A literal <sep>.wt<sep> segment (the default root, as before) OR the configured slot root
+# (CODAI_WT_ROOT): with a root not named ".wt" nothing matched, so neither the heartbeat nor the chat
+# binding ran. For the default root both tests select exactly the same calls. The segment test accepts
+# EITHER separator, because a target may legitimately be written with forward slashes on Windows too.
+$wtRootN = (Get-GuardNativePath $script:WtRootG).TrimEnd($script:SepChar) + $script:SepChar
+$touchesWt = (($touchNorm -match '(?i)[\\/]\.wt[\\/]') -or ($touchNorm.IndexOf($wtRootN, [StringComparison]::OrdinalIgnoreCase) -ge 0)) -and (Test-Path $script:LeaseRootG)
 
 # The chat (not a shell) is what works in a slot. A chat that WORKS in a leased slot - an edit inside
 # it, or a command that names it - is bound to that lease: <coord>/chats/<chat>.json lists the leases,
@@ -495,9 +516,9 @@ function Test-GuardSharedClone([string]$repoTop) {
 # LINKED worktree (a leased slot) looks like, so slots resolve to nothing and stay writable; the slots
 # root itself (`.wt`) is refused explicitly.
 function Resolve-GuardRepoPath([string]$file, [string]$root) {
-  $p = "$file".Replace('/', '\') -replace '^(?i)file:\\+', ''
-  $rootN = "$root".TrimEnd('\')
-  if (-not $p.StartsWith($rootN + '\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $p = Get-GuardNativePath "$file"
+    $rootN = (Get-GuardNativePath "$root").TrimEnd($script:SepChar)
+    if (-not $p.StartsWith($rootN + $script:SepChar, [StringComparison]::OrdinalIgnoreCase)) { return $null }
   $dir = Split-Path -Parent $p
   while ($dir -and $dir.Length -gt $rootN.Length) {
     $name = Split-Path -Leaf $dir
@@ -660,13 +681,26 @@ if (-not $isEditTool -and $cmd -and $cmd -match '(?i)(^|[;&|]\s*)git\s+(?:-[^;&|
   }
   if (-not $targetA -and $payload.cwd) { $targetA = "$($payload.cwd)" }
   if ($targetA) {
-    $tnA = $targetA.Replace('/', '\') -replace '^(?i)file:\\+', ''
+    $tnA = Get-GuardNativePath $targetA
     $scA = Get-GuardSharedClone $tnA
     if ($scA) {
-      $script:SharedWarn = "WARNING (shared clone): a git commit run in $($scA.top) (the SHARED clone of $($scA.repo)). A raw commit here becomes an UNPUSHED commit, and git-autosync cannot fast-forward the clone while one exists - it refuses (2026-11-22: 5f3f1a3b did exactly this to codai). Commit from a leased slot, or publish the paths: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" publish -Paths a,b -Message `"type(scope): msg`" -Purpose `"why`" [-Onto main]. Deliberate one-off: set AGENTQ_SHARED_CLONE_COMMIT_OK=1 (journaled)."
-      [Console]::Error.WriteLine($script:SharedWarn)
+      [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004, sharedCloneMode=refuse): a raw 'git commit' run in $($scA.top) (the SHARED clone of $($scA.repo)). A raw commit here becomes an UNPUSHED commit and git-autosync cannot fast-forward the clone while one exists (2026-11-22: 5f3f1a3b did exactly this to codai). Work in a leased slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>]; or publish the paths: agentq publish -Paths a,b -Message `"type(scope): msg`" -Purpose `"why`" [-Onto main].")
+      Deny-Exit -HardBlock -HardBlockNote 'a raw git commit in a refuse shared clone; lease a slot or use agentq publish'
     }
   }
+}
+
+# ---- Rule A3: an AGENT must not use the shared-clone write escape (2026-12-15, owner) ---------
+# CODAI_SHARED_CLONE_WRITE_OK / AGENTQ_SHARED_CLONE_COMMIT_OK are the OWNER's manual one-off escapes
+# (the owner never runs through this guard). An agent SETTING them from a tool call is bypassing
+# ADR 0004 - the exact shared-clone drift this guard stops. Deny only a WRITE form (assignment,
+# setx, SetEnvironmentVariable): merely NAMING the variable - e.g. in a message that explains the
+# rule - must not be blocked (a mention is not an escape).
+$escapeName = '(CODAI_SHARED_CLONE_WRITE_OK|AGENTQ_SHARED_CLONE_COMMIT_OK)'
+$escapeWrite = "(?i)(\`$(env:)?$escapeName\s*=|setx\s+['""]?$escapeName|SetEnvironmentVariable\(\s*['""]?$escapeName)"
+if (-not $isEditTool -and $cmd -and $cmd -match $escapeWrite) {
+  [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004): an agent must NOT set CODAI_SHARED_CLONE_WRITE_OK / AGENTQ_SHARED_CLONE_COMMIT_OK - that is the OWNER's manual one-off escape, and using it from a tool call is the shared-clone drift this guard exists to stop. Do the work in a leased slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>], commit + push there, then unlease.")
+  Deny-Exit -HardBlock -HardBlockNote 'the shared-clone write/commit escape is owner-only; lease a slot'
 }
 
 # ---- ADR 0001: slot leases (E:\gh\.wt\<repo>\<slot>) --------------------------------------
@@ -685,15 +719,15 @@ if ($touchesWt) {
     if ($isDelete -and -not $viaTool) {
       # Judge each statement on its own: `rmdir /s X; Get-ChildItem E:\gh\.wt` must not read as
       # "recursive delete of E:\gh\.wt" (false positive hit live 2026-10-06).
-      $segs = @($cmd.Replace('/', '\') -split '\s*(?:;|&&|\|\||\r?\n)\s*' | Where-Object { $_ -match '(?i)\b(Remove-Item|rm|rmdir|rd|del|ri|erase)\b|worktree\s+(remove|move|prune)|Directory\.Delete|rmSync|rimraf' })
+      $segs = @((Get-GuardNativePath $cmd) -split '\s*(?:;|&&|\|\||\r?\n)\s*' | Where-Object { $_ -match '(?i)\b(Remove-Item|rm|rmdir|rd|del|ri|erase)\b|worktree\s+(remove|move|prune)|Directory\.Delete|rmSync|rimraf' })
       foreach ($l in $gl) {
         $lp = $l.path
         $parent = Split-Path -Parent $lp
         $hitsSlot = $false; $hitsParent = $false
         foreach ($sg in $segs) {
           # Only the slot ROOT (or a parent) - the holder must still be able to delete files inside it.
-          if ($sg -match ('(?i)' + [regex]::Escape($lp) + '\\?([''"\s]|$)')) { $hitsSlot = $true }
-          if (($sg -match ('(?i)' + [regex]::Escape($parent) + '\\?([''"\s]|$)') -or $sg -match ('(?i)' + [regex]::Escape($script:WtRootG) + '\\?([''"\s]|$)')) -and $sg -match '(?i)(-Recurse|-r\b|/s\b|-rf?\b|recursive)') { $hitsParent = $true }
+          if ($sg -match ('(?i)' + [regex]::Escape($lp) + '[\\/]?([''"\s]|$)')) { $hitsSlot = $true }
+          if (($sg -match ('(?i)' + [regex]::Escape($parent) + '[\\/]?([''"\s]|$)') -or $sg -match ('(?i)' + [regex]::Escape((Get-GuardNativePath $script:WtRootG)) + '[\\/]?([''"\s]|$)')) -and $sg -match '(?i)(-Recurse|-r\b|/s\b|-rf?\b|recursive)') { $hitsParent = $true }
         }
         if ($hitsSlot -or $hitsParent) {
           [Console]::Error.WriteLine("BLOCKED by guard (ADR 0001): '$lp' is a LEASED worktree slot - held by $($l.who). Deleting it destroys another agent's live work (incident 2026-10-06: a cleanup removed a live worktree and a deploy slot mid-release).")
@@ -858,7 +892,7 @@ if ((Test-Path $markDir) -and $cmd -notmatch 'agentq\.ps1') {
     $repoName = $null
     try {
       $cd = git rev-parse --path-format=absolute --git-common-dir 2>$null
-      if ($LASTEXITCODE -eq 0 -and $cd) { $repoName = (Split-Path -Leaf (Split-Path -Parent $cd.Replace('/', '\'))).ToLowerInvariant() }
+      if ($LASTEXITCODE -eq 0 -and $cd) { $repoName = (Split-Path -Leaf (Split-Path -Parent (Get-GuardNativePath "$cd"))).ToLowerInvariant() }
     } catch { }
     foreach ($m in $marks) {
       $r = "$($m.resource)"
@@ -971,7 +1005,7 @@ if ($isBuild -and -not $viaWrapper) {
   $lock = Join-Path (Get-Location) '.copilot-tmp\build.lock'
   try {
     $top = git rev-parse --show-toplevel 2>$null
-    if ($LASTEXITCODE -eq 0 -and $top) { $lock = Join-Path $top.Replace('/', '\') '.copilot-tmp\build.lock' }
+    if ($LASTEXITCODE -eq 0 -and $top) { $lock = [IO.Path]::Combine((Get-GuardNativePath "$top"), '.copilot-tmp', 'build.lock') }
   } catch { }
 
   $busy = $false
@@ -1102,7 +1136,7 @@ if ($fmtTool -and $fmtWrites) {
   $fmtRepo = $null
   try {
     $top = @(& git -C $fmtCwd rev-parse --show-toplevel 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $top.Count -and "$($top[0])".Trim()) { $fmtRepo = "$($top[0])".Trim().Replace('/', '\') }
+    if ($LASTEXITCODE -eq 0 -and $top.Count -and "$($top[0])".Trim()) { $fmtRepo = Get-GuardNativePath ("$($top[0])".Trim()) }
   } catch { }
   if ($fmtRepo) {
     # The repo's own formatter entry point. Two uses: it names the real tool when the command is
