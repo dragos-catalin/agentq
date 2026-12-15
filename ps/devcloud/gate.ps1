@@ -61,6 +61,12 @@
   (1035.7 s vs 1049.2 s, i.e. inside the noise - a `-Parallel 8` "hang" was a misread of the serial
   `install` barrier's legitimate silence). Exposed so a future change is measurable, not assumed.
 
+.PARAMETER SuiteTimeoutMin
+  Kill a single suite (whole process tree) after n minutes and count it as failed. Default 25, applied on
+  the `-LocalOnly` half only - the pool half has passed `-TimeoutMin 20` since 2026-11-27 for the same
+  reason. It exists so a WEDGED suite cannot hold `land:<repo>` (cap 1) forever and stall the repo's whole
+  land queue; the failure is reported WITH the suite's log, so the bound never hides what went wrong.
+
 .PARAMETER Repo
   Repository to bundle. Default: this script's own repo (resolved through git, so a leased worktree
   slot resolves to the repo agentq knows about).
@@ -98,6 +104,7 @@ param(
     [string]$Workspace = 'agentq',
     [int]$TimeoutMin = 90,
     [int]$PoolParallel = 4,
+    [int]$SuiteTimeoutMin = 25,
     [string]$Repo,
     [string]$Purpose,
     [switch]$LocalOnly,
@@ -170,6 +177,86 @@ if (-not $gateList.Count) {
     exit 1
 }
 
+# --- (i-b) a lane that cannot RUN is not a lane ---------------------------------------------------
+# `-Workspace` defaults to a HARD-CODED 'agentq' and is passed on as `-Ws`, so this gate never consulted
+# `cloudWorkspaces`: a dead ws-agentq failed EVERY agentq land (measured 2026-12-15), i.e. the single
+# machine that gates this repo was a single point of failure while healthy lanes sat idle. Two checks,
+# cheapest first:
+#   1. the `cloud-down` breaker (a LOCAL file): skip a candidate it has parked;
+#   2. the runner HEARTBEAT (`ws/<ws>/heartbeat` in the job bucket): a workspace can be RUNNING with a
+#      DEAD runner. ws-agentq's heartbeat froze at the second a job was claimed, survived a reset AND a
+#      full stop/start, and its ssh timed out - yet a submit to it still succeeds, nothing ever claims the
+#      job, and the land dies on an abort that reads exactly like a mid-run wedge.
+# A lane is live when its heartbeat is younger than $LaneHeartbeatMaxSec. If NONE is live, run the SAME
+# suite list on THIS host through the -LocalOnly path: the same gate, on the machine the gate was
+# originally moved off, chosen only because there is nowhere else to run it. A land that never completes is
+# worse than a gate that runs on the workstation. Self-healing: a live lane resumes the pooled path with no
+# further change. An explicitly named -Workspace is honoured unless it has no live runner either.
+$LaneHeartbeatMaxSec = 240
+# An IDLE workspace self-suspends (the runner suspends the VM after IdleMin), so by the time a land
+# arrives its heartbeat is stale by design - it is not dead, it is asleep. Rejecting it and falling back
+# to the workstation is what made every agentq land a 36-91 min local run (measured 2026-12-15: the gate
+# sat at 5458 s on this box while ws-agentq-lx was SUSPENDED and could have woken in ~60 s). So a stale
+# candidate is WOKEN first (`agentq-cloud -Prewake` is a no-op on a RUNNING VM and resumes a suspended
+# one) and only a lane that fails to reach RUNNING is skipped.
+$LaneWakeWaitSec = 300
+$JobBucket = 'dragos-devcloud-devcloud-jobs'
+$cands = @()
+if ($PSBoundParameters.ContainsKey('Workspace') -and $Workspace) { $cands = @($Workspace) }
+else {
+  $cw = if ($cfg -is [Collections.IDictionary] -and $cfg.ContainsKey('cloudWorkspaces')) { $cfg['cloudWorkspaces'] } else { $null }
+  if ($cw -is [Collections.IDictionary] -and $cw.ContainsKey($RepoKey)) { $cands = @($cw[$RepoKey] | Where-Object { $_ }) }
+}
+if (-not $cands.Count) { $cands = @($Workspace) }
+$downDir = Join-Path (Join-Path $env:USERPROFILE '.codai\coord') 'cloud-down'
+$live = @()
+$asleep = @()
+# -LocalOnly (the DESIGNED mode for THIS repo - see the .PARAMETER note): the lane choice is irrelevant,
+# so do NOT probe heartbeats and do NOT wake a VM for a gate that will never be submitted. Measured
+# 2026-12-15: the land woke ws-agentq-lx (~60 s) and then printed `-LocalOnly` anyway.
+foreach ($w in $(if ($LocalOnly) { @() } else { $cands })) {
+  $parked = $false
+  $f = Join-Path $downDir "$w.json"
+  if (Test-Path -LiteralPath $f) {
+    try {
+      $d = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+      $u = if ($d.until -is [datetime]) { $d.until } else { [DateTime]::Parse("$($d.until)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+      $parked = ($u.ToUniversalTime() -gt [DateTime]::UtcNow)   # expired = usable again
+    } catch { $parked = $false }                                   # unreadable = do not block
+  }
+  $age = [int]::MaxValue
+  if (-not $parked) {
+    try {
+      $hb = (& gcloud storage cat "gs://$JobBucket/ws/$w/heartbeat" 2>$null | Out-String).Trim()
+      if ($hb -match '"at":"([^"]+)"') {
+        $a = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        $age = [int]([datetime]::UtcNow - $a).TotalSeconds
+      }
+    } catch { }
+  }
+  if ($age -lt $LaneHeartbeatMaxSec) { $live += $w; continue }
+  if (-not $parked) { $asleep += $w }
+  "AGENTQ-CLOUD-GATE: ws-$w cannot run this gate yet ($(if ($parked) { 'parked by the cloud-down breaker' } else { "no live runner: last heartbeat $([math]::Round($age / 60.0, 1)) min ago - waking it" }))."
+}
+# No live lane, but a wakeable (unparked, stale-heartbeat) one: WAKE it rather than run 90 min locally.
+if (-not $LocalOnly -and -not $live.Count) {
+  $cloud = Join-Path $PSScriptRoot '..\bin\agentq-cloud.ps1'
+  foreach ($w in $asleep) {
+    "AGENTQ-CLOUD-GATE: prewaking ws-$w (bounded $LaneWakeWaitSec s) - an idle workspace suspends itself by design."
+    & pwsh -NoProfile -File $cloud -Ws $w -Prewake -PrewakeWaitSec $LaneWakeWaitSec *> $null
+    if ($LASTEXITCODE -eq 0) { $live += $w; "AGENTQ-CLOUD-GATE: ws-$w is RUNNING - submitting the gate there."; break }
+    "AGENTQ-CLOUD-GATE: ws-$w did not reach RUNNING (agentq-cloud exit $LASTEXITCODE) - trying the next candidate."
+  }
+}
+if ($live.Count) {
+  if ($live[0] -ne $Workspace) { "AGENTQ-CLOUD-GATE: using ws-$($live[0]) instead ($($cands -join ' -> '))." }
+  $Workspace = $live[0]
+} else {
+  if ($LocalOnly) { "AGENTQ-CLOUD-GATE: -LocalOnly was asked for - no lane is probed or woken; running today's local command on $env:COMPUTERNAME." }
+  else { "AGENTQ-CLOUD-GATE: NO candidate lane has a live runner ($($cands -join ', ')) - running this gate on $env:COMPUTERNAME instead of submitting a job no runner would claim." }
+  $LocalOnly = $true
+}
+
 # --- the suite SELECTION: which of the $gateList suites did THIS change actually touch? -------------
 # Computed HERE, where the git range (origin/main...HEAD) exists - a pool checkout has no origin refs,
 # so it can only be TOLD the result. Every uncertainty falls back to the FULL list (see
@@ -216,11 +303,21 @@ if (-not $Purpose) { $Purpose = "devcloud pool land gate (gateSuites.$RepoKey - 
 if ($LocalOnly) {
     $runAll = Join-Path $repoRoot 'ps\tests\run-all.ps1'
     "AGENTQ-CLOUD-GATE: -LocalOnly - running TODAY's local command on this workstation; nothing is submitted to the pool."
-    "AGENTQ-CLOUD-GATE: & pwsh -NoProfile -File $runAll -RepoSuites -Parallel $PoolParallel"
+  # -TimeoutMin: the pool half has bounded every suite since 2026-11-27 (`pool-suites.ps1` passes
+  # `-TimeoutMin 20`) precisely so a wedged suite cannot hold a slot "until the infrastructure timeout";
+  # the LOCAL half had no bound at all, and this is the half that gates agentq (`landGate.agentq`
+  # carries -LocalOnly). A suite that wedges here therefore held `land:<repo>` (cap 1) FOREVER and every
+  # sibling land of the repo queued behind it - `run-all.ps1`'s own header records `land pregate` doing
+  # exactly that ("the gate sat on BARRIER land pregate for over an hour, the suite's fixture never
+  # finishing"). 25 min is generous on THIS box: the slowest honest suite measured 2026-12-15 under a
+  # 185-process load was `post-land hook` 332 s, then `agentq v2` 306 s and `guard forms` 272 s, so 25
+  # min is ~4.5x the worst honest case and only fires on a real wedge. A suite that hits it is reported
+  # as failed WITH its log, so the bound is a report, never a silent hold.
+  "AGENTQ-CLOUD-GATE: & pwsh -NoProfile -File $runAll -RepoSuites -Parallel $PoolParallel -TimeoutMin $SuiteTimeoutMin"
     # run-all.ps1 reads AGENTQ_TEST_SKIP (its documented -Skip override), so the same narrowing applies here.
     if ($narrow) { $env:AGENTQ_TEST_SKIP = ($selection.Skip -join ',') } else { Remove-Item Env:AGENTQ_TEST_SKIP -ErrorAction SilentlyContinue }
     if ($narrow) { "AGENTQ-CLOUD-GATE: $selectionReason (AGENTQ_TEST_SKIP=$env:AGENTQ_TEST_SKIP)" } else { "AGENTQ-CLOUD-GATE: full list - $selectionReason" }
-    & pwsh -NoProfile -File $runAll -RepoSuites -Parallel $PoolParallel
+  & pwsh -NoProfile -File $runAll -RepoSuites -Parallel $PoolParallel -TimeoutMin $SuiteTimeoutMin
     $localCode = $LASTEXITCODE
     if ($localCode -eq 0) { "AGENTQ-CLOUD-GATE: PASS (local exit 0; the pool was not used)" }
     else { "AGENTQ-CLOUD-GATE: FAILED (local exit $localCode; the pool was not used)" }
