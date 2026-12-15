@@ -72,6 +72,14 @@ $Status = $false; $Suspend = $false; $Json = $false; $Project = $null; $Zone = $
 # (workspace unavailable), the same contract the submit path already uses.
 $Prewake = $false; $PrewakeWaitSec = 300
 $StaleClaimMin = 3; $NoHeal = $false
+# -Cancel <jobid>: stop a job that is ALREADY in the pool, from the outside. The runner reads
+# `jobs/<id>/cancel` both before claiming (a queued job is retired without running) and every 5 s while a
+# job runs (its process tree is killed and a result is published, so the waiter ends at once instead of
+# timing out). This is the primitive `jobs.ps1 kill` now uses, and it is the only way to stop a run whose
+# local waiter is gone: a local kill used to leave the remote run holding the workspace for another 25 min
+# (measured 2026-12-15) because one VM runs one job at a time. Exits 0 whether or not the job was found -
+# a cancel is idempotent, and "there was nothing there" is a success.
+$Cancel = $null
 # Ship the whole history and ignore ws/<ws>/repos/<repo>.json (see WHAT TRAVELS): the manual remedy for a
 # claim that names commits the workspace no longer holds, and what the automatic retry re-invokes with.
 $FullBundle = $false
@@ -98,6 +106,7 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
     'noinstall' { $NoInstall = $true } 'status' { $Status = $true } 'suspend' { $Suspend = $true } 'json' { $Json = $true }
     'prewake' { $Prewake = $true } 'prewakewaitsec' { $PrewakeWaitSec = [int](& $val) }
     'staleclaimmin' { $StaleClaimMin = [int](& $val) } 'noheal' { $NoHeal = $true }
+    'cancel' { $Cancel = & $val }
     'wakefirsthealmin' { $WakeFirstHealMin = [double](& $val) }
     'asyncresume' { $AsyncResume = $true } 'asyncresumewaitsec' { $AsyncResumeWaitSec = [int](& $val) }
     'costeur' { $CostEur = [double](& $val) } 'idlesuspend' { $IdleSuspend = $true }
@@ -112,6 +121,25 @@ Set-StrictMode -Version 3
 # belongs to (link: AGENTQ_JOB_ID, set by job-run - see the note there). Dot-sourcing is how every
 # other job script loads it; the library defines functions only.
 . (Join-Path $PSScriptRoot 'agentq-jobs-lib.ps1')
+
+# -Cancel <jobid>: write the cancellation marker and return, before anything touches a workspace.
+# Deliberately independent of -Ws and of the registry: the marker lives at a FIXED bucket path, so a
+# caller that only has the job id (which is all `jobs.ps1 kill` reads out of a log) can stop a job it
+# cannot otherwise locate, and stopping work must never depend on resolving a machine.
+if ($Cancel) {
+  $bucket = "$CtlProject-devcloud-jobs"
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) "aq-cancel-$Cancel.json"
+  $body = @{ at = ([DateTime]::UtcNow.ToString('o')); by = "$env:COMPUTERNAME"; reason = 'agentq-cloud -Cancel' } | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($tmp, $body, (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
+  $o = & gcloud storage cp $tmp "gs://$bucket/jobs/$Cancel/cancel" --quiet 2>&1
+  $rc = $LASTEXITCODE
+  Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  if ($rc -ne 0) { [Console]::Error.WriteLine("agentq-cloud: could not cancel $Cancel ($($o -join ' '))"); exit 2 }
+  # Write-Output, not the module's Out-Line: -Cancel returns before Out-Line is defined further down the
+  # file, so calling it here threw "Out-Line is not recognized" AFTER the marker was written (measured).
+  Write-Output "cancelled $Cancel (the runner retires it if queued, or kills it if running, and publishes a result)"
+  exit 0
+}
 
 # Workspace registry: where each warm workspace lives (VM project/zone). Control plane = $CtlProject.
 # Built-ins + config `cloudRegistry` ({ "<ws>": { "project": "..", "zone": ".." } }) so a new
