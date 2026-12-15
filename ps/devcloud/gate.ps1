@@ -170,6 +170,36 @@ if (-not $gateList.Count) {
     exit 1
 }
 
+# --- (i-b) a workspace the cloud-down breaker has PARKED is not a workspace ------------------------
+# `-Workspace` defaults to a HARD-CODED 'agentq', and it is passed on as `-Ws $Workspace`, so this gate
+# never consults `cloudWorkspaces` - which means a wedged ws-agentq fails EVERY agentq land, and the one
+# machine that gates the whole repo becomes a single point of failure. Measured 2026-12-15: the runner's
+# heartbeat froze at claim time, `gcloud compute ssh ws-agentq` timed out, and three consecutive lands
+# died on it while a healthy ws-codai sat idle. So: when the caller did not name a workspace, pick the
+# first candidate of `cloudWorkspaces.<repo>` that the breaker has NOT parked, i.e. the same rule
+# Resolve-WorkspaceForLane applies to every other lane. An explicit -Workspace is always honoured.
+if (-not $PSBoundParameters.ContainsKey('Workspace')) {
+  $cands = @()
+  $cw = if ($cfg -is [Collections.IDictionary] -and $cfg.ContainsKey('cloudWorkspaces')) { $cfg['cloudWorkspaces'] } else { $null }
+  if ($cw -is [Collections.IDictionary] -and $cw.ContainsKey($RepoKey)) { $cands = @($cw[$RepoKey] | Where-Object { $_ }) }
+  if ($cands.Count -gt 1) {
+    $downDir = Join-Path (Join-Path $env:USERPROFILE '.codai\coord') 'cloud-down'
+    $live = @($cands | Where-Object {
+        $f = Join-Path $downDir "$_.json"
+        if (-not (Test-Path -LiteralPath $f)) { return $true }
+        try {
+          $d = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+          $u = if ($d.until -is [datetime]) { $d.until } else { [DateTime]::Parse("$($d.until)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+          return ($u.ToUniversalTime() -le [DateTime]::UtcNow)   # expired = usable again
+        } catch { return $true }                                     # unreadable = do not block
+      })
+    if ($live.Count -and $live[0] -ne $Workspace) {
+      "AGENTQ-CLOUD-GATE: ws-$Workspace is parked by the cloud-down breaker - using ws-$($live[0]) instead ($($cands -join ' -> '))."
+      $Workspace = $live[0]
+    }
+  }
+}
+
 # --- the suite SELECTION: which of the $gateList suites did THIS change actually touch? -------------
 # Computed HERE, where the git range (origin/main...HEAD) exists - a pool checkout has no origin refs,
 # so it can only be TOLD the result. Every uncertainty falls back to the FULL list (see
