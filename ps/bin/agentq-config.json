@@ -1,6 +1,6 @@
 {
   "taskSlotsPerRepo": 12,
-  "taskSlotsMachine": 32,
+  "taskSlotsMachine": 48,
   "taskSlotsMachineFloor": 10,
   "releaseSlots": {
     "codai": 2
@@ -85,18 +85,15 @@
   "leaseScratchIdleMin": 15,
   "scratchSlots": 12,
   "scratchSlotsMax": 16,
-  "pregateSlots": 1,
+  "pregateSlots": { "codai": 3, "brivio": 6 },
   "scratchMinFreeGB": 25,
   "holdDefaultMin": 180,
   "unleasedRemoveIdleHours": 168,
   "minFreeCommitGB": 12,
   "minFreeGB": 12,
   "_why_memoryFloorGB": "ADR 0014 D3, 2026-11-28: the conservative floor is 12 GB (commit headroom, not free RAM, is what produced 'memory allocation failed' - see Test-FreeRam). Every floor now reads 12: minFreeGB (the QUEUE gate, read by Get-MinFreeGB since 2026-11-28 - it used to be a bare code literal `$MinFreeGB = 6` no key could reach, so `agentq doctor`'s machine-memory row printed 6/12 for one concept), minFreeCommitGB (commit guard) and machineCapAdaptive.minFreeRamGB/minFreeCommitGB (adaptive cap). The burst gate is that same queue number x2, deliberately, so it is 24 and is NOT a separate key. -MinFreeGB still wins for one invocation (docs/agent-contract.md 3).",
-  "landBatch": {
-    "codai": true,
-    "brivio": true,
-    "agentq": true
-  },
+  "landBatch": true,
+  "landBatchMax": 4,
   "poolParallel": 4,
   "machineCap": 2,
   "machineCapAdaptive": {
@@ -108,7 +105,7 @@
     "minFreeCommitGB": 12,
     "everySec": 15
   },
-  "gateMachineCap": 3,
+  "gateMachineCap": 8,
   "quickBurst": 2,
   "agingMin": 5,
   "idleYieldMin": 5,
@@ -204,9 +201,11 @@
       "trackers",
       "git net timeout",
       "gate suites exist",
-      "install drift"
+      "install drift",
+      "profiler regression"
     ]
   },
+  "agentqCloudStallAbortSec": 2400,
   "sharedCloneMode": "warn",
   "sharedCloneModeRepos": {
     "codai": "refuse",
@@ -251,7 +250,9 @@
   "landPregate": true,
   "landPregateFromMain": true,
   "landPregateRounds": 2,
-  "landPregateScratchWaitMin": 5,
+  "landPregateScratchWaitMin": 25,
+  "landTicketExempt": true,
+  "landWaitShareMin": 10,
   "landGateRunsMax": 4,
   "landCapacity": 1,
   "landMergeWaitMin": 90,
@@ -271,15 +272,15 @@
     "brivio": "brivio",
     "caelia-android": "caelia-android",
     "caelia": "caelia",
-    "agentq": "agentq",
+    "agentq": ["agentq", "codai"],
     "vitals": ["vitals-win", "vitals-win-2"],
     "watch-faces": "watch-faces",
-    "money": "codai",
-    "titi": "codai",
-    "metu": "codai",
-    "mmo": "codai",
+    "money": ["money", "codai"],
+    "titi": ["titi", "codai"],
+    "metu": ["metu", "codai"],
+    "mmo": ["mmo", "codai"],
     "dashy": "codai",
-    "notai": "codai",
+    "notai": ["notai", "codai"],
     "freimi": "codai",
     "frontier-kit": "frontiers",
     "frontiers-index": "frontiers",
@@ -306,6 +307,27 @@
       "project": "codai-training",
       "zone": "europe-west4-a"
     },
+    "money": {
+      "project": "codai-training",
+      "zone": "europe-west4-a"
+    },
+    "metu": {
+      "project": "codai-training",
+      "zone": "europe-west4-a"
+    },
+    "mmo": {
+      "project": "codai-training",
+      "zone": "europe-west4-a"
+    },
+    "titi": {
+      "project": "codai-training",
+      "zone": "europe-west4-a"
+    },
+    "notai": {
+      "project": "codai-training",
+      "zone": "europe-west4-a"
+    },
+
     "caelia": {
       "project": "codai-training",
       "zone": "europe-west4-a"
