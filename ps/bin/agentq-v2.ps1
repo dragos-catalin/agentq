@@ -205,7 +205,8 @@ function Show-Scale {
   Write-Output ''
   Write-Output '  A per-repo N/N is the LANES, not the machine: build:<repo> tickets are per repo and'
   Write-Output '  independent, so a busy repo never blocks another. The shared machine-wide tickets are'
-  Write-Output '  build:machine (max 2) and gate:machine (max 3, taken by heavy gate/verify runs).'
+  $gateCapNow = if ((Get-Config).ContainsKey('gateMachineCap')) { (Get-Config)['gateMachineCap'] } else { 3 }
+  Write-Output "  build:machine (max 2) and gate:machine (max $gateCapNow, taken by heavy gate/verify runs)."
   Write-Output '  Elastic by design - a scratch slot rides on free room; a refused slot now reports the'
   Write-Output '  measured offer and room instead of a bare "it is still held".'
 }
