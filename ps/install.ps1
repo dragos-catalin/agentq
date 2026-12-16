@@ -123,6 +123,11 @@ $map = [ordered]@{
   # 2026-11-27: the stale-base land guard - a merge resolution that reverts origin content with no
   # conflict. Registered in run-all.ps1 in the same slice; 'install wiring' pins the two together.
   'tests\test-land-stale-base.ps1' = 'bin\test-land-stale-base.ps1'
+  # 2026-12-16: the land revert guard's suite (a rebase resolution that DELETES lines main gained is refused
+  # before the gate, not after the push). Declared in gateSuites/repo-suites/run-all.ps1 in the same slice -
+  # and the map was missed first, so 'install wiring' went red with exactly this name, for every land, until
+  # the pair existed. This is the third time the map and the registry drifted apart; keep them in one slice.
+  'tests\test-land-revert-guard.ps1' = 'bin\test-land-revert-guard.ps1'
   # ADR 0008 (2026-11-11): post-land hook (agentq-v2.ps1 runs the landed tree's scripts/post-land.ps1 after the push)
   'tests\test-post-land.ps1' = 'bin\test-post-land.ps1'
   # 2026-11-28: the wall-clock bound on a network git verb (Invoke-GitNet / Invoke-GitBounded). A wedged
