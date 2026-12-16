@@ -85,6 +85,51 @@ $resAt = if ($finAt -ge 0) { $raw.IndexOf('if ($prevWhere) { $env:AGENTQ_WHERE =
 Check 'Invoke-GateRun restores the caller env in a finally block' ($setAt -ge 0 -and $finAt -gt $setAt -and $resAt -gt $finAt -and ($resAt - $finAt) -lt 1200)
 Check 'the gate placement is read from $Gate, not a hard-coded value' ($raw -match 'Get-GateRunWhere \$Gate')
 
+# 5. ps/devcloud/gate.ps1 - two ORDERING contracts on the -LocalOnly path (2026-12-16). Both are
+#    regressions an agent pays for in wall-clock minutes, and both are invisible in the source unless the
+#    ORDER is pinned:
+#      (a) a repo whose configured gate carries -LocalOnly must not probe or wake a lane. The probe is a
+#          `gcloud storage cat` per candidate plus, for a stale one, a Prewake bounded by 300 s; it used to
+#          run BEFORE the -LocalOnly short-circuit, so a land spent ~60 s waking ws-agentq-lx and then
+#          printed "-LocalOnly ... nothing is submitted to the pool".
+#      (b) -DryRun must be honoured BEFORE the suites start on this path. The dry-run exit lived at the END
+#          of the script (in the pool-argv block), which the -LocalOnly path never reaches, so a caller
+#          asking "print the plan, submit nothing" had the WHOLE gate started: measured, 28 suites began.
+#          Fixed and measured live: 1 s, 0 suites.
+$gw = Join-Path (Split-Path -Parent $PSScriptRoot) 'devcloud\gate.ps1'
+Check 'ps/devcloud/gate.ps1 is present' (Test-Path -LiteralPath $gw) $gw
+if (Test-Path -LiteralPath $gw) {
+  $g = Get-Content -LiteralPath $gw -Raw
+  $guardAt = $g.IndexOf("configured gate is -LocalOnly")
+ $probeAt = $g.IndexOf('foreach ($w in $(if ($LocalOnly) { @() } else { $cands }))')
+  Check 'the config-derived -LocalOnly guard exists' ($guardAt -ge 0)
+  Check 'ORDER: the -LocalOnly guard sits BEFORE the lane-probe loop' ($guardAt -ge 0 -and $probeAt -gt $guardAt) "guard=$guardAt probe=$probeAt"
+  $dryAt = $g.IndexOf('printing the plan only; no suite is started')
+  $runAt = $g.IndexOf('& pwsh -NoProfile -File $runAll -RepoSuites')
+  Check '-DryRun is handled on the -LocalOnly path' ($dryAt -ge 0)
+  Check 'ORDER: the -DryRun exit sits BEFORE the local suite run' ($dryAt -ge 0 -and $runAt -gt $dryAt) "dry=$dryAt run=$runAt"
+}
+
+# 6. A RUNNING GATE MUST NOT BE READ AS A WEDGED HOLDER (2026-12-16). This one cost a whole land: the gate
+#    journals NOTHING on land:<repo> while it works (its suite lines go to the slot's build log) and agentq's
+#    own gate takes 22-26 min (a full-list run, over 45), so the stall reaper saw "no step event for 30 min"
+#    AND a quiet CPU sample - a gate is I/O bound, so a 12 s CPU delta says nothing - broke the ticket and
+#    the land's tree died with it. Three things make that impossible now, and each is pinned here:
+#      (a) Invoke-GateRun DECLARES the gate in flight, with a bounded `until`;
+#      (b) the declaration is honoured by the reaper BEFORE the CPU sample (the CPU check cannot judge a
+#          gate, so the declared window - not the sample - must be what bounds the exemption);
+#      (c) the window EXPIRES (`until` in the FUTURE decides it), so a crashed gate cannot hide for ever.
+$fnDecl = [regex]::Match($raw, '(?ms)^function Test-GateDeclaredActive\(.*?^\}')
+Check 'Test-GateDeclaredActive exists (the declaration predicate)' $fnDecl.Success
+Check 'the declaration only counts while `until` is in the FUTURE (an expired one must not pass)' ($fnDecl.Success -and $fnDecl.Value -match '\$u\s+-and\s+\$u\s+-gt\s+\(Now\)')
+Check 'Invoke-GateRun DECLARES the gate in flight (journals land-gate-progress with an until)' ($raw -match "(?s)function Invoke-GateRun.*?'land-gate-progress'.*?until\s*=")
+Check 'the declaration names the TICKET resource (land:<repo>), which is what the reaper filters on' ($raw -match "resource\s*=\s*`"land:\`$repoName`"")
+$rxProg = $raw.IndexOf('if ($prog.Count) { $script:StallStreak')
+$rxDecl = $raw.IndexOf('if (Test-GateDeclaredActive $hnRepo $Res)')
+$rxCpu = $raw.IndexOf('$cpu = Measure-TreeCpu')
+Check 'the reaper calls the predicate at all' ($rxDecl -ge 0) "decl=$rxDecl"
+Check 'ORDER: it is checked AFTER the progress check and BEFORE the CPU sample' ($rxProg -ge 0 -and $rxDecl -gt $rxProg -and $rxCpu -gt $rxDecl) "prog=$rxProg decl=$rxDecl cpu=$rxCpu"
+
 Write-Host "--- $pass pass / $fail fail"
 if ($fail) { exit 1 }
 exit 0

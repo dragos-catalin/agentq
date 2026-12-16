@@ -30,6 +30,21 @@ $env:AGENTQ_CONFIG = $cfg
 $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name" } else { Write-Host "FAIL $name $detail" -ForegroundColor Red; $script:fail++ } }
 function AQ { $o = @(& pwsh -NoProfile -File $Aq @args 2>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $o -join "`n" }
+# AQ joins its lines into ONE string, and `2>&1` merges the engine's stderr INTO it, so a human note that the
+# engine writes to stderr (a takeover note, or init's "has uncommitted work and its HEAD must move" warning)
+# sits beside the JSON. `$o | Select-Object -Last 1` on a STRING is a no-op that returns the whole text, so
+# ConvertFrom-Json then died on the note's first letter (`Unexpected character ... : a`). MEASURED 2026-12-16
+# (aq28 gate + a serial re-run): that is how `agentq v2` went exit=1/fail=0 - an uncaught exception, not a
+# queue defect. Json() tries the whole text first (so a pure-JSON output is unchanged) and otherwise extracts
+# the document between the first opening and the last closing bracket.
+function Json([string]$text) {
+  try { return ($text | ConvertFrom-Json) } catch { }
+  $k = -1
+  foreach ($ch in [char]'{', [char]'[') { $i = $text.IndexOf($ch); if ($i -ge 0 -and ($k -lt 0 -or $i -lt $k)) { $k = $i } }
+  $e = [Math]::Max($text.LastIndexOf('}'), $text.LastIndexOf(']'))
+  if ($k -lt 0 -or $e -le $k) { throw "no JSON document in the output: $text" }
+  $text.Substring($k, $e - $k + 1) | ConvertFrom-Json
+}
 
 $bare = Join-Path $tmp 'origin.git'; $repo = Join-Path $tmp 'repo'
 git init -q --bare -b dev $bare
@@ -41,18 +56,18 @@ Push-Location $repo
 try {
   # --- leases ---------------------------------------------------------------------------
   $o = AQ lease -Purpose 'feature x' -Branch feat/x -Json
-  $l1 = $o | Select-Object -Last 1 | ConvertFrom-Json
+  $l1 = Json $o
   Check 'lease task -> task-1 under wt root' ($code -eq 0 -and $l1.slot -eq 'task-1' -and (Test-Path (Join-Path $l1.path 'a.txt'))) $o
   Check 'lease checks out the branch' ((git -C $l1.path rev-parse --abbrev-ref HEAD) -eq 'feat/x')
   # ADR 0012 refuses a second task lease in one session unless the slot is named -> name it (the
   # deliberate override); a plain second lease would exit 3 and break the JSON parse below.
-  $o = AQ lease -Slot task-2 -Purpose 'feature y' -Json; $l2 = $o | Select-Object -Last 1 | ConvertFrom-Json
+  $o = AQ lease -Slot task-2 -Purpose 'feature y' -Json; $l2 = Json $o
   Check 'second lease -> task-2' ($l2.slot -eq 'task-2') $o
   $o = AQ lease -Purpose 'too many' -NoWait
   Check 'per-repo task cap refuses (exit 3)' ($code -eq 3) $o
   $o = AQ lease -Slot 'v3-dmarc' -Purpose 'ad hoc'
   Check 'non-standard slot name refused' ($code -ne 0 -and $o -match 'not a standard slot') $o
-  $o = AQ lease -Slot 'db-live' -Purpose 'pinned' -Json; $lp = $o | Select-Object -Last 1 | ConvertFrom-Json
+  $o = AQ lease -Slot 'db-live' -Purpose 'pinned' -Json; $lp = Json $o
   Check 'pinned slot from config works' ($lp.role -eq 'pinned') $o
   # machine cap = 3 tasks: a second repo's task lease is refused while 2 are held here? cap counts tasks only (2 held) -> allowed once
   $o = AQ lease-check -Path (Join-Path $l1.path 'sub\dir')
@@ -61,7 +76,7 @@ try {
   Check 'lease-check on parent dir -> LEASED' ($code -eq 3) $o
   $o = AQ lease-check -Path (Join-Path $env:CODAI_WT_ROOT 'repo\task-3')
   Check 'lease-check unrelated path -> FREE' ($code -eq 0) $o
-  $st = AQ status -Json | ConvertFrom-Json
+  $st = Json (AQ status -Json)
   Check 'status -Json lists leases' (@($st.leases).Count -eq 3) "$(@($st.leases).Count)"
 
   # break-by-id: foreign session without id / without reason refused
@@ -88,7 +103,9 @@ try {
   Check 'unlease detaches the slot (branch no longer checked out)' ((git -C $l1.path rev-parse --abbrev-ref HEAD) -eq 'HEAD')
 
   # reuse: next lease of task-1 is reset clean at the ref
-  $o = AQ lease -Slot task-1 -Purpose 'reuse' -Json; $l3 = $o | Select-Object -Last 1 | ConvertFrom-Json
+  $o = AQ lease -Slot task-1 -Purpose 'reuse' -Json
+  if ($env:AGENTQ_SUITE_DEBUG) { Write-Host ("DBG| code=" + $script:code + " firstLine=" + (($o -split "`n")[0])) }
+  $l3 = Json $o
   Check 'reused slot is clean at origin/dev' ((Test-Path (Join-Path $l3.path 'new.txt')) -eq $false -and (Get-Content (Join-Path $l3.path 'a.txt')) -eq 'a') $o
 
   # stale: dead owner + idle > 1 min -> sweep backs up and expires
@@ -98,13 +115,13 @@ try {
   # 2026-11-22: a slot holding unsaved work is NOT expired at leaseIdleMin (agents lost work to expiries
   # whose owner pid was a throw-away tool-call shell); it is kept until leaseDirtyIdleMin.
   [IO.File]::SetLastWriteTimeUtc("$lf.hb", [DateTime]::UtcNow.AddSeconds(-90))
-  $st = AQ status -Json | ConvertFrom-Json
+  $st = Json (AQ status -Json)
   Check 'dead owner + dirty slot + idle < dirtyIdle -> kept' ((@($st.leases) | Where-Object slot -eq 'task-2').stale -eq $false)
   $o = AQ sweep
   Check 'sweep keeps a lease with unsaved work' ((Test-Path $lf) -and $o -notmatch 'expired repo/task-2') $o
   # > dirtyIdle (10 min) cu marjă mare, ca și sub încărcare să fie STALE când ajunge la assert
   [IO.File]::SetLastWriteTimeUtc("$lf.hb", [DateTime]::UtcNow.AddMinutes(-16))
-  $st = AQ status -Json | ConvertFrom-Json
+  $st = Json (AQ status -Json)
   Check 'dead owner + idle > dirtyIdle -> STALE' ((@($st.leases) | Where-Object slot -eq 'task-2').stale -eq $true)
   $o = AQ sweep
   Check 'sweep expires stale lease' ($o -match 'expired repo/task-2' -and -not (Test-Path $lf)) $o
@@ -112,7 +129,7 @@ try {
   Check 'expire journaled with backup ref' ($j.Count -eq 1 -and $j[0].ref -like 'refs/backup/wt/repo/task-2/*')
   # alive owner but idle > max -> stale too; alive + recently active -> not stale
   $lf3 = Join-Path $env:AGENTQ_HOME 'leases\repo\task-1.json'
-  $st = AQ status -Json | ConvertFrom-Json
+  $st = Json (AQ status -Json)
   Check 'alive recent lease not stale' ((@($st.leases) | Where-Object slot -eq 'task-1').stale -eq $false)
   # renew via agentq call from inside the slot
   [IO.File]::SetLastWriteTimeUtc("$lf3.hb", [DateTime]::UtcNow.AddMinutes(-4))
@@ -120,7 +137,7 @@ try {
   $age = ([DateTime]::UtcNow - (Get-Item "$lf3.hb").LastWriteTimeUtc).TotalSeconds
   Check 'agentq call inside slot renews lease' ($age -lt 30) "age ${age}s"
   [IO.File]::SetLastWriteTimeUtc("$lf3.hb", [DateTime]::UtcNow.AddMinutes(-6))
-  $st = AQ status -Json | ConvertFrom-Json
+  $st = Json (AQ status -Json)
   Check 'alive owner but idle > maxIdle -> STALE' ((@($st.leases) | Where-Object slot -eq 'task-1').stale -eq $true)
   AQ renew -Path $l3.path | Out-Null
   # failed backup keeps the lease (fail closed): break origin, make dirty, expire
@@ -151,7 +168,7 @@ try {
   Check 'landing during safe phase -> preempt' ($o -match 'web:preempt') $o
   AQ release-phase -Phase build | Out-Null
   Check 'checkpoint after preempt -> exit 4 SUPERSEDED' ($code -eq 4)
-  $e = AQ release-end -State failed | ConvertFrom-Json
+  $e = Json (AQ release-end -State failed)
   Check 'release-end after supersede -> next = new tip' ($e.state -eq 'superseded' -and $e.next -eq $sha2) ($e | ConvertTo-Json -Compress)
   # new run on sha2; unsafe phase -> landings coalesce into ONE pending
   $rf = AQ release-begin -Target web -Sha $sha2 -Follow dev -OwnerPid $PID
@@ -164,20 +181,20 @@ try {
   Check 'committed run is NOT preempted (exit 0)' ($code -eq 0)
   $o = AQ release-cancel -Target web -Reason 'test'
   Check 'release-cancel refused after unsafe phase' ($code -eq 3) $o
-  $e = AQ release-end -State done | ConvertFrom-Json
+  $e = Json (AQ release-end -State done)
   Check 'done run -> next = NEWEST pending only' ($e.next -eq 'bbbbbbbbbbbb') ($e | ConvertTo-Json -Compress)
   # failed committed run: no next
   $rf = AQ release-begin -Target web -Sha $sha2 -Follow dev -OwnerPid $PID
   $env:AGENTQ_RELEASE_FILE = ($rf -split "`n" | Select-Object -Last 1).Trim()
   AQ release-phase -Phase prod -Unsafe | Out-Null
   AQ notify-landing -Branch dev -Sha 'cccccccccccc' | Out-Null
-  $e = AQ release-end -State failed | ConvertFrom-Json
+  $e = Json (AQ release-end -State failed)
   Check 'failed run never auto-starts the next' ($e.next -eq '') ($e | ConvertTo-Json -Compress)
   # dead release process -> failed on next read
   $holder = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 30' -PassThru -WindowStyle Hidden
   $rf = AQ release-begin -Target api -Sha $sha2 -Follow dev -OwnerPid $holder.Id
   Stop-Process -Id $holder.Id -Force; Start-Sleep -Milliseconds 300
-  $st = AQ status -Json | ConvertFrom-Json
+  $st = Json (AQ status -Json)
   Check 'dead release process -> failed' ((@($st.releases) | Where-Object target -eq 'api').state -eq 'failed')
   Remove-Item Env:AGENTQ_RELEASE_FILE
   AQ release-phase -Phase anything | Out-Null
