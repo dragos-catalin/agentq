@@ -555,7 +555,7 @@ function Save-Snapshot([string]$r, [string]$name, [string]$remote) {
 # so the case that lost a file - a brand-new untracked file upstream never touches - was captured NOWHERE
 # and `read-tree -u` simply removed it (codai 2026-11-25: a file written and gone ~30 min later, in the
 # window this pass ran). Returns $null when the ref could not be written; the caller then REFUSES to move.
-function Save-LocalSnapshot([string]$r, [string]$name) {
+function Save-LocalSnapshot([string]$r, [string]$name, [string]$remote) {
   $ts = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
   $idx = Join-Path ([IO.Path]::GetTempPath()) "gas-ls-$name-$ts-$PID.idx"
   $old = $env:GIT_INDEX_FILE; $env:GIT_INDEX_FILE = $idx
@@ -582,7 +582,26 @@ function Save-LocalSnapshot([string]$r, [string]$name) {
   # Read the ref back: a ref that is not really there is the same as no snapshot at all.
   $back = ((G $r rev-parse --verify --quiet $ref) | Select-Object -First 1)
   if (-not $back -or "$back".Trim() -ne $sha) { return $null }
-  [pscustomobject]@{ ref = $ref; sha = $sha; ts = $ts; reused = $false }
+  # OWNER RULE (2026-12-16) + the recovery inventory of the same day: this ref used to be LOCAL-ONLY
+  # (465 refs across codai/brivio/agentq were, and EVERY `snapshot`/`shared-clone` ref among them). The
+  # whole point of capturing the dirty state is to survive the move - and a lost boot disk would have
+  # taken every captured draft with it, which is the failure the capture exists to prevent. So PUSH it
+  # (same destination rule as Save-Snapshot: a private remote, else the backup URL) and keep a stable
+  # `latest` pointer beside the timestamped one, so recovery is one command and easy to discover:
+  #   git -C <repo> show refs/backup/snapshot/<name>/latest:<path>
+  $pushed = $false
+  if ($remote) {
+    $dest = $null; $bref = $null
+    if ((Get-Visibility $r $remote) -eq 'private') { $dest = $remote; $bref = "backup/snapshot/$name/$ts" }
+    elseif ($BackupUrl) { $dest = $BackupUrl; $bref = "$name/snapshot-$ts" }
+    if ($dest) {
+      G $r push -q --no-verify $dest "$($sha):refs/heads/$bref" 2>&1 | Out-Null
+      $remoteSha = ((G $r ls-remote $dest "refs/heads/$bref") -split '\s+' | Select-Object -First 1)
+      $pushed = ("$remoteSha".Trim() -eq $sha)
+    }
+  }
+  G $r update-ref "refs/backup/snapshot/$name/latest" $sha | Out-Null
+  [pscustomobject]@{ ref = $ref; sha = $sha; ts = $ts; reused = $false; pushed = $pushed }
 }
 
 # Land the replayed commits through agentq (clean land slot, dedupe, hooks on the clean result), DETACHED:
@@ -962,9 +981,12 @@ function Sync-Repo([string]$r) {
       $onlyHere = @(G $r ls-files --others --exclude-standard 2>$null | ForEach-Object { "$_" } | Where-Object { $_ -and $_ -notmatch '^\.copilot-tmp/' })
       if ($onlyHere.Count) { $what += ", $($onlyHere.Count) untracked file(s) exist only in this clone (captured before the move)" }
       if ($WhatIf) { return @{ code = 0; msg = "would move $($head.Substring(0,8)) -> $($target.Substring(0,8)): $what" } }
-      $preSnap = Save-LocalSnapshot $r $name
+      $preSnap = Save-LocalSnapshot $r $name $remote
       if (-not $preSnap) { return @{ code = 3; msg = "refuse: $($dirty.Count) uncommitted path(s) in this clone are in no ref and the pre-move snapshot could not be written; nothing moved" } }
       $what += ", uncommitted state captured as $($preSnap.ref)" + $(if ($preSnap.reused) { ' (same tree, ref reused)' } else { " ($($preSnap.sha.Substring(0,10)))" }) + "; restore: git -C `"$r`" show <ref>:<path>"
+      if (-not $preSnap.reused) {
+        $what += $(if ($preSnap.pushed) { " [pushed off-machine]" } else { " [LOCAL ONLY - the push failed; the bytes are still in this clone]" })
+      }
     }
   }
   if ($WhatIf) { return @{ code = 0; msg = "would move $($head.Substring(0,8)) -> $($target.Substring(0,8)): $what" } }
@@ -1023,7 +1045,20 @@ function Sync-Repo([string]$r) {
     G $r checkout-index -f -- $sv.p
     if ($LASTEXITCODE) { return @{ code = 3; msg = "refuse: could not refresh stale copy $($sv.p); nothing moved" } }
   }
-  foreach ($u in $untrackedHit) { G $r hash-object -w -- $u.p | Out-Null; Remove-Item -LiteralPath (Join-Path $r $u.p) -Force }
+  # OWNER RULE (2026-12-16): the tree keeps the file. An entry in $untrackedHit is BY DEFINITION a
+  # byte-identical copy of an upstream-added path (that equality is what put it here), so the index
+  # entry the move wants is the very blob the file already holds: stage it AS TRACKED at that content
+  # and the following read-tree finds index == target and leaves the path alone. The old code deleted
+  # the file instead, which is what made an identical file vanish for no gain. (`hash-object -w` kept
+  # the blob reachable before; the file itself now stays too.)
+  foreach ($u in $untrackedHit) {
+    G $r hash-object -w -- $u.p | Out-Null
+    $ls = (G $r ls-tree $target -- $u.p) -split '\s+'
+    if ($ls -and $ls.Count -ge 3) {
+      G $r update-index --add --cacheinfo "$($ls[0]),$($u.w),$($u.p)"
+      G $r checkout-index -f -- $u.p
+    }
+  }
   G $r update-ref "refs/backup/autosync/$branch" $head
   # Stale stat info ("Entry ... not uptodate. Cannot merge", dragoscatalin 2026-10-17) makes read-tree refuse.
   G $r update-index -q --refresh 2>&1 | Out-Null

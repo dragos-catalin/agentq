@@ -415,6 +415,24 @@ $map = [ordered]@{
   # in this same commit - 'install wiring' pins the two.
   'tests\test-land-gate-pool.ps1' = 'bin\test-land-gate-pool.ps1'
   'tests\land-gate-pool.allow.json' = 'bin\land-gate-pool.allow.json'
+  # 2026-12-16 (install-map drift, VERIFIED against the disk): these SEVEN ps\bin scripts existed in the
+  # checkout but carried NO map key, so a fresh install - and the `agentq-install-sync` task that copies
+  # THIS map - never deployed them. The installed tree is where the tools actually run, so each was
+  # 'runnable by hand and by nothing else' - the same defect class the notes above record for
+  # bin\agentq-perf.ps1, test-land-default-gate.ps1 and agentq-doctor's two extra checks. Their OWN code
+  # already expects the installed copy: bin\agentq-proposals.md documents
+  # `$env:USERPROFILE\.copilot\bin\agentq-proposals.ps1`; bin\install-cloud-queue-report-task.ps1 (line 26)
+  # resolves `~\.copilot\bin\cloud-queue-report.ps1` and throws "copy it to ~/.copilot/bin first
+  # (agentq ps/install.ps1), or pass -Source" when it is absent; and install.ps1 itself (below) registers
+  # the agentq-install-sync task. Every key here is tracked by git AND present on disk (checked), so
+  # `install wiring` checks 2 (exists) and 3 (tracked) stay green, and the destinations are unique.
+  'bin\agentq-install-sync.ps1' = 'bin\agentq-install-sync.ps1'
+  'bin\agentq-proposals.ps1' = 'bin\agentq-proposals.ps1'
+  'bin\archive-drafts-scheduled.ps1' = 'bin\archive-drafts-scheduled.ps1'
+  'bin\cloud-queue-report.ps1' = 'bin\cloud-queue-report.ps1'
+  'bin\install-cloud-queue-report-task.ps1' = 'bin\install-cloud-queue-report-task.ps1'
+  'bin\probe-missing-tracked.ps1' = 'bin\probe-missing-tracked.ps1'
+  'bin\track-tasks-mirror.ps1' = 'bin\track-tasks-mirror.ps1'
 }
 $dst = if ($env:AGENTQ_INSTALL_DIR) { $env:AGENTQ_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.copilot' }
 # ANTI-REGRESSION (2026-12-01, measured): every install COPIES the source tree over the live ~/.copilot, and
