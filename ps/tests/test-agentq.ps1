@@ -79,15 +79,22 @@ Set-Content (Join-Path $qd '00000000-ghost001.json') $ghost
 Check 'dead-pid ticket reaped' ($LASTEXITCODE -eq 0) "got $LASTEXITCODE"
 
 # 5. -NoWait on a busy resource exits 3 without waiting.
-$holder = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'install', '-Purpose', 'hold', '--', 'pwsh', '-NoProfile', '-Command', 'Start-Sleep -Seconds 90') -WorkingDirectory $repo -PassThru -WindowStyle Hidden
+# The resource is PRIVATE to this suite (`install:<guid>`): the queue is shared, so under a 4-way pooled gate
+# another agent's `run -Resource install` can hold the plain name for minutes, the grant probe below timed out
+# after 60 s, and BOTH checks then failed with 'got 0' and a status that had no 'hold' purpose - a red gate
+# caused by a neighbour, not by a defect (measured 2026-12-16: fail=2 inside a real land gate, pass standalone).
+$res = 'install:probe-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+$holder = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', $res, '-Purpose', 'hold', '--', 'pwsh', '-NoProfile', '-Command', 'Start-Sleep -Seconds 90') -WorkingDirectory $repo -PassThru -WindowStyle Hidden
 # Wait until the holder is GRANTED (held=true), not merely queued: under load the grant took
-# >15 s and the probe then found the resource free (2026-10-18, 1 of 3 runs).
-$w = 0; while ($w -lt 240) {
-  $hf = Get-ChildItem (Join-Path $env:AGENTQ_HOME 'queues') -Recurse -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -like '*install_*' } | Select-Object -First 1
-  if ($hf) { try { if ((Get-Content $hf.FullName -Raw | ConvertFrom-Json).held) { break } } catch {} }
+# >15 s and the probe then found the resource free (2026-10-18, 1 of 3 runs). BOUND it truthfully and assert
+# the setup, so a timeout names itself instead of making the two checks below look like product defects.
+$held = $false; $w = 0; while ($w -lt 720 -and -not $held) {
+  $hf = Get-ChildItem (Join-Path $env:AGENTQ_HOME 'queues') -Recurse -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -like "*$($res -replace '.*:','')*" } | Select-Object -First 1
+  if ($hf) { try { if ((Get-Content $hf.FullName -Raw | ConvertFrom-Json).held) { $held = $true; break } } catch {} }
   Start-Sleep -Milliseconds 250; $w++
 }
-& pwsh -NoProfile -File $aq run -Resource install -Purpose 'nowait' -NoWait -- pwsh -NoProfile -Command 'exit 0' 2>$null
+Check 'the private holder was granted before the probe' $held "held=$held after $([int]($w * 0.25))s on $res"
+& pwsh -NoProfile -File $aq run -Resource $res -Purpose 'nowait' -NoWait -- pwsh -NoProfile -Command 'exit 0' 2>$null
 Check '-NoWait busy exits 3' ($LASTEXITCODE -eq 3) "got $LASTEXITCODE"
 $st = (& pwsh -NoProfile -File $aq status) -join "`n"
 Check 'status shows holder purpose' ($st -match 'hold') $st

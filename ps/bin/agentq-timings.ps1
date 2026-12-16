@@ -184,7 +184,12 @@ function Read-AgentqLogText([string]$Path) {
 
 # --- the two recognised line shapes -----------------------------------------------------------------
 # run-all.ps1: "{0,-15} exit={1} pass={2} fail={3} sec={4}"  ->  name exit exit=N pass=N fail=N sec=N
-$script:SuiteRx = [regex]::new('^\s*(?<name>.+?)\s+exit=(?<exit>-?\d+)\s+pass=(?<pass>\d+)\s+fail=(?<fail>\d+)\s+sec=(?<sec>\d+(?:[.,]\d+)?)\s*$')
+# 2026-12-16: run-all appends a pool NOTE after `sec=` under -Parallel (`(pooled: wall-clock under
+# contention; ...)`) and, since the same date, a `t0=HH:mm:ss t1=HH:mm:ss` window. The old anchor
+# (`...\s*$`) matched NEITHER, so every suite line of a `-Parallel` run was silently dropped from the
+# profiler - the exact runs an agent wants a profile of. Both suffixes are now optional and the window is
+# captured, so a parallel run yields rows AND the overlap that explains them.
+$script:SuiteRx = [regex]::new('^\s*(?<name>.+?)\s+exit=(?<exit>-?\d+)\s+pass=(?<pass>\d+)\s+fail=(?<fail>\d+)\s+sec=(?<sec>\d+(?:[.,]\d+)?)(?:\s+t0=(?<t0>\d{2}:\d{2}:\d{2})\s+t1=(?<t1>\d{2}:\d{2}:\d{2}))?\s*(?:\((?<note>[^)]*)\))?\s*$')
 # codai's gate-run driver: 'gate-run:      0.17s  gate:distill-objective   pass'
 $script:GateRunRx = [regex]::new('^gate-run:\s+(?<sec>\d+(?:[.,]\d+)?)s\s+(?<name>\S+)\s+(?<verdict>\S+)\s*$')
 # brivio's land-gate driver (scripts/land-gate.mjs): '── output <name> (<sec>s, exit <code>)'.
