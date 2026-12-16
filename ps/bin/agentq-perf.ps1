@@ -634,7 +634,13 @@ function Show-Perf {
   if ($base) {
     Write-Output "  baseline $(Format-PerfAt "$($base.at)") - $($base.src) ($($base.runs) runs, $(@($base.lanes.Keys).Count) lanes)"
   } else {
-    Write-Output "  baseline: none yet - freeze one with 'agentq perf -RefreshBaseline' once the history is worth comparing against"
+    # A missing baseline is NOT a failure (2026-12-16): print EXACTLY the greppable form the owner asked
+    # for, and nothing more. The resolved path is deliberately NOT named here - the perf suite asserts
+    # that ONLY the reader and the refresher know it (test-agentq-perf.ps1: 'only the reader and the
+    # refresher know the baseline path'), and a third mention in Show-Perf fails that check. In this state
+    # -FailOnRegression finds no lane to flag and exits 0: an unfrozen baseline must never look like a red
+    # gate.
+    Write-Output "  baseline: none yet (run -RefreshBaseline)"
   }
   if (-not $rows.Count) {
     Write-Output ''
