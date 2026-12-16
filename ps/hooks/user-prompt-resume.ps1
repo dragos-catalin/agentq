@@ -58,6 +58,41 @@
 #>
 $ErrorActionPreference = 'SilentlyContinue'
 
+# 2026-12-16 (owner request): the UserPromptSubmit stage had no measurement either. hook-pre.ps1 logs
+# every TOOL CALL to <coord>\hooks\cost-yyyyMMdd.jsonl; this writes the prompt stage to a SIBLING file,
+# <coord>\hooks\stage-yyyyMMdd.jsonl -- NOT to cost-*.jsonl: that schema is PreToolUse-specific
+# (tool/verb/deny/guardMs/gateMs/gateVia) and agentq-slo / agentq-perf / agentq-prune all key on the
+# EXACT name `cost-<date>.jsonl`, so a prompt row stored there would enter computeHookCost as a tool
+# CALL and corrupt its ms / p90 / deny statistics. Same coord resolution, same CreateDirectory, same
+# UTF-8 no-BOM append and the same 3-try loop as Write-HookCost. Best effort like hook-pre: it can
+# never change the injected context nor block a prompt, and AGENTQ_NO_HOOK_COST=1 turns it off.
+$hookSw = [Diagnostics.Stopwatch]::StartNew()
+$hookStartMs = $null
+try {
+    # Spawn tax, bounded exactly like hook-pre's fresh-process branch: this process IS the call when a
+    # fresh powershell.exe is spawned per prompt, but a stale warm process's uptime would be a lie. An
+    # age of 5 minutes or more is not this call, so the field stays null rather than recording it.
+    $age = [math]::Round(([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds)
+    if ($age -ge 0 -and $age -lt 300000) { $hookStartMs = $age }
+} catch { }
+$script:stageSid = ''
+function Write-HookStageCost([string]$Kind) {
+  if ($env:AGENTQ_NO_HOOK_COST -eq '1') { return }
+  try {
+    $coord = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }
+    $dir = Join-Path $coord 'hooks'
+    [void][IO.Directory]::CreateDirectory($dir)
+    $now = [DateTime]::UtcNow
+    $start = if ($null -ne $hookStartMs) { "$hookStartMs" } else { 'null' }
+    $line = '{{"ts":"{0}","kind":"{1}","ms":{2},"startMs":{3},"session":"{4}"}}' -f $now.ToString('o'), $Kind, [long]$hookSw.ElapsedMilliseconds, $start, $script:stageSid
+    $file = Join-Path $dir ("stage-{0}.jsonl" -f $now.ToString('yyyyMMdd'))
+    $enc = New-Object Text.UTF8Encoding $false
+    for ($try = 0; $try -lt 3; $try++) {
+      try { [IO.File]::AppendAllText($file, $line + "`n", $enc); break } catch { Start-Sleep -Milliseconds 15 }
+    }
+  } catch { }
+}
+
 # Fold Romanian diacritics (plus the two cedilla forms) to ASCII by CODE POINT: a .ps1 read as ANSI
 # would mangle literal letters and match nothing. Same set nudge-parallel.ps1 folds, so the two agree.
 function ConvertTo-Folded([string]$s) {
@@ -223,6 +258,7 @@ try {
   $p = $null
   try { $p = $raw | ConvertFrom-Json } catch { exit 0 }
   if (-not $p) { exit 0 }
+  if ($p.PSObject.Properties.Name -contains 'session_id') { $script:stageSid = "$($p.session_id)" }
 
   # Only ever act on our own event; a renamed/different event means do nothing.
   $ev = "$($p.hook_event_name)$($p.hookEventName)"
@@ -307,4 +343,6 @@ try {
   exit 0
 } catch {
   exit 0
+} finally {
+  Write-HookStageCost -Kind 'prompt'
 }

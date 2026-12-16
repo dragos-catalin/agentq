@@ -398,8 +398,17 @@ while ($i -lt $argv.Count) {
     }
     'slow' { $Slow = $true }
     'trend' { $Trend = $true }
-    'refreshbaseline' { $RefreshBaseline = $true }
-    'failonregression' { $FailOnRegression = $true }
+    # baselines: verb-aware ON PURPOSE, for the same reason `-Top` above is. BOTH `agentq perf` and
+    # `agentq timings` own a baseline and both modules take `-RefreshBaseline`/`-FailOnRegression`, but
+    # matching them as plain cases set ONLY the perf flags - so `agentq timings -FailOnRegression`
+    # silently never reached agentq-timings.ps1 and reported nothing (measured 2026-12-16). Neither
+    # flag takes a value, so the timings arm just forwards the token.
+    'refreshbaseline' {
+      if ("$Verb".ToLowerInvariant() -eq 'timings') { $TimingsExtra += $a } else { $RefreshBaseline = $true }
+    }
+    'failonregression' {
+      if ("$Verb".ToLowerInvariant() -eq 'timings') { $TimingsExtra += $a } else { $FailOnRegression = $true }
+    }
     # `agentq <verb> -h|-help|--help|-?` is THE habit an agent has ("how do I call this verb?"); it must
     # print that verb's usage + example and exit 0, not the bad-flag error. Owner 2026-12-02: an agent
     # tried `-help`/`--help` on a verb and it did not exist. `-h`/`--help`/`-?` as the FIRST token are
