@@ -71,6 +71,20 @@
                driver: '── output <name> (<sec>s, exit <n>)') - which line shape matched
     Source     the log file leaf name of the most recent run
 
+  BASELINE (2026-12-16)  the same rows can be frozen and compared, so a suite that quietly doubles is
+  MEASURED instead of felt (the defect this closes: the tool computed a live median and stored nothing):
+    -RefreshBaseline   write the current per-suite MEDIAN as the baseline, in a JSON file (default
+                       <user store>\timings\baseline.json; the user store is ~/.codai/coord, or
+                       $env:AGENTQ_HOME). Suites already frozen that THIS run did not observe are
+                       KEPT, so two repos can share one baseline file. -BaselinePath overrides it.
+    -FailOnRegression  exit 4 when a suite's current median is worse than the baseline by BOTH
+                       > -RegressionMult x the baseline (default 2.0) AND > -RegressionAbsSec seconds
+                       (default 5 - a few seconds is noise; a real multiple is a regression). A suite
+                       that did NOT run is never a regression, and neither is one the baseline has
+                       never seen.
+    With NO baseline on disk the report prints exactly `baseline: none yet (run -RefreshBaseline)` and
+    exits 0 - a missing baseline is NEVER a failed gate. Without either flag nothing changes.
+
   ORDER  LastSec descending, then Suite ascending (ordinal). A tie is broken by NAME, never by
   whatever order the filesystem returned.
 
@@ -88,8 +102,11 @@
     pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -LogDir 'E:\gh\.wt\agentq\task-2\.copilot-tmp\build-logs'
     pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -AllSlots -WorktreeRoot 'E:\gh\.wt\agentq' -Top 10
     pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -Json -Last 3
+        pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -RefreshBaseline          # freeze today's medians
+        pwsh -NoProfile -File ps/bin/agentq-timings.ps1 -FailOnRegression        # exit 4 on a real slowdown
 
-  Exit: 0 a table (or JSON) was produced, 3 nothing was recorded, 2 bad arguments.
+    Exit: 0 a table (or JSON) was produced, 4 a suite regressed (-FailOnRegression), 3 nothing was
+    recorded, 2 bad arguments.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -125,6 +142,19 @@ param(
     [switch]$GreenOnly,
     # Skip the last-green.json context line.
     [switch]$NoLastGreen,
+    # 2026-12-16: freeze the per-suite medians as a baseline (-RefreshBaseline) and fail the run
+    # (-FailOnRegression) when a suite is worse than that baseline by a real multiple. With neither flag
+    # the report is byte-identical to before: the baseline is a separate tool, never an extra row.
+    [switch]$RefreshBaseline,
+    [switch]$FailOnRegression,
+    # Where the frozen baseline lives. Default: <user store>\timings\baseline.json (the user store is
+    # ~/.codai/coord, or $env:AGENTQ_HOME) - beside the perf/profile baselines and OUTSIDE any repo, so
+    # it survives a worktree slot reset and is never committed.
+    [string]$BaselinePath,
+    # Tolerance. A suite regresses only when its median is worse by BOTH > -RegressionMult x the baseline
+    # AND > -RegressionAbsSec seconds: a few seconds is noise, a real multiple is a regression.
+    [double]$RegressionMult = 2.0,
+    [double]$RegressionAbsSec = 5.0,
     [switch]$Help
 )
 
@@ -154,7 +184,12 @@ function Read-AgentqLogText([string]$Path) {
 
 # --- the two recognised line shapes -----------------------------------------------------------------
 # run-all.ps1: "{0,-15} exit={1} pass={2} fail={3} sec={4}"  ->  name exit exit=N pass=N fail=N sec=N
-$script:SuiteRx = [regex]::new('^\s*(?<name>.+?)\s+exit=(?<exit>-?\d+)\s+pass=(?<pass>\d+)\s+fail=(?<fail>\d+)\s+sec=(?<sec>\d+(?:[.,]\d+)?)\s*$')
+# 2026-12-16: run-all appends a pool NOTE after `sec=` under -Parallel (`(pooled: wall-clock under
+# contention; ...)`) and, since the same date, a `t0=HH:mm:ss t1=HH:mm:ss` window. The old anchor
+# (`...\s*$`) matched NEITHER, so every suite line of a `-Parallel` run was silently dropped from the
+# profiler - the exact runs an agent wants a profile of. Both suffixes are now optional and the window is
+# captured, so a parallel run yields rows AND the overlap that explains them.
+$script:SuiteRx = [regex]::new('^\s*(?<name>.+?)\s+exit=(?<exit>-?\d+)\s+pass=(?<pass>\d+)\s+fail=(?<fail>\d+)\s+sec=(?<sec>\d+(?:[.,]\d+)?)(?:\s+t0=(?<t0>\d{2}:\d{2}:\d{2})\s+t1=(?<t1>\d{2}:\d{2}:\d{2}))?\s*(?:\((?<note>[^)]*)\))?\s*$')
 # codai's gate-run driver: 'gate-run:      0.17s  gate:distill-objective   pass'
 $script:GateRunRx = [regex]::new('^gate-run:\s+(?<sec>\d+(?:[.,]\d+)?)s\s+(?<name>\S+)\s+(?<verdict>\S+)\s*$')
 # brivio's land-gate driver (scripts/land-gate.mjs): '── output <name> (<sec>s, exit <code>)'.
@@ -431,8 +466,89 @@ function Get-AgentqSlotRoots([string]$RepoRoot, [string]$WorktreeRoot) {
     @($dirs)
 }
 
+# --- baseline (2026-12-16): freeze the per-suite medians, then compare against them -------------------
+# The user store mirrors agentq.ps1's: $env:AGENTQ_HOME, else <home>\.codai\coord. Kept IDENTICAL to the
+# one agentq.ps1 derives, so the baseline lands beside the perf/profile baselines and OUTSIDE any repo.
+function Get-AgentqStoreRoot {
+    if ($env:AGENTQ_HOME) { return $env:AGENTQ_HOME }
+    # NB the local is NOT `$home`: variable names are case-insensitive, so `$home = $HOME` would try to
+    # overwrite the read-only automatic `$HOME` and throw (found live 2026-12-16, first run of this code).
+    $base = "$HOME"
+    if (-not $base) { $base = "$env:USERPROFILE" }
+    if (-not $base) { $base = [Environment]::GetFolderPath('UserProfile') }
+    Join-Path (Join-Path $base '.codai') 'coord'
+}
+# ONE file for every suite ever frozen; -RefreshBaseline MERGES, so two repos can share it (a suite this
+# run did not observe is kept, never dropped). -BaselinePath overrides the location entirely.
+function Get-AgentqTimingsBaselinePath([string]$Override) {
+    if ($Override) { return $Override }
+    Join-Path (Get-AgentqStoreRoot) 'timings\baseline.json'
+}
+function Read-AgentqTimingsBaseline([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json) } catch { return $null }
+}
+# name -> [pscustomobject]@{ sec; at; runs; src }, from a parsed baseline.json (or @{} when empty). Read
+# via PSObject.Properties - the suite names are arbitrary, so a fixed property list cannot be used.
+function ConvertTo-AgentqBaselineMap($BaselineObject) {
+    $map = @{}
+    if (-not $BaselineObject) { return $map }
+    $suites = $BaselineObject.suites
+    if (-not $suites) { return $map }
+    foreach ($p in @($suites.PSObject.Properties)) {
+        $v = $p.Value
+        if ($null -eq $v) { continue }
+        $sec = 0.0
+        try { $sec = [double]$v.sec } catch { $sec = 0.0 }
+        $map["$($p.Name)"] = [pscustomobject]@{ sec = $sec; at = "$($v.at)"; runs = [int]$v.runs; src = "$($v.src)" }
+    }
+    $map
+}
+# The baseline is written from the MEDIAN of each suite's window (the stable number, not one flaky last
+# run). MERGE semantics: an observed suite is overwritten, an unobserved one is KEPT from the old file.
+function Write-AgentqTimingsBaseline {
+    param([string]$Path, $Rows, [string]$Src, [double]$Mult, [double]$Abs)
+    $observed = @($Rows)
+    $map = [ordered]@{}
+    foreach ($r in $observed) { $map["$($r.Suite)"] = [ordered]@{ sec = [double]$r.MedianSec; at = "$($r.LastAt)"; runs = [int]$r.Runs; src = $Src } }
+    $prev = ConvertTo-AgentqBaselineMap (Read-AgentqTimingsBaseline $Path)
+    $kept = 0
+    foreach ($k in @($prev.Keys)) {
+        if (-not $map.Contains($k)) { $map[$k] = [ordered]@{ sec = $prev[$k].sec; at = $prev[$k].at; runs = $prev[$k].runs; src = $prev[$k].src }; $kept++ }
+    }
+    $obj = [ordered]@{ v = 1; at = ([DateTime]::UtcNow.ToString('o')); mult = $Mult; absSec = $Abs; src = $Src; suites = $map }
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    $tmp = "$Path.$PID.tmp"
+    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($tmp, $Path, $true)
+    [pscustomobject]@{ Written = $observed.Count; Kept = $kept; Path = $Path }
+}
+# A regression is a suite BOTH in the baseline and in THIS run whose median is worse by > -Mult x the
+# baseline AND by more than -Abs seconds. A suite that did NOT run is never a regression; neither is one
+# the baseline has never seen - so a suite that simply did not execute cannot be reported as one.
+function Compare-AgentqTimingsBaseline {
+    param($Baseline, $Rows, [double]$Mult, [double]$Abs)
+    $map = ConvertTo-AgentqBaselineMap $Baseline
+    $regs = New-Object System.Collections.ArrayList
+    $compared = 0
+    foreach ($r in @($Rows)) {
+        $name = "$($r.Suite)"
+        if (-not $map.ContainsKey($name)) { continue }
+        $b = [double]$map[$name].sec
+        if ($b -le 0) { continue }
+        $m = [double]$r.MedianSec
+        $compared++
+        if ($m -gt ($b * $Mult) -and ($m - $b) -gt $Abs) {
+            [void]$regs.Add([pscustomobject]@{ Suite = $name; Median = $m; Base = $b; Ratio = ($m / $b); Delta = ($m - $b) })
+        }
+    }
+    [pscustomobject]@{ Regressions = @($regs); Compared = $compared }
+}
+
 function Invoke-AgentqTimingsMain {
-    param($LogDir, $Root, [int]$Last, [int]$Top, [bool]$Json, [bool]$AllSlots, $WorktreeRoot, [bool]$NoSlots, [int]$MaxLogsPerDir, [bool]$NoLastGreen, [bool]$GreenOnly)
+    param($LogDir, $Root, [int]$Last, [int]$Top, [bool]$Json, [bool]$AllSlots, $WorktreeRoot, [bool]$NoSlots, [int]$MaxLogsPerDir, [bool]$NoLastGreen, [bool]$GreenOnly,
+          [bool]$RefreshBaseline, [bool]$FailOnRegression, [string]$BaselinePath, [double]$RegressionMult, [double]$RegressionAbsSec)
 
     # Default root = the repo the CALLER is working in, not the directory this installed script happens
     # to live in. The old derivation (<bin>\..\.. = $HOME) made a bare `agentq timings` read
@@ -468,14 +584,37 @@ function Invoke-AgentqTimingsMain {
 
     $out = New-Object System.Collections.ArrayList
     $t = Get-AgentqSuiteTimings -LogDir $ownDirs -SlotDir $slotDirs -SlotCap $MaxLogsPerDir -Last $Last -GreenOnly $GreenOnly
+    $allRows = @($t.Rows)
     $rows = @($t.Rows)
     foreach ($b in @($t.BadLines)) { [Console]::Error.WriteLine("agentq-timings: skipped unparsable result line(s) - $b") }
     foreach ($e in @($t.Errors)) { [Console]::Error.WriteLine("agentq-timings: $e") }
 
     if ($Top -gt 0 -and $rows.Count -gt $Top) { $rows = @($rows[0..($Top - 1)]) }
 
+    # --- baseline (2026-12-16): freeze and compare, so a suite that quietly doubles is measured ------
+    # These lines go to stdout in table mode and to STDERR in -Json mode, so a JSON consumer still reads
+    # a clean array off stdout. A MISSING baseline is never a failure: it prints `baseline: none yet
+    # (run -RefreshBaseline)` and the run exits 0.
+    $baselineFile = Get-AgentqTimingsBaselinePath $BaselinePath
+    $emit = { param($line) if ($Json) { [Console]::Error.WriteLine($line) } else { [void]$out.Add($line) } }
+
+    if ($RefreshBaseline) {
+        if (-not $allRows.Count) {
+            & $emit 'agentq-timings: -RefreshBaseline: nothing recorded to freeze (run a gate first)'
+            return [pscustomobject]@{ Code = 3; Output = @($out) }
+        }
+        $w = Write-AgentqTimingsBaseline -Path $baselineFile -Rows $allRows -Src $repoRoot -Mult $RegressionMult -Abs $RegressionAbsSec
+        & $emit ("baseline refreshed -> $baselineFile  ($($w.Written) suite(s) written, $($w.Kept) kept from earlier runs)")
+    }
+
     # NOTHING RECORDED is a distinct, named outcome - never an empty table that reads as healthy.
-    if (-not @($t.Rows).Count) {
+    if (-not $allRows.Count) {
+        # ... EXCEPT when the only thing asked for is the regression gate and NO baseline exists yet:
+        # then the right answer is `none yet` + exit 0, never a red gate over a file never frozen.
+        if ($FailOnRegression -and -not (Test-Path -LiteralPath $baselineFile)) {
+            & $emit 'baseline: none yet (run -RefreshBaseline)'
+            return [pscustomobject]@{ Code = 0; Output = @($out) }
+        }
         $wit = @($dirs) -join '; '
         $run = $t.NewestRun
         $why = $(if ($run) { "; the newest log says '$($run.Raw)' and carries no suite result line" } else { '' })
@@ -493,17 +632,40 @@ function Invoke-AgentqTimingsMain {
     if ($Json) {
         # -InputObject, not a pipe: a pipeline of ONE object serialises as an object, not as an array.
         [void]$out.Add((ConvertTo-Json -InputObject @($rows) -Depth 4))
-        return [pscustomobject]@{ Code = 0; Output = @($out) }
+    } else {
+        foreach ($line in (Format-AgentqTimingsTable $rows)) { [void]$out.Add($line) }
+        $s = $(if (@($rows).Count -eq 1) { '' } else { 's' })
+        [void]$out.Add('')
+        [void]$out.Add("agentq-timings: $($rows.Count) suite$s from $(@($t.Logs).Count) log file(s), ordered slowest last-run first. Median window: last $Last run(s).")
+        if ($dirs.Count -le 4) { foreach ($d in $dirs) { [void]$out.Add("  read: $d") } }
+        if (-not $NoLastGreen) {
+            $lg = Read-AgentqLastGreen $repoRoot
+            if ($lg) { [void]$out.Add(("  last green full run: {0}  {1} suites  {2} s  psver {3}  machine {4}  (aggregate only - no per-suite times)" -f $lg.at, $lg.suites, $lg.sec, $lg.psver, $lg.machine)) }
+        }
     }
 
-    foreach ($line in (Format-AgentqTimingsTable $rows)) { [void]$out.Add($line) }
-    $s = $(if (@($rows).Count -eq 1) { '' } else { 's' })
-    [void]$out.Add('')
-    [void]$out.Add("agentq-timings: $($rows.Count) suite$s from $(@($t.Logs).Count) log file(s), ordered slowest last-run first. Median window: last $Last run(s).")
-    if ($dirs.Count -le 4) { foreach ($d in $dirs) { [void]$out.Add("  read: $d") } }
-    if (-not $NoLastGreen) {
-        $lg = Read-AgentqLastGreen $repoRoot
-        if ($lg) { [void]$out.Add(("  last green full run: {0}  {1} suites  {2} s  psver {3}  machine {4}  (aggregate only - no per-suite times)" -f $lg.at, $lg.suites, $lg.sec, $lg.psver, $lg.machine)) }
+    # --- the regression gate: only with -FailOnRegression, and NEVER a failure on a MISSING baseline ---
+    if ($FailOnRegression) {
+        if (-not (Test-Path -LiteralPath $baselineFile)) {
+            & $emit 'baseline: none yet (run -RefreshBaseline)'
+            return [pscustomobject]@{ Code = 0; Output = @($out) }
+        }
+        $bl = Read-AgentqTimingsBaseline $baselineFile
+        if (-not $bl) {
+            & $emit "baseline: unreadable at $baselineFile - treating as none yet (run -RefreshBaseline)"
+            return [pscustomobject]@{ Code = 0; Output = @($out) }
+        }
+        $cmp = Compare-AgentqTimingsBaseline -Baseline $bl -Rows $allRows -Mult $RegressionMult -Abs $RegressionAbsSec
+        & $emit ''
+        & $emit ("baseline $($bl.at) - $($cmp.Compared) suite(s) compared against $baselineFile")
+        if ($cmp.Regressions.Count) {
+            & $emit ("== REGRESSIONS (median > $RegressionMult x baseline AND > +$RegressionAbsSec s): $($cmp.Regressions.Count)")
+            foreach ($r in @($cmp.Regressions | Sort-Object { -$_.Delta })) {
+                & $emit ("   {0}  median {1}s vs baseline {2}s ({3}x, +{4}s)" -f $r.Suite, (Format-AgentqTimingNum $r.Median), (Format-AgentqTimingNum $r.Base), (Format-AgentqTimingNum $r.Ratio '0.00'), (Format-AgentqTimingNum $r.Delta))
+            }
+            return [pscustomobject]@{ Code = 4; Output = @($out) }
+        }
+        & $emit ("== regressions (median > $RegressionMult x baseline AND > +$RegressionAbsSec s): none")
     }
     [pscustomobject]@{ Code = 0; Output = @($out) }
 }
@@ -530,8 +692,17 @@ ps/bin/agentq-timings.ps1 - which gate suite costs what (read from the build log
     -GreenOnly   count only runs whose suite exited 0 (a failed/aborted run attributes the remaining wall
                              clock to the member in flight, so it must not sit in the median of a green suite)
   -NoLastGreen skip the last-green.json context line
+        -RefreshBaseline  freeze today's per-suite medians as the baseline (a JSON file at
+                                            <user store>\timings\baseline.json, or -BaselinePath); merges, so suites this run
+                                            did not observe are kept
+        -FailOnRegression exit 4 when a suite's median is worse than the baseline by BOTH > -RegressionMult x
+                                            it AND > -RegressionAbsSec s (a missing baseline prints 'none yet' and exits 0)
+        -BaselinePath p   where the baseline lives (default <user store>\timings\baseline.json)
+        -RegressionMult n a real multiple to flag (default 2.0)
+        -RegressionAbsSec n  a few seconds is noise (default 5)
 
-  Exit 0 = a table/JSON was produced, 3 = nothing was recorded, 2 = bad arguments.
+    Exit 0 = a table/JSON was produced, 4 = a suite regressed (-FailOnRegression), 3 = nothing was
+    recorded, 2 = bad arguments.
     Sources: by default the CURRENT repo's <root>\.copilot-tmp\build-logs AND every leased slot
     (<parent>\.wt\<repo leaf>\<slot>\.copilot-tmp\{build-logs,<name>-gate})\*.log - per-suite lines, the
     '── output <name> (<sec>s, exit <n>)' lines and the '=== exit N after Ss' trailer; plus
@@ -547,7 +718,7 @@ if ($Last -lt 1) { Write-Output 'agentq-timings: -Last must be 1 or more (it is 
 if ($Top -lt 0) { Write-Output 'agentq-timings: -Top must be 0 (all) or more'; exit 2 }
 
 try {
-    $res = Invoke-AgentqTimingsMain -LogDir $LogDir -Root $Root -Last $Last -Top $Top -Json:$Json -AllSlots:$AllSlots -WorktreeRoot $WorktreeRoot -NoSlots:$NoSlots -MaxLogsPerDir $MaxLogsPerDir -NoLastGreen:$NoLastGreen -GreenOnly:$GreenOnly
+    $res = Invoke-AgentqTimingsMain -LogDir $LogDir -Root $Root -Last $Last -Top $Top -Json:$Json -AllSlots:$AllSlots -WorktreeRoot $WorktreeRoot -NoSlots:$NoSlots -MaxLogsPerDir $MaxLogsPerDir -NoLastGreen:$NoLastGreen -GreenOnly:$GreenOnly -RefreshBaseline:$RefreshBaseline -FailOnRegression:$FailOnRegression -BaselinePath $BaselinePath -RegressionMult $RegressionMult -RegressionAbsSec $RegressionAbsSec
 } catch {
     # Never throw out of a reporting tool.
     Write-Output "agentq-timings: failed to read the recorded timings: $($_.Exception.Message)"
