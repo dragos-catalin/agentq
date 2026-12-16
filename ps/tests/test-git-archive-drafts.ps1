@@ -38,11 +38,27 @@ function New-Fixture {
   $root
 }
 
+  # A MUTANT can hang forever (measured 2026-12-16 in the land gate: this suite was killed by the runner's 25-min
+  # cap at 1552 s with 6 properties and 1 mutant already green - the next mutant never terminated, and a suite that
+  # eats the cap blocks every land). Every run of the tool is bounded; a hang is reported as `hang` so the caller can
+  # name it, counts as a KILL for a mutant, and is a hard failure for the baseline (a tool that never returns is broken).
+  function Invoke-Bounded([string]$sut, [string]$repo, [int]$TimeoutSec) {
+    $j = Start-Job -ArgumentList (, @('-NoProfile', '-File', $sut, '-Repo', $repo, '-IdleHours', '24', '-Push')) -ScriptBlock {
+      param($a) & pwsh @a 2>&1 | ForEach-Object { "$_" }
+    }
+    $done = $null -ne (Wait-Job $j -Timeout $TimeoutSec)
+    $out = @(Receive-Job $j -ErrorAction SilentlyContinue)
+    if (-not $done) { Stop-Job $j -ErrorAction SilentlyContinue }
+    Remove-Job $j -Force -ErrorAction SilentlyContinue
+    [pscustomobject]@{ out = $out; timedOut = (-not $done) }
+  }
+
 function Invoke-Case([string]$sut) {
   $root = New-Fixture
   try {
     $pBlob = (& git.exe -C $root rev-parse HEAD:old/phantom.txt).Trim()
-    $null = & pwsh -NoProfile -File $sut -Repo $root -IdleHours 24 -Push 2>&1
+    $r1 = Invoke-Bounded $sut $root 120
+    if ($r1.timedOut) { return @{ hang = $true } }
     $refs = @(& git.exe -C $root for-each-ref --format='%(refname)' refs/heads/drafts | Where-Object { $_ -match '\S' })
     $res = [ordered]@{
       phantom  = (Test-Path -LiteralPath (Join-Path $root 'old/phantom.txt')) -and (((& git.exe -C $root hash-object -- old/phantom.txt).Trim()) -eq $pBlob)
@@ -53,16 +69,19 @@ function Invoke-Case([string]$sut) {
     }
     Set-Content -LiteralPath (Join-Path $root 'b.txt') -Value 'BBB-MODIFIED' -NoNewline
     (Get-Item -LiteralPath (Join-Path $root 'b.txt')).LastWriteTime = (Get-Date).AddHours(-48)
-    $out2 = @(& pwsh -NoProfile -File $sut -Repo $root -IdleHours 24 -Push 2>&1 | ForEach-Object { "$_" })
+    $r2 = Invoke-Bounded $sut $root 120
+    if ($r2.timedOut) { return @{ hang = $true } }
+    $out2 = $r2.out
     $after = @(& git.exe -C $root for-each-ref --format='%(refname)' refs/heads/drafts | Where-Object { $_ -match '\S' }).Count
     $res.nodup = ($after -eq 1) -and (@($out2 | Where-Object { $_ -match 'nothing new' }).Count -ge 1)
-    return $res
+    $h = @{}; foreach ($k in $res.Keys) { $h[$k] = $res[$k] }; $h.hang = $false; return $h
   } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Output '--- baseline: the real tool must satisfy every property ---'
 $base = Invoke-Case $Sut
-foreach ($k in $base.Keys) { Check ([bool]$base[$k]) "property $k" }
+if ($base.hang) { Check $false 'baseline: the real tool returned within 120 s (it hung - a tool that never returns is broken)' }
+else { foreach ($k in $base.Keys | Where-Object { $_ -ne 'hang' }) { Check ([bool]$base[$k]) "property $k" } }
 
 Write-Output '--- mutation: each mutant must break at least one property ---'
 $src = Get-Content -LiteralPath $Sut -Raw
@@ -80,7 +99,7 @@ foreach ($m in $muts) {
   Set-Content -LiteralPath $mf -Value $body -Encoding utf8NoBOM
   try {
     $r = Invoke-Case $mf
-    $broken = @($r.Keys | Where-Object { -not [bool]$r[$_] })
+    $broken = if ($r.hang) { @('never-terminating') } else { @($r.Keys | Where-Object { $_ -ne 'hang' -and -not [bool]$r[$_] }) }
     $msg = if ($broken.Count) { "mutant KILLED: $($m.n) (broke: $($broken -join ','))" } else { "mutant SURVIVED - the suite is vacuous for: $($m.n)" }
     Check ($broken.Count -ge 1) $msg
   } finally { Remove-Item -LiteralPath $mf -Force -ErrorAction SilentlyContinue }
