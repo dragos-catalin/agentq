@@ -884,6 +884,43 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
       [Console]::Error.WriteLine($pyWarn)
     }
   }
+  # ---- scheduled tasks that run a console host DIRECTLY (2026-12-16, caught live) ------------------
+  # The flash the owner kept seeing at 20:13 was a SIBLING chat's one-shot retry task: `svchost` (the
+  # Task Scheduler) created `pwsh -File ...rs-land4-....ps1` with no console, so Windows gave it a NEW
+  # VISIBLE WindowsTerminal window in the FOREGROUND - and the task deleted itself after firing, which
+  # is why a task inventory shows nothing. The machine convention that never flashes is
+  # `wscript.exe <hidden-run.vbs> [--wait] <pwsh|powershell|cmd|node|...> ...`; S4U logon also works.
+  # This rule judges the TEXT of the registration command, so it fires before the task exists.
+  $schPos = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)schtasks(\.exe)?\b[^;|&]{0,400}?(/create|/change)\b[^;|&]{0,600}')
+  if ($schPos.Success) {
+    $trM = [regex]::Match($schPos.Value, "(?i)/tr\s+(""([^""]{1,400})""|'([^']{1,400})'|(\S{1,400}))")
+    if ($trM.Success) {
+      $trVal = "$($trM.Groups[2].Value)$($trM.Groups[3].Value)$($trM.Groups[4].Value)"
+      $trHidden = $trVal -match '(?i)hidden-run|wscript'
+      $trConsole = $trVal -match '(?i)(^|[\s''"])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|\s|$)'
+      if ($trConsole -and -not $trHidden -and $trVal -notmatch '^\s*\$') {
+        [Console]::Error.WriteLine('BLOCKED by guard-command hook: this registers a scheduled task that runs a console program DIRECTLY. The Task Scheduler owns no console, so every fire creates a NEW VISIBLE console window in the foreground (a sibling chat''s one-shot retry task flashed exactly this way at 20:13 today, then deleted itself).')
+        [Console]::Error.WriteLine('Register the task through the hidden runner instead:')
+        [Console]::Error.WriteLine('  /TR "wscript.exe C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait \"<pwsh.exe>\" -NoProfile -File \"<script.ps1>\""')
+        [Console]::Error.WriteLine('(S4U logon is the other flash-free variant.) If the visible console is intended, the owner must ask for it.')
+        Signal-Blocked 'visible console via scheduled task'
+        Deny-Exit -HardBlock -HardBlockNote 'a scheduled task without the hidden runner flashes a console window on EVERY fire'
+      }
+    }
+  }
+  $regPos = [regex]::Match($spText, '(?i)New-ScheduledTaskAction\b[^;|&]{0,300}')
+  if ($regPos.Success) {
+    $exM = [regex]::Match($regPos.Value, "(?i)-Execute\s+(""([^""]{1,200})""|'([^']{1,200})'|(\S{1,200}))")
+    if ($exM.Success) {
+      $exVal = "$($exM.Groups[2].Value)$($exM.Groups[3].Value)$($exM.Groups[4].Value)"
+      if ($exVal -and $exVal[0] -ne '$' -and $exVal -notmatch '(?i)wscript|hidden-run' -and $exVal -match '(?i)(pwsh|powershell|cmd|node|python|git|wsl|bash)(\.exe|\.cmd)?$') {
+        [Console]::Error.WriteLine('BLOCKED by guard-command hook: New-ScheduledTaskAction -Execute names a console host directly; the task will flash a visible console window on every fire (see the machine convention in scripts/ops/lib/hidden-task.ps1 with hidden-run.vbs).')
+        [Console]::Error.WriteLine('Use:  New-ScheduledTaskAction -Execute "wscript.exe" -Argument "<hidden-run.vbs> --wait \"<pwsh.exe>\" -NoProfile -File \"<script>\""')
+        Signal-Blocked 'visible console via task action'
+        Deny-Exit -HardBlock -HardBlockNote 'register through hidden-run.vbs (or S4U) so every fire stays windowless'
+      }
+    }
+  }
 }
 
 # pattern -> why it is blocked

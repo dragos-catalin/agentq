@@ -65,6 +65,13 @@ $cases = [ordered]@{
   'pythonw blocked'                    = @{ cmd = 'pythonw scripts/tray.py'; block = $true; rule = 'pyw-hide' }
   'python inline subprocess warns'     = @{ cmd = 'python -c "import subprocess; subprocess.run([''pwsh''])"'; flag = $true; rule = '' }
   'python inline with CREATE_NO_WINDOW allowed' = @{ cmd = 'python -c "import subprocess; subprocess.run([''pwsh''], creationflags=0x08000000)"'; block = $false; rule = '' }
+  # scheduled tasks that run a console host directly (caught live 20:13: a sibling chat's one-shot retry task)
+  'schtasks create pwsh direct blocked'= @{ cmd = 'schtasks /Create /TN rs-retry /SC ONCE /ST 21:00 /F /TR "pwsh -NoProfile -File E:\gh\.copilot-tmp\rs-land4.ps1"'; block = $true; rule = 'schtask-hide' }
+  'schtasks create cmd direct blocked' = @{ cmd = 'schtasks /Create /TN x /SC DAILY /TR "cmd /c echo hi"'; block = $true; rule = 'schtask-hide' }
+  'schtasks create via hidden-run allowed' = @{ cmd = 'schtasks /Create /TN x /SC ONCE /TR "wscript.exe C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait pwsh -File a.ps1"'; block = $false; rule = '' }
+  'schtasks query allowed'             = @{ cmd = 'schtasks /query /tn x /v /fo list'; block = $false; rule = '' }
+  'new-scheduledtaskaction pwsh blocked' = @{ cmd = 'New-ScheduledTaskAction -Execute ''pwsh.exe'' -Argument ''-NoProfile -File a.ps1'''; block = $true; rule = 'taskaction-hide' }
+  'new-scheduledtaskaction wscript allowed' = @{ cmd = 'New-ScheduledTaskAction -Execute ''wscript.exe'' -Argument ''C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait pwsh -File a.ps1'''; block = $false; rule = '' }
 }
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
@@ -93,6 +100,8 @@ $mutations = [ordered]@{
   'startproc-hide' = @('if ($spM.Success) {', 'if ($false) {')
   'cmdstart-hide'  = @('cmd(\.exe)?\b[^\r\n;|&]{0,80}?\s/c\s+', 'zzNEVERMATCHzz')
   'pyw-hide'       = @("if (`$pyProg -like 'pythonw*') {", 'if ($false) {')
+  'schtask-hide'   = @('if ($schPos.Success) {', 'if ($false) {')
+  'taskaction-hide' = @('if ($regPos.Success) {', 'if ($false) {')
 }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]
