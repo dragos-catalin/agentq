@@ -98,7 +98,7 @@ $map = [ordered]@{
   'bin\git-autosync.ps1' = 'bin\git-autosync.ps1'; 'tests\test-git-autosync.ps1' = 'bin\test-git-autosync.ps1'; 'tests\test-guard-shared.ps1' = 'hooks\test-guard-shared.ps1'; 'tests\test-autosync-wip-snapshot.ps1' = 'bin\test-autosync-wip-snapshot.ps1'
   # console-flash catcher (2026-12-16): the visible-window net, versioned so every install gets it.
   # The register script wires the 15-min task through hidden-run.vbs (a bare pwsh action would flash).
-  'bin\console-flash-catcher.ps1' = 'bin\console-flash-catcher.ps1'; 'bin\ensure-console-flash-catcher.ps1' = 'bin\ensure-console-flash-catcher.ps1'; 'bin\register-console-flash-catcher.ps1' = 'bin\register-console-flash-catcher.ps1'; 'tests\test-console-flash-catcher.ps1' = 'bin\test-console-flash-catcher.ps1'
+  'bin\console-flash-catcher.ps1' = 'bin\console-flash-catcher.ps1'; 'bin\ensure-console-flash-catcher.ps1' = 'bin\ensure-console-flash-catcher.ps1'; 'bin\register-console-flash-catcher.ps1' = 'bin\register-console-flash-catcher.ps1'; 'bin\console-flash-report.ps1' = 'bin\console-flash-report.ps1'; 'tests\test-console-flash-catcher.ps1' = 'bin\test-console-flash-catcher.ps1'
   # 2026-11-28: the snapshotter itself had a repo copy that the install never deployed (only the
   # git-wip-snapshot wrapper travelled), and its suite ran nowhere. Paired with the run-all.ps1 entry -
   # 'install wiring' pins the two, and the suite is handed <bin>\wip-snapshot.ps1 at run time.

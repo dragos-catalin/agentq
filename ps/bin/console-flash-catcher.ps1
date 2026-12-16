@@ -17,7 +17,8 @@
 # itself and never blocks anything. Log: <script dir>\console-flash-catch.jsonl (rotated at 64 MB).
 param(
     [int]$PollSec = 2,
-    [int]$SweepSec = 3,
+    [int]$SweepSec = 1,
+    [int]$NearSec = 10,
     [string]$LogPath = (Join-Path $PSScriptRoot 'console-flash-catch.jsonl')
 )
 $ErrorActionPreference = 'Continue'
@@ -88,11 +89,12 @@ $hosts = 'WindowsTerminal.exe','OpenConsole.exe','conhost.exe'
 
 $ring = New-Object System.Collections.Generic.List[object]
 $lastPoll = Get-Date
+$lastSweep = (Get-Date).AddSeconds(5)
 $seen = @{}
 $seq = 0
 
 [FlashCatcher]::Install() | Out-Null
-J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec })
+J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=2; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec })
 
 # Heartbeat: the ensure script (scheduled every 15 min) decides on THIS file's freshness instead of
 # scanning process command lines - a scan cannot tell this script from its own ensure/job wrappers,
@@ -106,20 +108,52 @@ function Beat {
 Beat
 
 function Dump-Window([string]$kind, [string]$hwnd, [int]$wpid, [string]$cls, [string]$title, [string]$state) {
-    $owner = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $wpid) -EA 0
+    # v2 (2026-12-16 evening): attribution is read from ONE process-table snapshot taken here, so a
+    # parent that dies a moment later is still named - the whole reason a transient flash used to land
+    # as owner=dead with an empty chain. Each near entry carries its parent chain and a src tag
+    # ('vscode' when the chain reaches the editor, 'other' otherwise): an integrated terminal never
+    # pops a window, so an 'other' entry next to a WINDOW event IS the suspect.
+    $map = @{}
+    foreach ($p in (Get-CimInstance Win32_Process -EA 0)) { $map[[int]$p.ProcessId] = $p }
+    $chainOf = {
+        param([int]$x)
+        $o = @()
+        for ($i = 0; $i -lt 5 -and $x -gt 0 -and $map.ContainsKey($x); $i++) {
+            $q = $map[$x]
+            $o += ($q.Name + ':' + $q.ProcessId)
+            $x = [int]$q.ParentProcessId
+        }
+        return ($o -join ' <- ')
+    }
+    $srcOf = {
+        param([int]$x)
+        for ($i = 0; $i -lt 7 -and $x -gt 0 -and $map.ContainsKey($x); $i++) {
+            $nm = $map[$x].Name
+            if ($nm -match '(?i)^Code( - Insiders)?\.exe$') { return 'vscode' }
+            $x = [int]$map[$x].ParentProcessId
+        }
+        return 'other'
+    }
+    $owner = $map[[int]$wpid]
     $kids = @()
     if ($owner -and $owner.Name -in $hosts) {
-        $kids = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $wpid) -EA 0 | ForEach-Object {
-            @{ pid = $_.ProcessId; name = $_.Name; cmd = ($_.CommandLine -replace '\s+',' '); created = $_.CreationDate }
+        $kids = @(foreach ($p in $map.Values) {
+            if ([int]$p.ParentProcessId -eq $wpid) { @{ pid = $p.ProcessId; name = $p.Name; cmd = ($p.CommandLine -replace '\s+',' '); created = $p.CreationDate } }
         })
     }
-    $near = @()
-    $cutN = (Get-Date).AddSeconds(-30)
-    $filter = ($consoleNames | ForEach-Object { "Name='$_'" }) -join ' OR '
-    $near = @(Get-CimInstance Win32_Process -Filter $filter -EA 0 | Where-Object { $_.CreationDate -gt $cutN } | ForEach-Object {
-        @{ pid = $_.ProcessId; ppid = $_.ParentProcessId; name = $_.Name; cmd = ($_.CommandLine -replace '\s+',' '); created = $_.CreationDate }
+    $cutN = (Get-Date).AddSeconds(-$NearSec)
+    $near = @(foreach ($p in $map.Values) {
+        if ($p.Name -in $consoleNames -and $p.CreationDate -gt $cutN) {
+            @{ pid = $p.ProcessId; ppid = $p.ParentProcessId; name = $p.Name; cmd = ($p.CommandLine -replace '\s+',' '); created = $p.CreationDate; chain = (& $chainOf ([int]$p.ProcessId)); src = (& $srcOf ([int]$p.ProcessId)) }
+        }
     })
-    J ([ordered]@{ ts=(Get-Date -Format o); kind=$kind; hwnd=$hwnd; pid=$wpid; owner=$(if($owner){$owner.Name}else{'dead'}); ownerCmd=$(if($owner){($owner.CommandLine -replace '\s+',' ')}else{''}); class=$cls; title=$title; state=$state; children=$kids; near=$near })
+    $nowT = Get-Date
+    $recent = @(foreach ($r in $ring.ToArray()) {
+        if ($r.t -gt $nowT.AddSeconds(-5)) {
+            @{ at = $r.t.ToString('HH:mm:ss.fff'); pid = $r.pid; name = $r.name; cmd = $r.cmd; chain = (& $chainOf ([int]$r.pid)); src = (& $srcOf ([int]$r.ppid)) }
+        }
+    })
+    J ([ordered]@{ ts=$nowT.ToString('o'); kind=$kind; hwnd=$hwnd; pid=$wpid; owner=$(if($owner){$owner.Name}else{'dead'}); ownerChain=$(& $chainOf ([int]$wpid)); ownerSrc=$(& $srcOf ([int]$wpid)); ownerCmd=$(if($owner){($owner.CommandLine -replace '\s+',' ')}else{''}); class=$cls; title=$title; state=$state; children=$kids; near=$near; recent=$recent })
 }
 
 try {
@@ -155,14 +189,17 @@ try {
             }
         }
 
-        foreach ($row in [FlashCatcher]::Sweep()) {
-            $f = $row.Split([char]1)
-            $key = 'S|' + $f[0] + '|' + $f[3]
-            if ($seen.ContainsKey($key)) { continue }
-            $seen[$key] = $true
-            Dump-Window 'SWEEP' $f[0] ([int]$f[1]) $f[2] $f[3] $f[4]
+        if (($now - $lastSweep).TotalSeconds -ge $SweepSec) {
+            $lastSweep = $now
+            foreach ($row in [FlashCatcher]::Sweep()) {
+                $f = $row.Split([char]1)
+                $key = 'S|' + $f[0] + '|' + $f[3]
+                if ($seen.ContainsKey($key)) { continue }
+                $seen[$key] = $true
+                Dump-Window 'SWEEP' $f[0] ([int]$f[1]) $f[2] $f[3] $f[4]
+            }
         }
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 120
     }
 } finally {
     [FlashCatcher]::Remove() | Out-Null
