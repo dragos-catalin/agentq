@@ -883,7 +883,37 @@ function Test-DoctorDaemons {
     foreach ($p in $parked) {
       Add-DoctorRow 'cloud-live' 'warn' $p.ws "parked by the cloud-down breaker until $(Iso $p.until): '$($p.reason)' - $($p.repos.Count) repo(s) fall back to LOCAL ($(@($p.repos) -join ', '))" "fix the workspace (pwsh -NoProfile -File E:\gh\vmui\infra\devcloud\workspace.ps1 -Ws $($p.ws)), then delete $Root\cloud-down\$($p.ws).json (it self-expires anyway)"
     }
-    Add-DoctorSummary 'cloud-live' "$($seen.Count) workspace(s) referenced by cloudWorkspaces: $($parked.Count) parked (falling back to LOCAL)"
+    # The breaker is only ONE way a lane goes dark, and it is NOT the common one. A lane that is idle
+    # SUSPENDS ITSELF (the runner suspends the VM after IdleMin), so its heartbeat goes stale BY DESIGN and
+    # the lane is ASLEEP, not dead - a gate WAKES it in ~60 s (`agentq-cloud -Prewake`). The case worth
+    # shouting about is a repo for which NO member lane is live: its gate can only prewake (if the VM is
+    # there to wake) or run on the workstation. Measured 2026-12-15: `agentq` was mapped to a single
+    # `ws-agentq` whose heartbeat had frozen and whose ssh times out, and every agentq land silently took
+    # the 90-min LOCAL path while this check reported `0 parked` and looked green.
+    $LaneHeartbeatMaxSec = 240
+    $bucket = 'dragos-devcloud-devcloud-jobs'
+    $stale = @(); $dark = @()
+    if ($env:AGENTQ_DOCTOR_NO_QUEUE -ne '1') {
+      $liveWs = @{}
+      foreach ($w in @($seen.Keys)) {
+        $age = $null
+        try {
+          $hb = (& gcloud storage cat "gs://$bucket/ws/$w/heartbeat" 2>$null | Out-String).Trim()
+          if ($hb -match '"at":"([^"]+)"') { $age = [int]((Now) - (ParseUtc $Matches[1])).TotalSeconds }
+        } catch { }
+        $repos = @($map.GetEnumerator() | Where-Object { @(Get-CloudWorkspaceMembers $_.Value) -contains $w } | ForEach-Object { $_.Key })
+        if ($null -ne $age -and $age -lt $LaneHeartbeatMaxSec) { $liveWs[$w] = $true } else { $stale += [pscustomobject]@{ ws = $w; age = $age; repos = $repos } }
+      }
+      foreach ($s in $stale) {
+        $what = if ($null -eq $s.age) { 'no heartbeat published' } else { "last heartbeat $([math]::Round($s.age / 60.0, 1)) min ago" }
+        Add-DoctorRow 'cloud-live' 'warn' $s.ws "no LIVE runner ($what): an idle workspace suspends itself, so this is 'asleep' unless a wake fails - $($s.repos.Count) repo(s) map here ($(@($s.repos) -join ', '))" "a gate wakes it by itself (agentq-cloud -Ws $($s.ws) -Prewake, ~60 s); if the wake fails those repos fall back to LOCAL"
+      }
+      $dark = @($map.GetEnumerator() | Where-Object { -not @(Get-CloudWorkspaceMembers $_.Value) | Where-Object { $liveWs.ContainsKey("$_") } } | ForEach-Object { $_.Key })
+      if ($dark.Count) {
+        Add-DoctorRow 'cloud-live' 'fail' 'repos' "$($dark.Count) repo(s) have NO live lane at all and no parked workspace to explain it: $($dark -join ', ') - every gate of theirs is a prewake at best and a LOCAL run otherwise" 'provision/repair a lane for them (E:\gh\vmui\infra\devcloud\workspace.ps1 -Ws <ws>) or accept the local cost knowingly'
+      }
+    }
+    Add-DoctorSummary 'cloud-live' "$($seen.Count) workspace(s) referenced by cloudWorkspaces: $($parked.Count) parked, $($stale.Count) with no live runner ($(if ($dark.Count) { "$($dark.Count) repo(s) with NO live lane" } else { 'every repo has at least one live lane' }))"
   }
 
   # ---- 4e. land-wait: a shared workspace is only a COST when a second job actually waits ------------
