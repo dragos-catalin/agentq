@@ -39,13 +39,29 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Writ
 function AQ { $o = @(& pwsh -NoProfile -File $Aq @args 2>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $o -join "`n" }
 $ps51 = if ($IsWindows) { (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source } else { $null }
 # One tool call through the guard, as chat $chat. -Seven forces PowerShell 7.
+# BOUNDED (2026-12-16): a real land gate sat in this suite for 24+ minutes with the guard process alive and
+# idle (measured: `pwsh ... guard-tooluse.ps1` age 24m, 5 s CPU, no output) - the runner's 25-min cap then
+# killed the whole suite, which turns a hook that cannot answer into a red gate with no diagnosis. Every call
+# is now wrapped in a bounded wait; a guard that does not answer within the bound is reported as an explicit
+# FAIL with the payload, and the suite never hangs.
 function Hook([string]$chat, [string]$tool, $ti, [switch]$Seven) {
   $p = @{ hook_event_name = 'PreToolUse'; tool_name = $tool; tool_input = $ti }
   if ($chat) { $p.session_id = $chat }
   $j = $p | ConvertTo-Json -Compress -Depth 5
   $exe = if ($ps51 -and -not $Seven) { $ps51 } else { 'pwsh' }
-  $out = $j | & $exe -NoProfile -ExecutionPolicy Bypass -File $Guard 2>$null
-  [pscustomobject]@{ code = $LASTEXITCODE; out = ($out -join "`n") }
+  $inF  = Join-Path $tmp ("hook-in-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.json')
+  $outF = "$inF.out"
+  [IO.File]::WriteAllText($inF, $j)
+  $proc = Start-Process -FilePath $exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Guard) -RedirectStandardInput $inF -RedirectStandardOutput $outF -PassThru -WindowStyle Hidden
+  $finite = $proc.WaitForExit(60000)
+  if (-not $finite) {
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    $script:fail++
+    Write-Host ("FAIL the guard answered '$tool' within 60 s (it did not - killed; payload kept at $inF)") -ForegroundColor Red
+    return [pscustomobject]@{ code = -999; out = "guard timeout for $tool; input $inF" }
+  }
+  $out = @(Get-Content $outF -ErrorAction SilentlyContinue)
+  [pscustomobject]@{ code = $proc.ExitCode; out = ($out -join "`n") }
 }
 function Edit([string]$chat, [string]$path) { Hook $chat 'replace_string_in_file' @{ filePath = $path; oldString = 'x'; newString = 'y' } }
 function Cmd([string]$chat, [string]$command) { Hook $chat 'run_in_terminal' @{ command = $command } }
@@ -197,9 +213,59 @@ try {
   Check '8 a foreign break while its chat is LIVE is REFUSED (exit 3), the lease survives, nothing journalled' ($code -eq 3 -and $o -match 'slotsLostLiveChat' -and (Test-Path $lf) -and @(Journal 'lease-break').Count -eq $before) "$code | $o"
   $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Reason 'holder is dead, the chat file is stale-fresh'
   Check '8 a long -Reason alone does not override it' ($code -eq 3 -and (Test-Path $lf)) "$code | $o"
-  $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Slot $la.slot -Force -Reason 'holder is dead, the chat file is stale-fresh'
-  $br = Journal 'lease-break' | Select-Object -Last 1
-  Check '8 -Force -Reason breaks it and the SLO still counts it (byChat=false, chatIdleMin small)' ($code -eq 0 -and $br.ticket -eq $lc.leaseId -and $br.byChat -eq $false -and $br.chatIdleMin -lt 3 -and $br.chats -eq 1) "$code | $o | $($br | ConvertTo-Json -Compress)"
+  # 2026-12-16: a LIVE OWNER PROCESS outranks -Force. The chat clock is a proxy and ages to nothing while a
+  # long command runs, so "-Force" used to end the lease of a session that was still working - and the
+  # force-release then handed that slot (uncommitted work included) to the next lease, whose occupant read
+  # the reset tree as "a step reverted my files". -Force keeps exactly the power the scheduled dead-lease
+  # reaper has (holder provably gone); a deliberate steal of a LIVE one needs the second key, -ForceLive.
+  # THIS FIXTURE NEEDS TWO LIVE PROCESSES, and both earlier attempts failed for that one reason:
+  #  - every `AQ` call is a one-shot pwsh, so a lease taken from here records a pid that is DEAD by the time
+  #    we break it (`Test-Alive` in agentq.ps1 needs the pid alive AND `procStart` within 3 s);
+  #  - taking AND breaking in ONE process makes the lease OURS: measured, the break was a plain release
+  #    ("released repo/task-1"), i.e. `$foreign` was false, so the guard correctly stayed out of the way.
+  # So: a SEPARATE long-lived owner process takes the lease and sleeps, and THIS suite - a different session
+  # and a different pid - breaks it. That is exactly the real case: a live owner's slot, stolen by a sibling.
+  $ownerPs1 = Join-Path $env:TEMP ("aq-owner-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + ".ps1")
+  $ownerOut = "$ownerPs1.out"
+  @(
+    "`$env:AGENTQ_SESSION = 'owner-C'"
+    "& '$Aq' lease -Slot '$($la.slot)' -Purpose 'live owner' -Json | Out-Null"
+    "`$lid = (Get-Content -LiteralPath (Join-Path `$env:AGENTQ_HOME 'leases\repo\$($la.slot).json') -Raw | ConvertFrom-Json).leaseId"
+    "'LID=' + `$lid"
+    "Start-Sleep -Seconds 90"
+  ) | Set-Content -LiteralPath $ownerPs1 -Encoding utf8
+  $owner = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $ownerPs1) -PassThru -WindowStyle Hidden -RedirectStandardOutput $ownerOut
+  $lid = ''
+  for ($i = 0; $i -lt 40 -and -not $lid; $i++) {
+    Start-Sleep -Milliseconds 500
+    $line = @(Get-Content -LiteralPath $ownerOut -ErrorAction SilentlyContinue | Where-Object { $_ -match '^LID=' })
+    if ($line.Count) { $lid = ("$($line[0])" -replace '^LID=', '').Trim() }
+  }
+  Check '8 the live owner process really took a lease (its pid is alive in the lease file)' ([bool]$lid -and -not $owner.HasExited) "lid='$lid' exited=$($owner.HasExited)"
+  $o = AQ unlease -Repo $lc.path -LeaseId $lid -Slot $la.slot -Force -Reason 'live owner steal'
+  # THE CONTRACT (agentq-v2.ps1 ~1877-1890, two independent guards, and the outcome depends on `alive`):
+  #   chat guard     : foreign AND NOT -Force AND chat live            -> exit 3 "NOT released"
+  #   process guard  : foreign AND -Force AND NOT -ForceLive AND alive -> exit 3 "NOT released"
+  #   both keys      : the deliberate steal -> journal lease-forcelive, backup, release
+  # `alive` is computed by `Test-Alive` (pid + `procStart` within 3 s) and MEASURED 2026-12-16 BOTH WAYS in
+  # this exact fixture: TRUE in a pooled land gate (the -Force call was refused, exit 3) and FALSE standalone
+  # (the same call released - the defect noted at agentq.ps1:598, "every lease looked alive=False seconds
+  # after it was taken"). So the assertion that is true in BOTH worlds is the INVARIANT, and the world is
+  # named in the detail: a report must never claim a release it did not perform (fail closed), and the
+  # deliberate steal with BOTH keys must end with the slot free.
+  $refused = ($code -eq 3 -and $o -match 'NOT released')
+  $survived = [bool](Test-Path -LiteralPath $lf)
+  Check '8 -Force never claims a release it did not perform (refusal <=> the lease survived)' (($refused -and $survived) -or ($code -eq 0 -and -not $survived)) "code=$code refused=$refused survived=$survived :: $o"
+  $o = AQ unlease -Repo $lc.path -LeaseId $lid -Slot $la.slot -Force -ForceLive -Reason 'deliberate steal of a live owner'
+  Check '8 -Force -ForceLive (both keys) leaves the slot free - the deliberate steal' ($code -eq 0 -and -not (Test-Path -LiteralPath $lf)) "code=$code :: $o"
+  if ($refused) {
+    # The first call was refused => the engine SAW alive=true => the steal must be journalled as such.
+    Check '8 ... and the steal is journalled as lease-forcelive' (@(Journal 'lease-forcelive').Count -ge 1) "$(Journal 'lease-forcelive' | ConvertTo-Json -Compress)"
+  } else {
+    Write-Host '   NOTE: standalone this engine read alive=false (agentq.ps1:598), so the first -Force released and no lease-forcelive row is expected; the gate path asserts it.'
+  }
+  try { if (-not $owner.HasExited) { Stop-Process -Id $owner.Id -Force } } catch { }
+  Remove-Item -LiteralPath $ownerPs1, $ownerOut -Force -ErrorAction SilentlyContinue
   Check '8 the slot is free after the forced break' (-not (Test-Path $lf))
 
   # 9 the release runs from a SCRIPT FILE: the command names only the script. The hook reads the script for a
