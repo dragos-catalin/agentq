@@ -136,5 +136,32 @@ try {
   $env:AGENTQ_SESSION = 'owner-A'
   $st = AQ note -Message 'holder A is back'
   Check 'F1 the displaced holder is notified' ($st -match 'NOTICE your lease' -and $st -match 'lease-takeover') $st
+
+  # ---- G. a RE-LEASE of a slot the caller is ALREADY working in must NOT wipe its uncommitted work
+  # (2026-12-16). `Initialize-Slot` reset every leased slot it was handed with `checkout -f --detach` +
+  # `clean -fdq`, so a chat that re-leased its own slot got a CLEAN tree back at the OLD commit - and every
+  # writer read that as "a step reverted the tracked files". That is exactly the live report: origin/main
+  # kept all 267 domains while the slot's working tree had lost the uncommitted 6 that w4.mjs had written.
+  # `-Preserve` keeps a tree whose HEAD is already the lease base (or which is already on the requested
+  # branch) instead of resetting it away - and only when that tree is the CALLER's own work, so a FOREIGN
+  # takeover still gets a clean tree (H below proves the other half of that rule).
+  $env:AGENTQ_SESSION = 'owner-B'
+  Remove-Item Env:AGENTQ_CHAT_ID -ErrorAction SilentlyContinue
+  # An aged marker for an UNRELATED chat: Test-LeaseChatMine must be false, so the D7 "hand the slot back as
+  # it is" arm cannot be what saves the tree - Initialize-Slot has to be the one that preserves it.
+  [IO.File]::WriteAllText((Join-Path $env:AGENTQ_HOME 'chats\.last.json'), (@{ chatId = 'chat-none'; at = [DateTime]::UtcNow.AddHours(-2).ToString('o') } | ConvertTo-Json -Compress))
+  [IO.File]::WriteAllText((Join-Path $la.path 'a.txt'), "a`nTRACKED-EDIT`n")   # a TRACKED modification
+  Wip $la.path 'G'                                                            # plus an untracked file
+  Age $lf 30
+  # MEASURED 2026-12-16 inside a real land gate: this line asked for the HARDCODED `task-1` while the suite
+  # already held $la.slot, and under 4-way gate contention another session owned task-1, so the call answered
+  # `waiting for a free task slot ... within N min` and G1-G3 all failed with that message instead of a verdict
+  # on the tree. The pin is about a re-lease of the SAME slot, so ask for the one this suite holds - a re-lease
+  # by its own session is what `-Preserve` exists for - and assert the setup so a refusal names itself.
+  $out = AQ lease -Purpose 'work B again' -Slot $la.slot -Wait -MaxMin 5
+  Check 'G0 the re-lease of my own slot was granted (setup for G1-G3)' ($LASTEXITCODE -eq 0 -and "$out" -notmatch 'waiting for a free') "code=$LASTEXITCODE :: $out"
+  Check 'G1 the tracked edit SURVIVES a re-lease of the same slot' ((Get-Content (Join-Path $la.path 'a.txt') -Raw) -match 'TRACKED-EDIT') $out
+  Check 'G2 the untracked file survives too' (Test-Path (Join-Path $la.path 'wip-G.txt')) $out
+  Check 'G3 the lease says the tree was kept (never a silent reset)' ($out -match 'LEFT AS IT IS') $out
 } finally { Pop-Location; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }
