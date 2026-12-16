@@ -221,6 +221,7 @@ $map = [ordered]@{
   # 2026-11-30: a scheduled-task registrar must not launch a console host directly (it flashed a window
   # every tick). Paired with the run-all.ps1 entry in this same commit - 'install wiring' pins the two.
   'tests\test-task-actions-hidden.ps1' = 'bin\test-task-actions-hidden.ps1'
+  'tests\test-start-process-hidden.ps1' = 'bin\test-start-process-hidden.ps1'
   # 2026-11-28: OQ-004's second red as a ratchet (the floor file travels WITH the suite - the suite
   # resolves it beside itself, so an installed suite without it cannot run), and the freshness gate that
   # stops verify-resident.ps1 measuring a live copy other than this checkout's. Paired with the
