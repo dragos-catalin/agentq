@@ -38,7 +38,8 @@ $work = Join-Path $fx 'scratch'
 $logs = Join-Path $fx 'repo\.copilot-tmp\build-logs'
 $logs2 = Join-Path $fx 'codai\.copilot-tmp\build-logs'
 $logs3 = Join-Path $fx 'empty\.copilot-tmp\build-logs'
-New-Item -ItemType Directory -Force -Path $work, $logs, $logs2, $logs3 | Out-Null
+$logs4 = Join-Path $fx 'par\.copilot-tmp\build-logs'
+New-Item -ItemType Directory -Force -Path $work, $logs, $logs2, $logs3, $logs4 | Out-Null
 Note "fixture: $fx"
 
 # Three synthetic runs. The two suites are deliberately CROSSED: `guard forms` is slower on its LAST
@@ -55,6 +56,16 @@ $run2 = @(
     'deploy guard    exit=0 pass=12 fail=0 sec=20'
     '=== exit 0 after 40s'
 )
+# The SHAPES a `-Parallel` gate actually emits (2026-12-16): the pool note after `sec=`, and the absolute
+# window run-all now adds. The old parser was anchored after `sec=` and dropped BOTH, so the profiler was
+# blind to exactly the runs an agent profiles. These two lines are the pin: each must produce a row, and
+# the window must not corrupt name/exit/pass/fail/sec.
+$run2b = @(
+    'guard forms     exit=0 pass=61 fail=0 sec=12 t0=04:10:31 t1=04:10:43'
+    'deploy guard    exit=0 pass=12 fail=0 sec=34 t0=04:10:31 t1=04:11:05 (pooled: wall-clock under contention; -Only ''deploy guard'' for its own cost)'
+    'TOTAL sec=40 suites=2 failed=0 skipped=0'
+    '=== exit 0 after 40s'
+)
 $run3 = @(
     # a TRUNCATED result line: it names a suite and carries no sec=. It must be counted as suspicious
     # and skipped - never a run, never a reason to lose the suites around it.
@@ -68,6 +79,9 @@ $run3 = @(
 Set-Content -LiteralPath (Join-Path $logs '20261101-100000-pwsh-NoProfile-File-ps-devcloud-gate-ps1.log') -Value $run1 -Encoding ascii
 Set-Content -LiteralPath (Join-Path $logs '20261102-100000-pwsh-NoProfile-File-ps-devcloud-gate-ps1.log') -Value $run2 -Encoding ascii
 Set-Content -LiteralPath (Join-Path $logs '20261103-100000-pwsh-NoProfile-File-ps-devcloud-gate-ps1.log') -Value $run3 -Encoding ascii
+# the -Parallel shapes (pool note + absolute window) live in their own dir so the three-run counts above
+# stay untouched.
+Set-Content -LiteralPath (Join-Path $logs4 '20261105-100000-pwsh-NoProfile-File-ps-devcloud-gate-ps1.log') -Value $run2b -Encoding ascii
 
 # codai's own gate-run driver shape, plus the three noise lines that must NOT become rows.
 Set-Content -LiteralPath (Join-Path $logs2 '20261104-100000-pwsh-NoProfile-File-scripts-ci-gate-run-mjs.log') -Encoding ascii -Value @(
@@ -228,6 +242,26 @@ Check 'MUTATION: a median taken from the count is DETECTED' ((Row 'guard forms' 
 $mFmt = New-Mutant '$v.ToString($fmt, $script:Inv)' "[string]::Format(`$script:Inv, `$fmt, `$v)" 'render'
 $fmtRes = Get-Rows $mFmt
 Check 'MUTATION: a formatter that swallows the value (every row 0.0) is DETECTED' ((Row 'guard forms' $fmtRes).LastSec -ne 30) "mutant lastSec=$((Row 'guard forms' $fmtRes).LastSec)"
+
+# --- 8. the -Parallel line shapes are READ (2026-12-16) -----------------------------------------------
+# run-all appends `(pooled: ...)` under -Parallel and, since the same date, a `t0=.. t1=..` window. The
+# parser was anchored right after `sec=`, so every suite line of a PARALLEL gate was silently dropped
+# from the profiler - the exact runs an agent profiles. MUTATION basis: restore that anchor and this
+# block reads 0 rows.
+$par = Invoke-Timings $module @('-LogDir', $logs4, '-Json', '-NoLastGreen')
+$prows = @()
+try { $prows = @(ConvertFrom-Json -InputObject $par.Out) } catch { $prows = @() }
+Check 'a -Parallel line with the pool note AND the t0/t1 window is read (2 rows)' ($par.Exit -eq 0 -and @($prows).Count -eq 2) "exit=$($par.Exit) rows=$(@($prows).Count) $($par.Err)"
+$pf = @($prows | Where-Object { $_.Suite -eq 'guard forms' })[0]
+$pd = @($prows | Where-Object { $_.Suite -eq 'deploy guard' })[0]
+Check 'the trailing window does not corrupt sec (12 and 34)' ($pf.LastSec -eq 12 -and $pd.LastSec -eq 34) "guard=$($pf.LastSec) deploy=$($pd.LastSec)"
+Check 'the pool note is not swallowed into the suite name' ("$($pf.Suite)" -eq 'guard forms' -and "$($pd.Suite)" -eq 'deploy guard') "'$($pf.Suite)' / '$($pd.Suite)'"
+# Non-vacuity: put the OLD anchor back (nothing may follow `sec=`) and the parallel log must yield NO row.
+$mPar = New-Mutant '(?:\s+t0=(?<t0>\d{2}:\d{2}:\d{2})\s+t1=(?<t1>\d{2}:\d{2}:\d{2}))?\s*(?:\((?<note>[^)]*)\))?\s*$' '\s*$' 'par'
+$mParRes = Invoke-Timings $mPar @('-LogDir', $logs4, '-Json', '-NoLastGreen')
+$mParRows = @()
+try { $mParRows = @(ConvertFrom-Json -InputObject $mParRes.Out) } catch { $mParRows = @() }
+Check 'MUTATION: the old anchor (nothing after sec=) is DETECTED (0 rows from the parallel log)' (@($mParRows).Count -eq 0) "mutant rows=$(@($mParRows).Count)"
 
 # --- done ----------------------------------------------------------------------------------------------
 Write-Output "agentq-timings: pass=$pass fail=$fail"
