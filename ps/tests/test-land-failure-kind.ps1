@@ -62,6 +62,14 @@ $r = K 1 300 @() "Error: Cannot find module '@codai/config'"
 Check 'A: a missing-module log -> infra, not red' ($r.kind -eq 'infra') "got: $($r.kind)"
 $r = K 1 300 @() 'bash: line 1: ./run.sh: /bin/bash^M: bad interpreter'
 Check 'A: a bad-interpreter log -> infra' ($r.kind -eq 'infra') "got: $($r.kind)"
+# MEASURED 2026-12-16: a RED platform gate was reported to the fleet as `kind: infra` ("the runner could
+# not start the command") because its 1 MB log mentioned `no such file or directory` somewhere inside the
+# MEMBERS' own output. Two pins, both directions: the runner's own FAILED marker wins over any coincidental
+# phrase, and the bare phrase alone is no longer evidence about the runner at all.
+$r = K 1 66 @() "gate-run: 0.03s  gate:journal  pass`n`ngate-run: FAILED`n x gate:land: FAILED in the platform gate (pnpm gate:platform)`n`nsee: no such file or directory"
+Check 'A: the platform gate RUN marker wins over a coincidental phrase -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+$r = K 1 66 @() 'a member printed: no such file or directory while probing a missing fixture'
+Check 'A: a bare "no such file or directory" alone is NOT infra' ($r.kind -eq 'red') "got: $($r.kind)"
 $r = K 1 300 @() "AssertionError: expected 3 to equal 4"
 Check 'A: an assertion log -> red (a real test failure)' ($r.kind -eq 'red') "got: $($r.kind)"
 $r = K 1 300 @('') ''

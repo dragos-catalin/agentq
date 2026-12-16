@@ -3065,6 +3065,17 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
   if ($infraCodes.ContainsKey($ExitCode)) { return @{ kind = 'infra'; why = "exit $ExitCode - $($infraCodes[$ExitCode])" } }
+  # MEASURED 2026-12-16: the platform gate RAN, executed its members and reported a real failure -
+  # `gate-run: FAILED` / `✗ gate:land: FAILED in the platform gate` - and the verdict still came back
+  # `kind: infra` ("the runner could not start the command"), because a 1 MB gate log mentions the phrase
+  # "no such file or directory" somewhere inside the output of the members themselves. That is the
+  # expensive direction the note below warns about: an infra verdict tells the agent its TOPIC is fine and
+  # the machine is at fault, so it re-lands instead of fixing the red member. A positive marker that the
+  # gate itself produced a content verdict therefore WINS over any coincidental substring: the machinery
+  # demonstrably worked, so whatever failed is content. Kept narrow (the platform runner's own lines).
+  if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate')) {
+    return @{ kind = 'red'; why = 'the platform gate ran and reported FAILED (a member is red; no member name was parsed)' }
+  }
   # No member was named: a signature in the log can still tell the two apart (an exit 1 whose gate log says
   # "Cannot find module" is not the topic's defect). The patterns are deliberately SPECIFIC: a bare `ENOENT`
   # or a `timeout`-looking word appears in too many healthy logs, and a pattern that over-matches turns a
@@ -3073,7 +3084,11 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
     @{ re = '(?i)cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND'; why = 'a required file or module is missing (an install that did not happen)' }
     @{ re = '(?i)is not recognized as a name of a cmdlet|is not recognized as an internal|command not found'; why = 'the runner could not execute the command (wrong platform or missing host)' }
     @{ re = '(?i)\btimed out\b|\bSTALLED\b'; why = 'the gate or its queue timed out' }
-    @{ re = '(?i)no such file or directory|bad interpreter'; why = 'the runner could not start the command' }
+    # NARROWED 2026-12-16: the bare phrase `no such file or directory` matched ANY member's output (a gate
+    # that legitimately probes a missing file, a checker naming the path it wants), so it reclassified real
+    # content failures as infra - measured on the codai platform gate. Only the SHELL-level forms mean "the
+    # runner could not start the command", and each is anchored to the interpreter/exec failure itself.
+    @{ re = '(?i)bad interpreter|"/usr/bin/env:" .*no such file or directory|(?m)^[^\r\n]{0,200}:\s*not found\s*$|cannot execute binary file|Exec format error'; why = 'the runner could not start the command' }
     @{ re = '(?i)out of memory|cannot allocate memory|\bOOM\b'; why = 'the runner ran out of memory' }
     @{ re = '(?i)authentication failed|could not read from remote|not on the remote|non-fast-forward'; why = 'a git network step failed' }
   )
