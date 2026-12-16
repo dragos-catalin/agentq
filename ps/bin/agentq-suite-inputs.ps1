@@ -126,6 +126,39 @@ $script:AqSuiteInputMap = [ordered]@{
     # suite drives both (the module is also the reason the suite exists - a batch that silently dropped
     # repos would still exit 0, so this is the only place the split is proven).
     'trackers'                = @('ps/bin/agentq-trackers.ps1', 'ps/bin/agentq.ps1', 'ps/tests/test-agentq-trackers.ps1')
+        # --- the 20 suites that had NO entry at all (measured 2026-12-16) ---------------------------------
+        # `Resolve-AqSuiteInputDecision` gives an UNKNOWN suite `force-run`, so a suite with no entry can never
+        # be skipped. 23 of the 70 gate suites were in that state, which is why an engine-only change selected
+        # 58 suites - 35 declared + every undeclared one - and why ANY single-file change paid for all of them.
+        # Each declaration below is DERIVED, not guessed: the suite's own file plus every
+        # ps/(bin|devcloud|hooks)/*.ps1 path that file itself names (a grep over the suite source), which is
+        # the complete set of machinery it can observe. A declaration that is too NARROW is the one mistake
+        # that skips a suite that should have run, so the completeness of this map is itself asserted by the
+        # `gate input selection` suite: a suite in gateSuites with no entry here is a FAILURE, not a default.
+        # `tracker lint` and `tracker schema` are DELIBERATELY absent - their drivers live in a sibling
+        # checkout (E:\gh\standard\tools\*.test.mjs) that no repo-relative glob can express, so they keep
+        # always running instead of declaring a glob that could never match.
+        'archive drafts'          = @('ps/tests/test-git-archive-drafts.ps1')
+        'agentq priority'         = @('ps/tests/test-agentq-priority.ps1')
+        'release slot exclusive'  = @('ps/tests/test-release-slot-exclusive.ps1')
+        'pregate slot'            = @('ps/tests/test-pregate-slot.ps1')
+        'land failure kind'       = @('ps/tests/test-land-failure-kind.ps1')
+        'stalled reap hook'       = @('ps/tests/test-stalled-reap-hook.ps1')
+        'session key'             = @('ps/tests/test-session-key.ps1')
+        'journal ts'              = @('ps/tests/test-agentq-journal-ts.ps1')
+        'dev vm guard'            = @('ps/tests/test-dev-vm-guard.ps1')
+        'text encoding'           = @('ps/tests/test-text-encoding.ps1')
+        'resident freshness'      = @('ps/tests/test-verify-resident-freshness.ps1')
+        'resident deadline'       = @('ps/tests/test-resident-deadline.ps1')
+        'task actions hidden'     = @('ps/tests/test-task-actions-hidden.ps1')
+        'hook reachability'       = @('ps/hooks/hook-pre.ps1', 'ps/hooks/nudge-parallel.ps1', 'ps/tests/test-hook-reachability.ps1')
+        'perf'                    = @('ps/tests/test-agentq-perf.ps1')
+        'recipes'                 = @('ps/tests/test-recipes.ps1')
+        'git net timeout'         = @('ps/tests/test-git-net-timeout.ps1')
+        'gate suites exist'       = @('ps/tests/test-gate-suites-exist.ps1')
+        'install drift'           = @('ps/tests/test-install-drift.ps1')
+        'profiler regression'     = @('ps/tests/test-agentq-profile.ps1')
+        'slo second red'          = @('ps/tests/slo-second-red.test.mjs', 'ps/tests/slo-second-red-baseline.json')
 }
 
 # --- inputs whose change invalidates the whole map -------------------------------------------------
@@ -254,7 +287,11 @@ function Resolve-AqSuiteInputDecision {
 
     $verdict = 'force-run'; $reason = ''; $globs = @()
 
-    if (-not $Base -or -not "$Base".Trim()) {
+    # A caller that ALREADY has the changed-path list (agentq's land narrowing: the diff between the
+    # pre-gate's TREE and the tree about to be pushed - not an `A...B` commit range, so git's three-dot
+    # form cannot express it) needs no base: the range was resolved by the caller. Without this the guard
+    # would force-run every suite and the narrowing would be silently lost.
+    if ((-not $Base -or -not "$Base".Trim()) -and $null -eq $ChangedPaths) {
         $reason = 'no base commit given - cannot diff a range'
     } else {
         # case-insensitive lookup, like run-all's suite resolution
@@ -299,25 +336,45 @@ function Select-AqSuites {
         [string]$RepoRoot = '.',
         $Map,
         [string[]]$GlobalGlobs,
+        # A caller-supplied path list. Used when the range is not a commit range (agentq's land diffs the
+        # pre-gate's tree against the tree about to be pushed), so the module never shells out to git.
+        [string[]]$ChangedPaths,
         [switch]$Force
     )
     if ($null -eq $Map) { $Map = Get-AqSuiteInputMap }
     if ($null -eq $GlobalGlobs) { $GlobalGlobs = Get-AqGlobalInputGlobs }
 
     $globalChanged = $false; $globalReason = ''
-    $changedPaths = @()
+    # NOTE the name: `$changedPaths` would BE the parameter `$ChangedPaths` (PowerShell variable names are
+    # case-INSENSITIVE), so `$changedPaths = @()` silently REPLACED whatever the caller passed and the
+    # selection collapsed to "nothing changed" - every suite that declares inputs skipped. Measured
+    # 2026-12-16 on this very fix. Keep this local distinctly named.
+    $deltaPaths = @()
     if ($Force) { $globalChanged = $true; $globalReason = '-Force' }
+    elseif ($null -ne $ChangedPaths) {
+        # The caller resolved the range. The GLOBAL globs are still checked against it: a changed global
+        # input must force the full list even when the caller computed a narrow delta, or a suite outside
+        # the delta could be skipped on the strength of an input that did move.
+        $deltaPaths = @($ChangedPaths)
+        $globals = @($GlobalGlobs | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        foreach ($g in $globals) {
+            $rx = ConvertFrom-AqGlob $g
+            if ($null -eq $rx) { $globalChanged = $true; $globalReason = "a global input glob is unusable ('$g') - running every suite"; break }
+            $hit = @($deltaPaths | Where-Object { "$_" -match $rx })
+            if ($hit.Count) { $globalChanged = $true; $globalReason = "global input changed: $($hit -join ', ')"; break }
+        }
+    }
     elseif (-not $Base -or -not "$Base".Trim()) { $globalChanged = $true; $globalReason = 'no base commit - cannot prove the selection' }
     else {
         $cp = Get-AqChangedPaths -RepoRoot $RepoRoot -Base $Base -Head $Head
         if (-not $cp.Ok) { $globalChanged = $true; $globalReason = 'cannot read the changed-path range (git error)' }
         else {
-            $changedPaths = $cp.Paths
+            $deltaPaths = $cp.Paths
             $globals = @($GlobalGlobs | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
             foreach ($g in $globals) {
                 $rx = ConvertFrom-AqGlob $g
                 if ($null -eq $rx) { $globalChanged = $true; $globalReason = "a global input glob is unusable ('$g') - running every suite"; break }
-                $hit = @($changedPaths | Where-Object { "$_" -match $rx })
+                $hit = @($deltaPaths | Where-Object { "$_" -match $rx })
                 if ($hit.Count) { $globalChanged = $true; $globalReason = "global input changed: $($hit -join ', ')"; break }
             }
         }
@@ -328,7 +385,7 @@ function Select-AqSuites {
         if ($globalChanged) {
             $decisions += [pscustomobject]@{ Suite = $s; Decision = 'force-run'; Reason = $globalReason; Globs = @(); Changed = @() }
         } else {
-            $decisions += Resolve-AqSuiteInputDecision -Suite $s -Base $Base -Head $Head -RepoRoot $RepoRoot -Map $Map -ChangedPaths $changedPaths
+            $decisions += Resolve-AqSuiteInputDecision -Suite $s -Base $Base -Head $Head -RepoRoot $RepoRoot -Map $Map -ChangedPaths $deltaPaths
         }
     }
 
