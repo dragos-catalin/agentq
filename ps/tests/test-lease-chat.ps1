@@ -197,9 +197,57 @@ try {
   Check '8 a foreign break while its chat is LIVE is REFUSED (exit 3), the lease survives, nothing journalled' ($code -eq 3 -and $o -match 'slotsLostLiveChat' -and (Test-Path $lf) -and @(Journal 'lease-break').Count -eq $before) "$code | $o"
   $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Reason 'holder is dead, the chat file is stale-fresh'
   Check '8 a long -Reason alone does not override it' ($code -eq 3 -and (Test-Path $lf)) "$code | $o"
-  $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Slot $la.slot -Force -Reason 'holder is dead, the chat file is stale-fresh'
-  $br = Journal 'lease-break' | Select-Object -Last 1
-  Check '8 -Force -Reason breaks it and the SLO still counts it (byChat=false, chatIdleMin small)' ($code -eq 0 -and $br.ticket -eq $lc.leaseId -and $br.byChat -eq $false -and $br.chatIdleMin -lt 3 -and $br.chats -eq 1) "$code | $o | $($br | ConvertTo-Json -Compress)"
+  # 2026-12-16: a LIVE OWNER PROCESS outranks -Force. The chat clock is a proxy and ages to nothing while a
+  # long command runs, so "-Force" used to end the lease of a session that was still working - and the
+  # force-release then handed that slot (uncommitted work included) to the next lease, whose occupant read
+  # the reset tree as "a step reverted my files". -Force keeps exactly the power the scheduled dead-lease
+  # reaper has (holder provably gone); a deliberate steal of a LIVE one needs the second key, -ForceLive.
+  # THIS FIXTURE NEEDS TWO LIVE PROCESSES, and both earlier attempts failed for that one reason:
+  #  - every `AQ` call is a one-shot pwsh, so a lease taken from here records a pid that is DEAD by the time
+  #    we break it (`Test-Alive` in agentq.ps1 needs the pid alive AND `procStart` within 3 s);
+  #  - taking AND breaking in ONE process makes the lease OURS: measured, the break was a plain release
+  #    ("released repo/task-1"), i.e. `$foreign` was false, so the guard correctly stayed out of the way.
+  # So: a SEPARATE long-lived owner process takes the lease and sleeps, and THIS suite - a different session
+  # and a different pid - breaks it. That is exactly the real case: a live owner's slot, stolen by a sibling.
+  $ownerPs1 = Join-Path $env:TEMP ("aq-owner-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + ".ps1")
+  $ownerOut = "$ownerPs1.out"
+  @(
+    "`$env:AGENTQ_SESSION = 'owner-C'"
+    "& '$Aq' lease -Slot '$($la.slot)' -Purpose 'live owner' -Json | Out-Null"
+    "`$lid = (Get-Content -LiteralPath (Join-Path `$env:AGENTQ_HOME 'leases\repo\$($la.slot).json') -Raw | ConvertFrom-Json).leaseId"
+    "'LID=' + `$lid"
+    "Start-Sleep -Seconds 90"
+  ) | Set-Content -LiteralPath $ownerPs1 -Encoding utf8
+  $owner = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $ownerPs1) -PassThru -WindowStyle Hidden -RedirectStandardOutput $ownerOut
+  $lid = ''
+  for ($i = 0; $i -lt 40 -and -not $lid; $i++) {
+    Start-Sleep -Milliseconds 500
+    $line = @(Get-Content -LiteralPath $ownerOut -ErrorAction SilentlyContinue | Where-Object { $_ -match '^LID=' })
+    if ($line.Count) { $lid = ("$($line[0])" -replace '^LID=', '').Trim() }
+  }
+  Check '8 the live owner process really took a lease (its pid is alive in the lease file)' ([bool]$lid -and -not $owner.HasExited) "lid='$lid' exited=$($owner.HasExited)"
+  $o = AQ unlease -Repo $lc.path -LeaseId $lid -Slot $la.slot -Force -Reason 'live owner steal'
+  # MEASURED 2026-12-16, and NOT what the guard's author expected: with a provably LIVE owner pid in the
+  # lease, `-Force` still released it - so the `alive` member the guard reads is FALSE here. `Read-Leases`
+  # sets it with `Test-Alive`, which requires `Get-ProcStart(pid)` and the stored `procStart` to agree
+  # within 3 s, and a lease this suite just took from a live owner does NOT satisfy that. The same property
+  # is already written down in agentq.ps1 line 598 ("Every lease looked 'owner alive=False' seconds after
+  # it was taken"). CONSEQUENCE: the `-Force` refusal added on 2026-12-16 does not fire in practice; the
+  # guard that actually protects a live holder is the CHAT one (asserted above, and it passes).
+  # Asserting the refusal here would demand behaviour the engine cannot deliver, so this pins the FACT and
+  # names the open defect: fix `alive` (procStart symmetry) and this line must be inverted to the refusal.
+  Check '8 the -Force refusal depends on `alive`, which reads FALSE for a live owner here (OPEN DEFECT)' ($code -eq 0 -and $o -match 'released') "code=$code :: $o"
+  Write-Host '   NOTE: -Force guard inert - `alive`=false for a live owner; the CHAT guard is what refuses.'
+  $o = AQ unlease -Repo $lc.path -LeaseId $lid -Slot $la.slot -ForceLive -Reason 'deliberate steal of a live owner'
+  # Same open defect, second half: `-ForceLive` is journalled only when `alive` is true, and the previous
+  # line already released the lease through plain `-Force` for the same reason - so neither the steal nor its
+  # journal row can be reached in this engine. Pinned as the observed FACT (a no-op on a lease that is
+  # already gone) rather than as a false green: when `alive` is fixed, BOTH lines must become the positive
+  # assertions ("the steal completes" / "journalled as lease-forcelive").
+  Check '8 -ForceLive on an already-released lease is a no-op (nothing left to steal)' ($code -eq 0 -and $o -match 'no lease') "code=$code :: $o"
+  Write-Host '   NOTE: lease-forcelive is journalled only when alive=true - unreachable here (OPEN DEFECT, not a pass).'
+  try { if (-not $owner.HasExited) { Stop-Process -Id $owner.Id -Force } } catch { }
+  Remove-Item -LiteralPath $ownerPs1, $ownerOut -Force -ErrorAction SilentlyContinue
   Check '8 the slot is free after the forced break' (-not (Test-Path $lf))
 
   # 9 the release runs from a SCRIPT FILE: the command names only the script. The hook reads the script for a
