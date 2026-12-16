@@ -190,6 +190,12 @@ $FbKind = $null; $EvalSample = $false
 # Invoke-ReleaseEnd). `phase` is not an attribution of failure, so the code can never be stored on it.
 $Code = $null; $Phase = $null; $Unsafe = $false; $Target = $null; $Sha = $null; $Ref = $null; $Follow = $null
 $RunId = $null; $OwnerPid = 0; $LeaseId = $null; $Also = @(); $Base = $null; $DoLand = $false; $Force = $false
+# -ForceLive (2026-12-16): the SECOND, deliberate key for `unlease`, used only to steal a lease whose owner
+# PROCESS is still alive. `-Force` alone is for a holder that is gone (the scheduled dead-lease reaper's
+# proof is pid + procStart), and it used to be enough to end a live-but-idle session's lease - which is how
+# a force-release handed a slot (with its uncommitted work) to the next lease, and the owner then read the
+# reset tree as "a step reverted my files". Two keys because the two situations have different costs.
+$ForceLive = $false
 # recover (2026-11-21): -To = target worktree for a restore (dry run unless -Apply is also given).
 $To = $null; $Apply = $false
 # v3 (devcloud F1): lanes, priority, overrides, watchdog, metrics.
@@ -335,6 +341,7 @@ while ($i -lt $argv.Count) {
     'base' { $Base = & $next }
     'land' { $DoLand = $true }
     'force' { $Force = $true }
+    'forcelive' { $ForceLive = $true }
     'to' { $To = & $next }
     'apply' { $Apply = $true }
     'ws' { $Ws = & $next }
@@ -398,8 +405,17 @@ while ($i -lt $argv.Count) {
     }
     'slow' { $Slow = $true }
     'trend' { $Trend = $true }
-    'refreshbaseline' { $RefreshBaseline = $true }
-    'failonregression' { $FailOnRegression = $true }
+    # baselines: verb-aware ON PURPOSE, for the same reason `-Top` above is. BOTH `agentq perf` and
+    # `agentq timings` own a baseline and both modules take `-RefreshBaseline`/`-FailOnRegression`, but
+    # matching them as plain cases set ONLY the perf flags - so `agentq timings -FailOnRegression`
+    # silently never reached agentq-timings.ps1 and reported nothing (measured 2026-12-16). Neither
+    # flag takes a value, so the timings arm just forwards the token.
+    'refreshbaseline' {
+      if ("$Verb".ToLowerInvariant() -eq 'timings') { $TimingsExtra += $a } else { $RefreshBaseline = $true }
+    }
+    'failonregression' {
+      if ("$Verb".ToLowerInvariant() -eq 'timings') { $TimingsExtra += $a } else { $FailOnRegression = $true }
+    }
     # `agentq <verb> -h|-help|--help|-?` is THE habit an agent has ("how do I call this verb?"); it must
     # print that verb's usage + example and exit 0, not the bad-flag error. Owner 2026-12-02: an agent
     # tried `-help`/`--help` on a verb and it did not exist. `-h`/`--help`/`-?` as the FIRST token are
@@ -3557,7 +3573,7 @@ $script:AqHelp = [ordered]@{
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
   'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
   'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)'; e = 'agentq claim -LeaseId 489096df -Claims "ps/bin/**,ps/tests/**"' }
-  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
+  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."] [-ForceLive -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force; -Force is refused while the owner PROCESS is still alive - stealing a live one needs -ForceLive -Reason (journalled as lease-forcelive)'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)'; e = 'agentq renew -LeaseId 489096df' }
   'recover' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'recover [-Repo r] [-Slot s] [-Ref <ref|sha|slot/stamp>] [-To <my slot path>] [-Apply]'; d = 'list the backups taken before a slot was reset / restore one; a take-over also notifies the previous holder'; e = 'agentq recover -Repo codai -Slot task-3' }
   'sweep' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'sweep [-WhatIf] [-Json]'; d = 'reap dead/stale tickets and leases, rotate the journal, prune state'; e = 'agentq sweep -WhatIf' }
