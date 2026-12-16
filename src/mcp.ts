@@ -62,7 +62,12 @@ export const mcpArgv = {
     // The directed agent-to-agent channel (agentq-msgs.ps1). `send` is the one write verb; `inbox` reads;
     // `watch` waits. The watch flags go through the parser's '--' channel, the only one that leaves an
     // untyped flag alone (agentq.ps1 refuses an unknown flag such as --watch before the verb runs).
-    msgSend: (a: { to: string; message: string; resource?: string | undefined; repo?: string | undefined }): string[] => [
+    msgSend: (a: {
+        to: string;
+        message: string;
+        resource?: string | undefined;
+        repo?: string | undefined;
+    }): string[] => [
         "ask",
         "-To",
         a.to,
@@ -759,7 +764,7 @@ export function buildMcpServer(ep: Endpoint, session: string): McpServer {
         "job_wait",
         {
             description:
-                "BOUNDED wait on a background job with stall detection (hard cap 10 min). Use only when every remaining task depends on the job. Exit 0 done, 1 failed, 2 stalled, 3 timed out while still progressing.",
+                "BOUNDED wait on a background job with stall detection (hard cap 10 min). Returns within ~0.25 s of the job ending (process exit, registry flip or log growth), so the rest of the bound is never burned after the work is over. Use only when every remaining task depends on the job. Exit 0 done, 1 failed, 2 stalled, 3 timed out while still progressing.",
             inputSchema: {
                 jobId: z.string(),
                 maxMin: z.number().min(0.05).default(10).describe("Hard cap is 10"),

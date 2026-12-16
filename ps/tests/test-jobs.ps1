@@ -136,6 +136,21 @@ Check 'MaxSec override still capped; banner shows bound' ($r.code -eq 3 -and $r.
 $bannerOut = @(& pwsh -NoProfile -Command "& '$wait' -Log '$l2b' -Done 'DONE' -MaxMin 60 -EveryS 0.1" 2>&1 | ForEach-Object { "$_" }) -join "`n"
 Check '-MaxMin 60 is clamped to 10' ($bannerOut -match 'max 10 min') $bannerOut
 
+# --- EARLY WAKE: the verdict lands on the job's own end, not on the next tick -------------------------
+# Measured on the real MCP path 2026-12-16: a job that ended at 21:57:21.77Z got its verdict 14.2 s
+# later (23:57:36 local) because the registry was only re-read on the next 15 s tick -- the bound was
+# burned after the work was over. Property pinned here: with -EveryS far larger than the fixture, a
+# DONE must land with the marker (~10 s in), NOT at the first tick after it (the old Start-Sleep loop
+# answered at the 60 s -MaxSec). The bound is calibrated against the same invocation shape ($base =
+# pwsh startup + bound), so a loaded machine reads as a load test, exactly like the check above.
+$l7 = Join-Path $tmp 'wake.log'
+Set-Content -LiteralPath $l7 -Value 'working'
+$w = Start-Writer $l7 "Start-Sleep -Seconds 10`nW 'DONE'`nStart-Sleep 30"
+$r = Run-Wait @('-Log', $l7, '-Done', 'DONE', '-Pid', "$($w.Id)", '-EveryS', '120', '-StallSec', '300', '-MaxSec', '60')
+Check 'early wake: DONE lands with the marker, not at the next -EveryS 120 tick' ($r.code -eq 0 -and $r.sec -lt ($base + 18)) "code=$($r.code) $([math]::Round($r.sec,1))s (10s marker + wake; the old loop answered at ~60s; baseline $([math]::Round($base,1))s)"
+Check 'early wake: the verdict is the marker, not a timeout' ($r.out -match "DONE: marker 'DONE' seen") $r.out
+$w | Stop-Process -Force -ErrorAction SilentlyContinue
+
 # --- pid mode: done when the process exits; nonzero exit -> FAILED ----------------------------------
 # A non-child process's exit code is readable only through a handle opened while it is still alive, so
 # wait-job MUST start before the fixture ends. 700 ms was too short: under load wait-job's own startup

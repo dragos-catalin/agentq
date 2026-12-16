@@ -33,6 +33,11 @@ pwsh -NoProfile -File "$b\jobs.ps1" orphans [-Kill]
 
 - `-Done` / `-Fail` are pipe-separated **literal** substrings (ordinal). `^RB_EXIT` matches the text
   `^RB_EXIT`; it is not a regex. A line `EXIT=<n>` / `RB_EXIT=<n>` with n ≠ 0 means FAILED.
+- `wait-job` is **event-driven** (2026-12-16): it returns within ~0.25 s of the job ending — the
+  runner process exiting, its registry row being rewritten, or the log growing — instead of on the
+  next `-EveryS` tick, so the remaining bound is never burned after the work is over. `-EveryS`
+  (default 15 s) stays the fallback cadence and the floor for the progress line, which is throttled
+  to it (a chatty job cannot flood the wait's output).
 - **A cloud-placed run is never STALLED.** When the placement is `cloud:<ws>` (an explicit `-Placement`,
   or the job record's own `placement`), the run's real work is on a VM and its LOCAL log is silent by
   construction, so silence is not a stall. `wait-job` says so explicitly (`cloud — NOT local: …`,

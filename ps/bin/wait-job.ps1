@@ -15,7 +15,12 @@ own `placement` when -JobId is given, and to local otherwise.
 
 -Done / -Fail are pipe-separated LITERAL substrings (ordinal, case-sensitive): '^RB_EXIT' matches the
 text "^RB_EXIT", never a regex anchor. A line `EXIT=<n>` / `RB_EXIT=<n>` with n != 0 counts as FAILED.
-Prints one timestamped line per change (not per tick).
+Prints one timestamped line per change (not per tick), throttled to at most one per `-EveryS` tick.
+
+The wait is EVENT-DRIVEN (2026-12-16): it returns within ~0.25 s of the job ending -- the runner
+process exiting, its registry row being rewritten, or the log growing -- instead of on the next
+`-EveryS` tick, so the remaining bound is never burned after the work is over. `-EveryS` stays the
+fallback cadence and the floor for the progress line.
 
 EXIT CODES
   0 DONE     done marker seen, or the pid exited with code 0 (or an unknown code)
@@ -89,6 +94,36 @@ function Get-ExitLine([string]$text) {
   foreach ($line in ($text -split "`r?`n")) { if ($line -match '^\s*(RB_)?EXIT=(-?\d+)\s*$') { $hit = [int]$Matches[2] } }
   $hit
 }
+
+# Early wake (2026-12-16). Measured on the real MCP path: a job that ended at 21:57:21.8Z got its
+# verdict 14.2 s later (23:57:36 local) because the registry was only re-read on the next -EveryS
+# tick (15 s) -- and the log-growth branch prints without re-checking the registry in that same
+# iteration. The loop's conditions are unchanged; only the sleep between checks is replaced by a
+# cheap wait that returns the moment one of the JOB's own signals moves: its runner process exits,
+# its registry row is rewritten (atomic rename -> mtime/length change), or the log grows. It always
+# waits one 250 ms slice first, so the loop stays capped at ~4 Hz whatever the log's write rate.
+$script:WakeRegistry = if ($JobId) { Get-JobFile $JobId } else { $null }
+function Get-JobWakeStamp {
+  $s = ''
+  if ($script:WakeRegistry) {
+    try { $fi = [IO.FileInfo]::new($script:WakeRegistry); $s += $(if ($fi.Exists) { "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)" } else { 'gone' }) } catch { }
+  }
+  if ($Log) { $s += '|' + (Get-JobLogSize $Log) }
+  $s
+}
+function Wait-JobTick([int]$ms, [string]$stamp0) {
+  if ($ms -le 0) { return }
+  $left = $ms
+  while ($left -gt 0) {
+    $slice = [int][math]::Min($left, 250)
+    if ($proc -and $proc.HasExited) { return }
+    if ($proc) { try { $null = $proc.WaitForExit($slice) } catch { Start-Sleep -Milliseconds $slice } }
+    else { Start-Sleep -Milliseconds $slice }
+    $left -= $slice
+    if ($proc -and $proc.HasExited) { return }
+    if ((Get-JobWakeStamp) -ne $stamp0) { return }
+  }
+}
 # Cloud-state consult for a cloud-placed run (ADR 0050 read-only surface). `agentq-cloud.ps1 -Status
 # -Json` reports every workspace's heartbeat `state` ('busy' while the VM works); we pick our ws's row.
 # Bounded and best-effort: a slow or offline consult returns 'unavailable'/'unknown' and NEVER blocks
@@ -130,7 +165,10 @@ function Show-Diagnostics {
 }
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
-$pos = 0L; $carry = ''; $lastGrowth = 0.0; $lastSize = -2L; $wasAlive = Test-PidAlive; $cloudNoted = $false
+$pos = 0L; $carry = ''; $lastGrowth = 0.0; $lastSize = -2L; $wasAlive = Test-PidAlive; $cloudNoted = $false; $lastProgressAt = -1.0
+# Progress lines keep the old cadence (<= one per tick, and never more than one per 15 s) now that
+# the loop wakes on every change; a chatty job would otherwise print thousands of lines.
+$progressEvery = [math]::Min($tick, 15)
 # CPU-liveness probe (2026-11-29): a flat log is not proof of a stall -- a child that buffers stdout or
 # a detached watcher prints nothing for minutes while it burns CPU (false STALLED in ~23 % of sessions).
 # Mirror run-build.ps1's probe: sample the process TREE's .CPU (Get-Process only -- CIM's
@@ -148,6 +186,10 @@ Say "waiting on $label (max $([math]::Round($maxS / 60, 2)) min, stall $([math]:
 if ($JobId -and $job) { Show-JobPrewarmHint "$($job['repo'])" }
 
 while ($true) {
+  $el = $sw.Elapsed.TotalSeconds
+  # Stamp taken BEFORE the reads below: a change landing between here and the reads is seen by the
+  # reads; a change landing after them is caught by Wait-JobTick against this same stamp.
+  $stamp0 = Get-JobWakeStamp
   if ($script:RegistryMode) {
     $j = Read-Job $JobId
     $st = if ($j) { "$($j['state'])" } else { '' }
@@ -175,7 +217,8 @@ while ($true) {
           exit 0
         }
         $carry = if ($text.Length -gt $overlap) { $text.Substring($text.Length - $overlap) } else { $text }
-        if ($lastSize -ge -1) {
+        if ($lastSize -ge -1 -and ($lastProgressAt -lt 0 -or ($el - $lastProgressAt) -ge $progressEvery)) {
+          $lastProgressAt = $el
           $last = @(Read-JobTail $Log 1 | Where-Object { $_.Trim() }) | Select-Object -Last 1
           if ($null -eq $last) { $last = '' } elseif ($last.Length -gt 120) { $last = $last.Substring(0, 120) + '...' }
           Say "log $size bytes (+$([math]::Max(0, $size - [math]::Max(0, $lastSize)))): $last"
@@ -213,7 +256,6 @@ while ($true) {
     }
     $wasAlive = $alive
   }
-  $el = $sw.Elapsed.TotalSeconds
   if ($Log -and ($el - $lastGrowth) -ge $stallS) {
     if ($cloudWs) {
       # A cloud-placed run's real work is on a VM; its LOCAL log is silent by construction, so silence
@@ -268,5 +310,5 @@ while ($true) {
     if ($JobId) { Write-Output "  re-check later: pwsh -NoProfile -File `"$PSCommandPath`" -JobId $JobId" }
     exit 3
   }
-  Start-Sleep -Milliseconds ([int]([math]::Min($tick, [math]::Max(0.05, $maxS - $el)) * 1000))
+  Wait-JobTick -Ms ([int]([math]::Min($tick, [math]::Max(0.05, $maxS - $el)) * 1000)) -Stamp0 $stamp0
 }
