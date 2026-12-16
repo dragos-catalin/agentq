@@ -559,26 +559,37 @@ function Invoke-Logged([string]$Exe, [string[]]$Argv, [string]$Log, [int]$Timeou
 }
 # start a suite without waiting for it (the -Parallel pool) and finish/report it later
 function Start-Suite([string]$Name, [string[]]$Argv, [string]$Log) {
-  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); TimeoutSec = ($TimeoutMin * 60); TimedOut = $false
+  # T0/T1 are ABSOLUTE clock stamps (HH:mm:ss), added 2026-12-16 because `sec=` alone cannot be trusted
+  # under -Parallel: every suite in a wave starts together, so three of them can print the same wall-clock
+  # number (measured: `install drift`, `shared janitor` and `gate suites exist` all printed sec=334 in one
+  # run) and a reader then attributes the pool's drain time to each of them. With the two stamps the
+  # OVERLAP is visible: a suite whose [t0,t1] stands alone is its own cost, and one that shares its window
+  # with three others is contention. That is what makes a parallel run usable as a per-suite profile
+  # without paying for a serial re-run.
+  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); T0 = (Get-Date).ToString('HH:mm:ss'); TimeoutSec = ($TimeoutMin * 60); TimedOut = $false
     Proc = (Start-Logged $pwshExe $Argv $Log) }
 }
 function Complete-Suite($Job) {
   $r = Wait-Logged $Job.Proc $Job.TimeoutSec
   [pscustomobject]@{ Name = $Job.Name; Log = $Job.Log; Sec = [int][math]::Round($Job.Sw.Elapsed.TotalSeconds)
+    T0 = "$($Job.T0)"; T1 = (Get-Date).ToString('HH:mm:ss')
     Code = $r.Code; TimedOut = ($r.TimedOut -or $Job.TimedOut) }
 }
 # one result line per suite (+ FAIL lines, + the tail of the log when a suite died without a FAIL line)
-function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath) {
+function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath, [string]$T0 = '', [string]$T1 = '') {
   $fails = @($Lines | Where-Object { $_ -match '^\s*(FAIL)\b' })
   # Under -Parallel > 1 this `sec` is WALL-CLOCK under contention, not this suite's cost: every suite
   # competes for the box, so the number is shared with the suites running beside it. Say it on the line
   # so nobody reads a pooled number as a per-suite cost again (2026-11-27: a pooled sec=47 printed on
   # three unrelated suites - identical, because it was the run total - was read as each suite's own 47 s
-  # and a 30 s delay was attributed to the wrong code). The suffix is appended AFTER the fields scripts
+  # and a 30 s delay was attributed to the wrong code). Both suffixes are appended AFTER the fields scripts
   # and humans parse (`exit=`, `pass=`, `fail=`, `sec=`) so the format stays parseable; a solo run
-  # (-Parallel 1) leaves $usePool false and prints the bare line exactly as before.
+  # (-Parallel 1) leaves $usePool false, so it only gains the t0/t1 window and drops this note.
   $costNote = if ($usePool) { " (pooled: wall-clock under contention; -Only '$Name' for its own cost)" } else { '' }
-  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $costNote)
+  # t0/t1 go AFTER every field scripts and humans parse, like the pool note: a window that stands alone in
+  # the run is that suite's own cost even under -Parallel (see Start-Suite).
+  $span = if ($T0 -and $T1) { " t0=$T0 t1=$T1" } else { '' }
+  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $span, $costNote)
   $fails | ForEach-Object { Write-Host "   $_" }
   if ($TimedOut) { Write-Host "   TIMEOUT after $TimeoutMin min" }
   $failed = [bool]($Code -or $TimedOut)
@@ -666,7 +677,7 @@ function Finish-Suite($j) {
   }
   $r = Complete-Suite $j
   $script:ran++
-  [bool](Report-Suite $r.Name $r.Code $r.TimedOut $r.Sec @(Read-LogLines $r.Log) $r.Log)
+  [bool](Report-Suite $r.Name $r.Code $r.TimedOut $r.Sec @(Read-LogLines $r.Log) $r.Log $r.T0 $r.T1)
 }
 function Drain-Pool {
   foreach ($j in @($running)) {
@@ -703,7 +714,7 @@ foreach ($k in $selected) {
   # barrier was misread as a `-Parallel 8` hang). A solo run (-Parallel 1) sets $barrier false and is unchanged.
   $barrier = $usePool -and ($serialOnly -contains $k)
   if ($barrier) { Write-Host "BARRIER $k (serial-only: no suite starts until it finishes)" }
-  $sw = [Diagnostics.Stopwatch]::StartNew(); $code = 0; $timedOut = $false; $log = $null
+  $sw = [Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToString('HH:mm:ss'); $code = 0; $timedOut = $false; $log = $null
   if ($useProc) {
     $log = Get-SuiteLog $k
     try {
@@ -715,7 +726,7 @@ foreach ($k in $selected) {
     $code = $LASTEXITCODE
   }
   $ran++
-  if (Report-Suite $k $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log) { $bad += $k }
+  if (Report-Suite $k $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log $t0 (Get-Date).ToString('HH:mm:ss')) { $bad += $k }
   if ($barrier) { Write-Host "BARRIER $k done (pool resumes)" }
 }
 if ($running.Count) { Drain-Pool }
