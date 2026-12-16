@@ -92,7 +92,7 @@ function Invoke-Autosync([string]$script, [string]$root, [string[]]$extra, [stri
   $o = Join-Path $root "run-$tag.out"; $e = Join-Path $root "run-$tag.err"
   $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Repo', (Join-Path $root 'demo-clone')) + $extra
   Step "run $tag :: $script $($extra -join ' ')"
-  $p = Start-Process pwsh -ArgumentList $argv -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -Wait
+  $p = Start-Process pwsh -NoNewWindow -ArgumentList $argv -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -Wait
   $out = if (Test-Path $o) { (@(Get-Content -LiteralPath $o) -join "`n") } else { '' }
   $err = if (Test-Path $e) { (@(Get-Content -LiteralPath $e) -join "`n") } else { '' }
   foreach ($ln in @($out -split "`n" | Where-Object { $_ })) { Step "  out| $ln" }

@@ -46,7 +46,7 @@ function Invoke-Bounded([string]$script, [string[]]$extra, [int]$timeoutMs) {
   $o = Join-Path $env:TEMP ('wip-bnd-out-' + [guid]::NewGuid().ToString('n') + '.txt')
   $e = Join-Path $env:TEMP ('wip-bnd-err-' + [guid]::NewGuid().ToString('n') + '.txt')
   $a = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script) + $extra
-  $p = Start-Process pwsh -ArgumentList $a -RedirectStandardOutput $o -RedirectStandardError $e -PassThru
+  $p = Start-Process pwsh -NoNewWindow -ArgumentList $a -RedirectStandardOutput $o -RedirectStandardError $e -PassThru
   $timedOut = -not $p.WaitForExit($timeoutMs)
   if ($timedOut) { try { $p.Kill() } catch { } }
   $rc = if ($timedOut) { $null } else { $p.ExitCode }
