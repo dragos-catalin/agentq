@@ -38,7 +38,12 @@ git -C $repo remote add origin $bare; git -C $repo push -q -u origin main 2>$nul
 Push-Location $repo
 try {
   # ---- the holder works in task-1 and has NOT committed
-  $env:AGENTQ_SESSION = 'owner-A'
+  # DISTINCT chat ids per owner (2026-12-16): with `-Preserve`, a takeover by the SAME chat is deliberately
+  # NOT a takeover - the engine keeps the occupant's tree ("LEFT AS IT IS", a copy still backed up) - and this
+  # suite's two owners shared one chat (neither set AGENTQ_CHAT_ID, so both resolved the same fallback id) and
+  # drove the preserve path it does not mean to test. `owner-A`/`owner-B` are the same person's two SESSIONS on
+  # purpose; their chats must differ for "another session takes the slot over" to be true.
+  $env:AGENTQ_SESSION = 'owner-A'; $env:AGENTQ_CHAT_ID = 'chat-A'
   $la = (AQ lease -Purpose 'work A' -Json | Select-Object -Last 1 | ConvertFrom-Json)
   Check '0 slot leased' ($la.slot -eq 'task-1' -and (Test-Path $la.path)) ($la | ConvertTo-Json -Compress)
   [IO.File]::WriteAllText((Join-Path $la.path 'wip.txt'), "unsaved work`n")
@@ -46,7 +51,7 @@ try {
   Age $lf 30   # holder gone: the lease is stale, so another session may take the slot
 
   # ---- another session takes the slot over
-  $env:AGENTQ_SESSION = 'owner-B'
+  $env:AGENTQ_SESSION = 'owner-B'; $env:AGENTQ_CHAT_ID = 'chat-B'
   $out = AQ lease -Purpose 'work B' -Slot task-1
   Check '1 take-over prints the note' ($out -match 'still held another session') $out
   Check '1 note names the ref' ($out -match 'refs/backup/wt/repo/task-1/') $out
@@ -67,7 +72,7 @@ try {
   Check '2 history records the lease that took over' (($hh -join '') -match '"event":"lease"' -and ($hh -join '') -match '"holder":"owner-B"') ($hh -join ' | ')
 
   # ---- the previous holder is told (its next agentq call prints the notice)
-  $env:AGENTQ_SESSION = 'owner-A'
+  $env:AGENTQ_SESSION = 'owner-A'; $env:AGENTQ_CHAT_ID = 'chat-A'
   # `status` is READ-ONLY and does not consume notices (that is the ADR 0009 stage 0 rule) - any verb that
   # does work prints them, which is exactly what a returning holder runs first.
   $st = AQ note -Message 'holder A is back'
@@ -76,7 +81,7 @@ try {
   Check '3 the notice is consumed once' (-not ($st2 -match 'NOTICE your lease')) $st2
 
   # ---- recover: list
-  $env:AGENTQ_SESSION = 'owner-B'
+  $env:AGENTQ_SESSION = 'owner-B'; $env:AGENTQ_CHAT_ID = 'chat-B'
   $lst = AQ recover -Repo repo -Slot task-1
   Check '4 recover lists the ref' ([bool]$ref -and $lst -match [regex]::Escape($ref)) "ref='$ref' `n$lst"
   Check '4 recover lists the slot history' ($lst -match 'owner-A' -and $lst -match 'who was there') $lst
@@ -105,7 +110,7 @@ try {
   Check '4 restore journalled' ($rjr.Count -ge 1 -and $rjr[-1].sha) ($rjr | ConvertTo-Json -Depth 3)
 
   # ---- recover: refuses a slot leased by another live session
-  $env:AGENTQ_SESSION = 'someone-else'
+  $env:AGENTQ_SESSION = 'someone-else'; $env:AGENTQ_CHAT_ID = 'chat-X'
   $oth = AQ recover -Repo repo -Ref $ref -To $sc.path -Apply
   Check '4 refuses another session slot' ($script:code -ne 0 -and $oth -match 'leased by owner-B') "exit=$($script:code) $oth"
 
