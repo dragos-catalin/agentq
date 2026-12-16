@@ -54,6 +54,54 @@ try {
   git -C $repo commit -qam 'dev cl'; git -C $repo push -q origin dev 2>$null
   $o = AQ land -Branch cl -Onto dev -Purpose 'changelog only'
   Check 'CHANGELOG-only conflict is not refused, lands' ($code -eq 0 -and $o -match 'landed cl') $o
+  # 3b. a conflict ONLY on a surface the REPO'S OWN resolver REGENERATES. The built-ins above are known to
+  #     agentq; anything else a resolver rewrites must be DECLARED, because agentq cannot know a repo's
+  #     generated surfaces. MEASURED 2026-12-16: frontiers-index refused EVERY concurrent land at the
+  #     precheck (LAND_EXIT=5, `land-precheck-conflict`, paths research/atlas.html + research/problems.jsonl)
+  #     and never reached scripts/land-resolve.ps1, which folds and re-renders exactly those two files; the
+  #     same branch landed exit 0 first try with AGENTQ_LAND_NO_PRECHECK=1. BOTH directions are asserted -
+  #     refused while undeclared, and NOT refused once declared - so a regression in either the config read
+  #     or the predicate is caught (a blanket skip would pass the second half alone).
+  #     The fixture has no resolver, so the second half asserts the land REACHES THE IN-SLOT path (the same
+  #     `CONFLICT picking` wording case 2 pins) instead of claiming it lands: the defect being fixed is the
+  #     refusal BEFORE the queue, which is what stops a real resolver from ever running.
+  git -C $repo pull -q --no-rebase origin dev 2>$null
+  git -C $tw fetch -q origin; git -C $tw checkout -q -B res0 origin/dev
+  New-Item -ItemType Directory -Force (Join-Path $tw 'research') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $tw 'research\problems.jsonl'), "topic-row`n")
+  git -C $tw add research/problems.jsonl; git -C $tw commit -qm 'topic resolver surface'; git -C $tw push -q origin res0 2>$null
+  New-Item -ItemType Directory -Force (Join-Path $repo 'research') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $repo 'research\problems.jsonl'), "dev-row`n")
+  git -C $repo add research/problems.jsonl; git -C $repo commit -qm 'dev resolver surface'; git -C $repo push -q origin dev 2>$null
+  $o = AQ land -Branch res0 -Onto dev -Purpose 'undeclared resolver surface'
+  Check '3b an UNDECLARED resolver surface still refuses (the exclusion is no blanket skip)' ($code -eq 5 -and $o -match 'problems\.jsonl' -and $o -match 'Nothing queued') $o
+  # 3c. -WhatIf: the VERDICT without the setup. An agent that only wants to know "would this be refused,
+  #     and on what" must not have to run a real land - the frontiers defect was diagnosed by spending one.
+  #     It prints, exits 0, takes no ticket, and journals no refusal (asking is not attempting).
+  $jW0 = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl')).Count
+  $oW = AQ land -Branch res0 -Onto dev -Purpose 'whatif undeclared' -WhatIf
+  $jW = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | Select-Object -Skip $jW0 | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ })
+  Check '3c -WhatIf exits 0 (asking is not attempting)' ($code -eq 0) "code=$code :: $oW"
+  Check '3c and names the path that WOULD refuse it' ($oW -match 'REFUSED before the queue' -and $oW -match 'problems\.jsonl') $oW
+  Check '3c and says nothing was queued' ($oW -match 'no ticket, no slot, no gate') $oW
+  Check '3c and journals NO refusal and queues nothing' (@($jW | Where-Object { $_.event -in 'land-precheck-conflict', 'queued' }).Count -eq 0) "events=$(@($jW | ForEach-Object { $_.event }) -join ',')"
+  # the same shape again, now DECLARED in the config the engine reads
+  '{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"leaseDeadIdleMin":1,"leaseMaxIdleMin":5,"minFreeCommitGB":0,"landResolverPaths":{"repo":["research/problems.jsonl"]}}' | Set-Content $cfg
+  git -C $tw fetch -q origin; git -C $tw checkout -q -B res1 origin/dev
+  [IO.File]::WriteAllText((Join-Path $tw 'research\problems.jsonl'), "topic-row-2`n")
+  git -C $tw commit -qam 'topic resolver surface 2'; git -C $tw push -q origin res1 2>$null
+  [IO.File]::WriteAllText((Join-Path $repo 'research\problems.jsonl'), "dev-row-2`n")
+  git -C $repo commit -qam 'dev resolver surface 2'; git -C $repo push -q origin dev 2>$null
+  $jLines0 = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl')).Count
+  # ...and -WhatIf must say the opposite for a DECLARED surface, so the dry run is a real predictor and not
+  # a constant string (the same both-directions rule as 3b).
+  $oW2 = AQ land -Branch res1 -Onto dev -Purpose 'whatif declared' -WhatIf
+  Check '3c -WhatIf on a DECLARED surface says NOT refused, and names the exemption' ($code -eq 0 -and $oW2 -match 'NOT refused' -and $oW2 -match "resolver regenerates: research/problems\.jsonl") $oW2
+  $o = AQ land -Branch res1 -Onto dev -Purpose 'declared resolver surface'
+  $jNew = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | Select-Object -Skip $jLines0 | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ -and $_.event -eq 'land-precheck-conflict' })
+  Check '3b a DECLARED resolver surface is NOT refused by the precheck (it reaches the in-slot path)' ($jNew.Count -eq 0) "land-precheck-conflict rows=$($jNew.Count) :: $o"
+  Check '3b and the land really got past the precheck (in-slot conflict wording, not "Nothing queued")' ($o -match 'CONFLICT picking' -and $o -notmatch 'Nothing queued') $o
+  '{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"leaseDeadIdleMin":1,"leaseMaxIdleMin":5,"minFreeCommitGB":0}' | Set-Content $cfg
   # 4. The PUSHED tip conflicts with origin/dev, but the LOCAL (rebased) tip is a CLEAN descendant of it -
   #    what a rebase in the slot produces. The precheck MUST judge the ref land merges (the local tip) and
   #    land, not read origin/<branch> and refuse. Old behaviour: exit 5 "does not merge onto" on a branch
