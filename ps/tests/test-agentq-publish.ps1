@@ -150,7 +150,8 @@ try {
   git -C $repo fetch -q origin; git -C $repo checkout -q -f -B main origin/main 2>$null
   W "$repo\g.txt" "g`n"; git -C $repo add g.txt; git -C $repo commit -qm g; git -C $repo push -q origin main 2>$null
   git -C $repo fetch -q origin
-  Remove-Item "$repo\g.txt"
+  Remove-Item "$repo\g.txt" -Force -ErrorAction SilentlyContinue
+  if (Test-Path "$repo\g.txt") { throw "case 10 setup: g.txt is still on disk, the drop under test did not happen" }
   $mainBefore = "$(git -C $repo rev-parse origin/main)".Trim()
   $o = AQ publish -Paths 'g.txt' -Message 'chore: drop g' -Purpose 'test silent delete refused' -Onto main
   Check '10 refused exit 4' ($code -eq 4) $o
@@ -183,6 +184,29 @@ try {
   Remove-Item Env:AGENTQ_PUBLISH_NO_FORMAT -ErrorAction SilentlyContinue
   $sha11b = ([regex]::Match($o, 'publish: ([0-9a-f]{12})')).Groups[1].Value
   Check '11 opt-out publishes unformatted' ($code -eq 0 -and $sha11b -and -not (((git -C $repo show "$($sha11b):m2.mjs") -join "`n") -match '// fmt'))
+
+  # 12 append-only guard: an `*.ledger.jsonl` may never lose a record the tip already has, even when the
+  #    caller's worktree copy is stale relative to the tip AND base == tip. That combination is exactly
+  #    what made the older revert guard blind: it compares only the lines ADDED between -Base and the tip,
+  #    so with the default base (taken at publish time) a dropped pre-existing record is invisible.
+  #    MEASURED 2026-12-15: a tracker note landed on main and was deleted TWICE by later sibling publishes
+  #    whose worktree ledger predated it, while the ledger's line count stayed equal (a line replaced).
+  $led = Join-Path $repo 'docs\notes.ledger.jsonl'
+  New-Item -ItemType Directory -Force (Split-Path $led) | Out-Null
+  W $led "{`"k`":`"L1`"}`n{`"k`":`"L2`"}`n{`"k`":`"L3`"}`n"
+  git -C $repo add 'docs/notes.ledger.jsonl' 2>$null
+  git -C $repo commit -qm 'ledger L1-L3' 2>$null
+  git -C $repo push -q origin main 2>$null
+  git -C $repo fetch -q origin 2>$null
+  # the stale copy: drop L3 ON DISK without committing, so base(HEAD) == tip and the older guard stays quiet
+  W $led "{`"k`":`"L1`"}`n{`"k`":`"L2`"}`n"
+  $o = AQ publish -Paths 'docs/notes.ledger.jsonl' -Message 'chore: ledger' -Purpose 'test append-only guard' -Onto main
+  Check '12 stale ledger refused exit 6' ($code -eq 6) $o
+  Check '12 the refusal names the lost record' ($o -match 'L3' -and $o -match 'LOSE records') $o
+  # the normal path must still work: a correctly APPENDED copy publishes fine
+  W $led "{`"k`":`"L1`"}`n{`"k`":`"L2`"}`n{`"k`":`"L3`"}`n{`"k`":`"L4`"}`n"
+  $o = AQ publish -Paths 'docs/notes.ledger.jsonl' -Message 'chore: ledger append' -Purpose 'test append-only ok' -Onto main -NoPush
+  Check '12 an APPENDED ledger publishes fine' ($code -eq 0 -and $o -match 'publish: [0-9a-f]{12}') $o
 
   # 7 journal has publish + publish-refused
   $j = Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Raw
