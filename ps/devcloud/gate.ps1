@@ -201,6 +201,23 @@ $LaneHeartbeatMaxSec = 240
 # one) and only a lane that fails to reach RUNNING is skipped.
 $LaneWakeWaitSec = 300
 $JobBucket = 'dragos-devcloud-devcloud-jobs'
+# A repo whose OWN gate command is `-LocalOnly` must not probe or wake a lane at all (2026-12-16). The
+# probe is a `gcloud storage cat` per candidate plus, for a stale one, a Prewake that is bounded by
+# $LaneWakeWaitSec - measured ~60 s on 2026-12-16 on a land whose `landGate.agentq` ALREADY carries
+# `-LocalOnly`, so every second of it was spent deciding something the config had already decided (the
+# log showed "ws-agentq-lx is RUNNING - submitting the gate there" and then "-LocalOnly ... nothing is
+# submitted to the pool"). Read from the SAME config the land reads the command from, so no caller can
+# forget it, and say so on stdout: a silent skip and a broken probe look identical otherwise.
+$cfgGate = ''
+if ($cfg -is [Collections.IDictionary]) {
+  foreach ($k in 'landGate', 'gate') {
+    if ($cfg.ContainsKey($k) -and $cfg[$k] -is [Collections.IDictionary] -and $cfg[$k].ContainsKey($RepoKey) -and $cfg[$k][$RepoKey]) { $cfgGate = "$($cfg[$k][$RepoKey])"; break }
+  }
+}
+if (-not $LocalOnly -and $cfgGate -match '(^|\s)-LocalOnly(\s|$)') {
+  $LocalOnly = $true
+  "AGENTQ-CLOUD-GATE: $RepoKey's configured gate is -LocalOnly ($cfgGate) - no lane is probed or woken."
+}
 $cands = @()
 if ($PSBoundParameters.ContainsKey('Workspace') -and $Workspace) { $cands = @($Workspace) }
 else {
@@ -302,6 +319,19 @@ if (-not $Purpose) { $Purpose = "devcloud pool land gate (gateSuites.$RepoKey - 
 # --- -LocalOnly: today's command, verbatim (escape hatch, never a land shortcut) --------------------
 if ($LocalOnly) {
     $runAll = Join-Path $repoRoot 'ps\tests\run-all.ps1'
+  # -DryRun MUST be honoured on this path too (2026-12-16). The dry-run exit sits at the END of the
+  # script, in the pool-argv block, so on the -LocalOnly path it was unreachable and a caller asking for
+  # "print the plan, submit nothing" had the WHOLE gate started instead - measured: `gate.ps1 -DryRun`
+  # printed the argv and then began running 28 suites on this workstation. A probe that costs 40 minutes
+  # is worse than no probe: it is what an agent uses to answer "what would this gate do, cheaply".
+  if ($DryRun) {
+    "AGENTQ-CLOUD-GATE: -DryRun - printing the plan only; no suite is started."
+    "  repo key:  $RepoKey ($($gateList.Count) suites)"
+    "  selection: $selectionReason"
+    "  local:     pwsh -NoProfile -File $runAll -RepoSuites -Parallel $PoolParallel -TimeoutMin $SuiteTimeoutMin"
+    '  (dry run: nothing run)'
+    exit 0
+  }
     "AGENTQ-CLOUD-GATE: -LocalOnly - running TODAY's local command on this workstation; nothing is submitted to the pool."
   # -TimeoutMin: the pool half has bounded every suite since 2026-11-27 (`pool-suites.ps1` passes
   # `-TimeoutMin 20`) precisely so a wedged suite cannot hold a slot "until the infrastructure timeout";
