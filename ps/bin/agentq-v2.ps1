@@ -981,7 +981,7 @@ function Prepare-Slot([string]$main, [string]$path, [string]$repoName) {
 
 # Bring a slot to a fresh state at $ref (+ optional branch). The caller holds the lease and has
 # already backed up anything unique, so discarding inside THIS slot is safe by construction.
-function Initialize-Slot([string]$main, [string]$path, [string]$ref, [string]$branch, [bool]$copyEnv) {
+function Initialize-Slot([string]$main, [string]$path, [string]$ref, [string]$branch, [bool]$copyEnv, [switch]$Preserve, [string]$BackupRef = '') {
   # Registration is decided with ZERO git spawns: a linked worktree's `.git` is a FILE holding
   # `gitdir: <common>/worktrees/<name>`, and that admin directory existing IS what `worktree list
   # --porcelain` reports for a live worktree. The old `worktree prune` + O(n) `worktree list` cost TWO
@@ -1032,12 +1032,37 @@ function Initialize-Slot([string]$main, [string]$path, [string]$ref, [string]$br
     } else {
       foreach ($op in 'merge', 'cherry-pick', 'rebase') { & git -C $path $op --abort 2>$null | Out-Null }
     }
-    # `reset --hard` + `checkout --detach` + `reset --hard $ref` was three git spawns doing what ONE forced
-    # checkout does (discard local changes, then move HEAD). Measured 2026-11-27: ~450 ms per lease.
-    & git -C $path checkout -q -f --detach $ref 2>$null
-    if ($LASTEXITCODE) { Clear-StaleIndexLock $path; & git -C $path checkout -q -f --detach $ref 2>$null }
-    if ($LASTEXITCODE) { $why = @(& git -C $path checkout -q --detach $ref 2>&1 | ForEach-Object { "$_" }) -join ' | '; throw "slot ${path}: checkout $ref failed ($why)" }
-    & git -C $path clean -fdq 2>$null   # not -x: keeps node_modules and build caches (the point of reuse)
+    # A RE-LEASE MUST NOT EAT THE OCCUPANT'S UNCOMMITTED WORK (2026-12-16). `checkout -f` discards local
+    # changes and `clean -fd` removes untracked files, so on a slot that is ALREADY where the lease points
+    # they cost the tree its edits without moving HEAD at all. A chat that re-leases its own slot then finds
+    # a CLEAN tree at the OLD commit and reads that as "a step reverted the tracked files" - which is what a
+    # fleet-wide "the manifest was reverted to 261" report actually was: origin/main kept all 267 domains,
+    # only the slot's working tree had lost the uncommitted 6 written by w4.mjs. With -Preserve the
+    # destructive pair is skipped whenever it could not move HEAD AND keep the work: HEAD is already the
+    # lease base, or the slot is already ON the requested branch (its own topic slot). That is also the FAST
+    # path - 0 git spawns instead of 2 on the reuse/return hot path.
+    # Only the chat-facing New-Lease path passes -Preserve. The pre-gate / deploy / release callers keep the
+    # hard reset on purpose: their slot is a dedicated ROLE that must contain exactly the leased commit, and
+    # it is never a chat's working tree.
+    $target = "$(& git -C $path rev-parse --verify -q "${ref}^{commit}" 2>$null)".Trim()
+    $head = Get-SlotHead $path
+    $curBranch = "$(& git -C $path symbolic-ref --quiet --short HEAD 2>$null)".Trim()
+    $keepTree = [bool]($Preserve -and (($target -and $head -and $target -eq $head) -or ($branch -and $curBranch -eq $branch)))
+    if ($keepTree) {
+      if ((-not (Test-GitCleanTracked $path)) -or @(Get-UntrackedPaths $path).Count) {
+        $script:SlotKept = "slot ${path}: LEFT AS IT IS - HEAD is already $(Short $head 12)$(if ($branch) { " on $branch" }) and the tree holds uncommitted work, so nothing was reset$(if ($BackupRef) { " (a copy is also backed up at $BackupRef)" })."
+      }
+    } else {
+      if ($Preserve -and ((-not (Test-GitCleanTracked $path)) -or @(Get-UntrackedPaths $path).Count)) {
+        [Console]::Error.WriteLine("agentq: slot ${path} has uncommitted work and its HEAD must move to $(Short $target 12): it is discarded from the tree$(if ($BackupRef) { " after being backed up to $BackupRef" }) - that backup is the only copy, list it with 'agentq recover'.")
+      }
+      # `reset --hard` + `checkout --detach` + `reset --hard $ref` was three git spawns doing what ONE forced
+      # checkout does (discard local changes, then move HEAD). Measured 2026-11-27: ~450 ms per lease.
+      & git -C $path checkout -q -f --detach $ref 2>$null
+      if ($LASTEXITCODE) { Clear-StaleIndexLock $path; & git -C $path checkout -q -f --detach $ref 2>$null }
+      if ($LASTEXITCODE) { $why = @(& git -C $path checkout -q --detach $ref 2>&1 | ForEach-Object { "$_" }) -join ' | '; throw "slot ${path}: checkout $ref failed ($why)" }
+      & git -C $path clean -fdq 2>$null   # not -x: keeps node_modules and build caches (the point of reuse)
+    }
   }
   if ($branch) {
     if ((& git -C $path rev-parse --verify -q "refs/heads/$branch" 2>$null)) { & git -C $path checkout -q $branch 2>$null }
@@ -1558,6 +1583,7 @@ function Get-LeaseBaseRef([string]$main) {
 
 function Invoke-Lease {
   $script:TakeoverNote = ''
+  $script:SlotKept = ''
   $script:ReuseMine = $null
   $repo = Get-RepoInfo $RepoArg
   Assert-ExpectedRepo $repo
@@ -1747,6 +1773,7 @@ function Invoke-Lease {
     # (refs/backup/wt/codai/task-3/20261120-215948-8a2e) but nobody was told, so the holder concluded it was
     # lost and rebuilt it. Now the takeover is printed, journalled, notified, and `agentq recover` can list
     # and restore it. The backup still aborts the lease when it cannot be proven (fail closed).
+    $prevRef = ''
     if (Test-Path -LiteralPath $l.path) {
       $prevRef = Backup-Slot $l.path $repo.Name $l.slot "pre-reset for new lease $($l.leaseId)" -CommitsOnly:($l.role -eq 'release')
       # Nothing unique left in the dir (the reclaim/expire that preceded us already saved it) is NOT
@@ -1758,7 +1785,14 @@ function Invoke-Lease {
       }
       if ($prevRef) { Publish-SlotTakeover $repo.Name $l.slot $prevRef $l.leaseId $l.path @(P $l 'prevChats' @()) }
     }
-    Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY)
+    # -Preserve: a slot that is already at $baseTip - or already on its own $Branch - is handed back
+    # untouched instead of being reset away (2026-12-16, see Initialize-Slot). Granted ONLY for a tree that
+    # is the CALLER's OWN work (`Test-LeaseOurs` / the chat hand-back): a FOREIGN takeover must still get a
+    # clean tree, because `Backup-Slot` above has already saved the previous holder's work and left its
+    # half-finished edits in place would only confuse the new occupant.
+    $mineTree = (Test-LeaseOurs $l) -or (Test-LeaseChatMine $l)
+    Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY) -Preserve:$mineTree -BackupRef $prevRef
+    if ($script:SlotKept -and -not $Json) { Write-Output $script:SlotKept }
     $slotTip = if ($Branch) { "$(& git -C $l.path rev-parse --verify HEAD)".Trim() } else { $baseTip }
     if ($Branch -and $slotTip -and $slotTip -ne $baseTip) {
       & git -C $l.path merge-base --is-ancestor $slotTip $baseTip 2>$null
@@ -1777,7 +1811,7 @@ function Invoke-Lease {
     throw
   }
   # An existing topic can have commits of its own. Report its actual checkout.
-  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip }
+  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip; keptTree = [bool]$script:SlotKept }
   if ($slotTip -ne $baseTip) {
     & git -C $l.path merge-base --is-ancestor $baseTip $slotTip 2>$null
     if ($LASTEXITCODE) { [Console]::Error.WriteLine("agentq: branch '$Branch' does not contain $refToUse @ $(Short $baseTip 12). Reconcile in this slot before editing or publishing.") }
@@ -1823,7 +1857,18 @@ function Invoke-Unlease {
     [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)') and its chat was active $($f.idle) min ago (chat $who). That is the loss the SLO counts as slotsLostLiveChat: the holder's context is still alive while the slot is reset under it. Coordinate with it (agentq status -All, hub /ops/agentq) or wait; if the holder is genuinely gone and only the chat file is stale-fresh, re-run with -Force -Reason '<why>' (journalled, and the holder is notified).")
     exit 3
   }
+  # A LIVE OWNER PROCESS OUTRANKS -Force (2026-12-16). The chat clock above is a PROXY and it ages to
+  # nothing while a long command runs, so "-Force" used to end a lease whose session was still working -
+  # that is how a force-release handed a slot (uncommitted work included) to the next lease, and its owner
+  # then read the reset tree as "a step reverted my files". The owner's PROCESS liveness is the fact the
+  # scheduled dead-lease reaper already requires before it releases, so -Force keeps exactly that power and
+  # a deliberate steal needs the second key: -ForceLive. Both are journalled.
+  if ($foreign -and $Force -and -not $ForceLive -and (P $l 'alive' $true)) {
+    [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)', pid $(P $l 'pid' ''), idle $($l.idleMin)m) and that owner PROCESS is STILL ALIVE. -Force is for a holder that is GONE (pid + start time); a live one is ended from its own session, or by waiting (it is released the moment that session unleases). Stealing it deliberately - the slot is reset and the holder loses its context - needs -ForceLive -Reason '<why>'.")
+    exit 3
+  }
   $why = if ($Reason) { $Reason } else { 'released by holder' }
+  if ($foreign -and $ForceLive -and (P $l 'alive' $true)) { Write-Journal @{ event = 'lease-forcelive'; resource = "slot:$repoName/$Slot"; ticket = $l.leaseId; holderSession = (P $l 'session'); pid = (P $l 'pid'); reason = $why } }
   try { $ref = Backup-Slot (P $l 'path') $repoName $Slot $why -CommitsOnly:((P $l 'role') -eq 'release') }
   catch { [Console]::Error.WriteLine("agentq: NOT released - backup failed: $($_.Exception.Message)"); exit 3 }
   Remove-LeaseRecord $l $(if ($foreign) { 'lease-break' } else { 'unlease' }) $why $ref
@@ -3065,6 +3110,17 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
   if ($infraCodes.ContainsKey($ExitCode)) { return @{ kind = 'infra'; why = "exit $ExitCode - $($infraCodes[$ExitCode])" } }
+  # MEASURED 2026-12-16: the platform gate RAN, executed its members and reported a real failure -
+  # `gate-run: FAILED` / `✗ gate:land: FAILED in the platform gate` - and the verdict still came back
+  # `kind: infra` ("the runner could not start the command"), because a 1 MB gate log mentions the phrase
+  # "no such file or directory" somewhere inside the output of the members themselves. That is the
+  # expensive direction the note below warns about: an infra verdict tells the agent its TOPIC is fine and
+  # the machine is at fault, so it re-lands instead of fixing the red member. A positive marker that the
+  # gate itself produced a content verdict therefore WINS over any coincidental substring: the machinery
+  # demonstrably worked, so whatever failed is content. Kept narrow (the platform runner's own lines).
+  if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate')) {
+    return @{ kind = 'red'; why = 'the platform gate ran and reported FAILED (a member is red; no member name was parsed)' }
+  }
   # No member was named: a signature in the log can still tell the two apart (an exit 1 whose gate log says
   # "Cannot find module" is not the topic's defect). The patterns are deliberately SPECIFIC: a bare `ENOENT`
   # or a `timeout`-looking word appears in too many healthy logs, and a pattern that over-matches turns a
@@ -3073,7 +3129,11 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
     @{ re = '(?i)cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND'; why = 'a required file or module is missing (an install that did not happen)' }
     @{ re = '(?i)is not recognized as a name of a cmdlet|is not recognized as an internal|command not found'; why = 'the runner could not execute the command (wrong platform or missing host)' }
     @{ re = '(?i)\btimed out\b|\bSTALLED\b'; why = 'the gate or its queue timed out' }
-    @{ re = '(?i)no such file or directory|bad interpreter'; why = 'the runner could not start the command' }
+    # NARROWED 2026-12-16: the bare phrase `no such file or directory` matched ANY member's output (a gate
+    # that legitimately probes a missing file, a checker naming the path it wants), so it reclassified real
+    # content failures as infra - measured on the codai platform gate. Only the SHELL-level forms mean "the
+    # runner could not start the command", and each is anchored to the interpreter/exec failure itself.
+    @{ re = '(?i)bad interpreter|"/usr/bin/env:" .*no such file or directory|(?m)^[^\r\n]{0,200}:\s*not found\s*$|cannot execute binary file|Exec format error'; why = 'the runner could not start the command' }
     @{ re = '(?i)out of memory|cannot allocate memory|\bOOM\b'; why = 'the runner ran out of memory' }
     @{ re = '(?i)authentication failed|could not read from remote|not on the remote|non-fast-forward'; why = 'a git network step failed' }
   )
