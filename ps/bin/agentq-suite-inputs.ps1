@@ -82,6 +82,9 @@ $script:AqSuiteInputMap = [ordered]@{
 
     # --- the guards (hooks/guard-tooluse.ps1 is the shared subject) ---------------------------------
     'guard'                   = @('ps/hooks/guard-tooluse.ps1', 'ps/hooks/lib/**', 'ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-guard-v2.ps1')
+    # a whole-tree lint over every ps/*.ps1, so its input is the whole tree (over-broad on purpose:
+    # an entry too narrow is the one mistake that silently skips the scan after a change it would fail)
+    'start process hidden'    = @('ps/**')
     'guard shared'            = @('ps/hooks/guard-tooluse.ps1', 'ps/hooks/lib/**', 'ps/tests/test-guard-shared.ps1')
     'guard cloud'             = @('ps/hooks/guard-tooluse.ps1', 'ps/tests/test-guard-cloud.ps1')
     'guard format'            = @('ps/hooks/guard-tooluse.ps1', 'ps/tests/test-guard-format.ps1')
