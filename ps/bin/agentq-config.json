@@ -135,6 +135,10 @@
     "agentq": "pwsh -NoProfile -File ps/devcloud/gate.ps1 -LocalOnly",
     "watch-faces": "pwsh -NoProfile -File tools/land-gate.ps1"
   },
+  "landResolverPaths": {
+    "_comment": "Surfaces a repo's land resolver/finalizer REGENERATES. A merge conflict on one of these is not a conflict: the land rewrites the file anyway, so the precheck must not refuse what the resolver can fix. Plain paths are exact; `*` inside one entry is a wildcard. The built-ins (CHANGELOG.md, package.json, changes/**) are always skipped and need no entry. Declared from each resolver's own surfaces list.",
+    "frontiers-index": ["research/problems.jsonl", "research/atlas.html"]
+  },
   "gateSuites": {
     "agentq": [
       "guard",
@@ -206,7 +210,9 @@
       "git net timeout",
       "gate suites exist",
       "install drift",
-      "profiler regression"
+      "profiler regression",
+      "land revert guard",
+      "console flash catcher"
     ]
   },
   "agentqCloudStallAbortSec": 2400,
