@@ -123,6 +123,10 @@ $suites = [ordered]@{
   # 2026-11-30: a scheduled-task registrar that launches a console host directly flashes a window every
   # tick (codai-track-mirror did). Static lint over the repo's registrars, with a mutation control.
   'task actions hidden' = @('-File', (Join-Path $PSScriptRoot 'test-task-actions-hidden.ps1'))
+  # 2026-12-16 night: the Start-Process side of the console-flash class. The task-action lint already
+  # guards scheduled tasks; this one lints every ps/*.ps1 for a bare Start-Process of a console host,
+  # which ShellExecute turns into a NEW VISIBLE window even from a hidden parent.
+  'start process hidden' = @('-File', (Join-Path $PSScriptRoot 'test-start-process-hidden.ps1'))
   'git-autosync'   = @('-File', (Join-Path $PSScriptRoot 'test-git-autosync.ps1'), '-Tool', (Join-Path $bin 'git-autosync.ps1'))
     # 2026-11-26: untracked-only work in a clone was silently neither captured nor refused before a
     # fast-forward, so nothing recorded it anywhere. The suite builds that incident shape, runs the REAL
