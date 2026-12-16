@@ -3865,6 +3865,19 @@ function Invoke-LandSet([object[]]$set) {
     if (-not $picked.Count) { return }
     $names = ($picked | ForEach-Object { $_.branch }) -join '+'
     if (-not (Restore-LandDeps $repo $wt $baseRev)) { $o.failExit = 10; return }
+    # Before paying for a gate: does this result UNDO work main already has? (2026-12-16, see Test-LandRevert)
+    $reverts = @(Test-LandRevert $wt $Onto @($picked))
+    if ($reverts.Count) {
+      Write-Journal @{ event = 'land-revert-refused'; resource = $res; paths = @($reverts); reason = "the result would remove lines origin/$Onto gained after the topic forked - the topic is built on a stale base"; branches = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
+      [Console]::Error.WriteLine("land: REFUSED - this would REVERT work already on origin/${Onto}:")
+      $reverts | ForEach-Object { [Console]::Error.WriteLine("  $_") }
+      [Console]::Error.WriteLine("  A topic built on a base older than origin/$Onto carries the older blob of every file it touched, so landing it deletes what main gained meanwhile (measured 2026-12-16: ps/devcloud/gate.ps1 lost two lines this way). Rebase the topic in its slot and land again:")
+      foreach ($tp in @($picked | ForEach-Object { $_.branch })) { [Console]::Error.WriteLine("    git rebase origin/$Onto          # on $tp") }
+      [Console]::Error.WriteLine("  Nothing was pushed and the topic is NOT quarantined; it is a rebase, not a red gate. Set AGENTQ_NO_LAND_REVERT_GUARD=1 only if the removal is intended.")
+      $active = @($active | Where-Object { $_.branch -notin @($picked | ForEach-Object { $_.branch }) })
+      foreach ($tp in $picked) { $o.results[$tp.branch] = @{ exit = 7; sha = ''; nothing = $false } }
+      continue
+    }
     $greenForPush = $null
     if ($Gate) {
       # OQ-003: the exact tree about to be pushed already passed this gate (in the caller's slot, or in
@@ -4611,6 +4624,55 @@ function Get-PubTreeMap([string]$top, [string]$rev) {
     $map[$e.Substring($tab + 1).TrimStart("`n")] = "$($meta[0]) $($meta[2])"
   }
   $map
+}
+# ANTI-REVERT GUARD (2026-12-16). A land whose RESULT drops lines that origin/<onto> gained AFTER the
+# topic forked is undoing work the topic never saw - the topic was built on a stale base, so its diff
+# reads as "delete what main has now". MEASURED live: `origin/main` lost the -LocalOnly probe skip and the
+# -TimeoutMin bound from ps/devcloud/gate.ps1 (Select-String found 0 occurrences on main, 1 and 3 in a
+# working copy), and the same shape had earlier "reverted" the 6 wave-4 domains of a manifest while a
+# publish refused it as "would revert work that landed on origin/main after your base". `publish` has had
+# exactly this check since the beginning; the LAND did not, so the same defect that a publish blocks could
+# still reach main through a land. Same algorithm, same helpers (`Get-PubTreeMap`), base = the topic's own
+# merge-base - the fork point is what decides which of main's lines the topic could not have intended to
+# delete. Only paths where main MOVED and the result DIFFERS are examined, so a normal land pays a handful
+# of git calls, and a clean result pays none.
+# Returns one string per offending path ("<path> (<n> line(s) ... (<branch>)"), '' when nothing is wrong.
+function Test-LandRevert([string]$wt, [string]$onto, [object[]]$picked) {
+  if ($env:AGENTQ_NO_LAND_REVERT_GUARD -eq '1') { return @() }
+  $c = Get-Config
+  if ($c -and $c.ContainsKey('landRevertGuard') -and -not [bool]$c['landRevertGuard']) { return @() }
+  $bad = [Collections.Generic.List[string]]::new()
+  if (-not $wt -or -not $onto -or -not $picked) { return @() }
+  $tip = "origin/$onto"
+  $tipMap = Get-PubTreeMap $wt $tip
+  $resMap = Get-PubTreeMap $wt 'HEAD'
+  $blobOf = { param($m, $p) if ($m.ContainsKey($p)) { ($m[$p] -split ' ')[1] } else { '' } }
+  foreach ($tp in $picked) {
+    $ref = "$(P $tp 'ref' '')"; $branch = "$(P $tp 'branch' '')"
+    if (-not $ref) { continue }
+    $mb = "$(& git -C $wt merge-base $tip $ref 2>$null)".Trim()
+    if (-not $mb) { continue }
+    # main's own blob at the fork point, needed only for paths main moved since the fork
+    $mbMap = Get-PubTreeMap $wt $mb
+    $movedSinceFork = @(& git -C $wt diff --name-only "$mb" $tip 2>$null)
+    foreach ($p in $movedSinceFork) {
+      $onTip = & $blobOf $tipMap $p; $ours = & $blobOf $resMap $p; $onMb = & $blobOf $mbMap $p
+      if (-not $onTip -or -not $ours -or $onTip -eq $ours) { continue }   # unchanged by the result, or gone
+      if (-not $onMb) { continue }                                       # main ADDED the path after the fork; a drop is a delete, caught below
+      $tipAdds = @(& git -C $wt diff --no-color --unified=0 $onMb $onTip 2>$null | Where-Object { $_ -match '^\+[^+]' } | ForEach-Object { $_.Substring(1) })
+      if (-not $tipAdds.Count) { continue }
+      $dropped = @(& git -C $wt diff --no-color --unified=0 $onTip $ours 2>$null | Where-Object { $_ -match '^-[^-]' } | ForEach-Object { $_.Substring(1) })
+      if (-not $dropped.Count) { continue }
+      $lost = @($tipAdds | Where-Object { $dropped -contains $_ })
+      if ($lost.Count) { $bad.Add("$p ($($lost.Count) line(s) landed on $tip after $branch forked would be removed)") }
+    }
+    # a path main ADDED after the fork that the result does not have at all is the same defect, worse
+    foreach ($p in $movedSinceFork) {
+      $onTip = & $blobOf $tipMap $p; $ours = & $blobOf $resMap $p; $onMb = & $blobOf $mbMap $p
+      if ($onTip -and -not $ours -and -not $onMb) { $bad.Add("$p (added on $tip after $branch forked, and the result deletes it)") }
+    }
+  }
+  @($bad | Sort-Object -Unique)
 }
 function Invoke-GitStdin([string]$top, [string[]]$gitArgs, [string[]]$lines) {
   # PowerShell pipes native stdin with CRLF and the console code page; git plumbing needs LF + UTF-8 exactly
