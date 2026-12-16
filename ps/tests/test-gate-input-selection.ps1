@@ -281,6 +281,30 @@ exit 0
     $selM = Select-AqSuites -Suites @('agentq v1') -ChangedPaths @('ps/bin/agentq.ps1')
     Check 'MUTATION the collision is DETECTED (its dependant no longer runs)' (-not (@($selM.Run) -contains 'agentq v1')) "mutant run=$(@($selM.Run) -join ',')"
     . $modulePath   # restore the real module
+<<<<<<< HEAD
+=======
+    # --- f. COMPLETENESS of the map (2026-12-16) ---------------------------------------------------
+    # `Resolve-AqSuiteInputDecision` gives an UNKNOWN suite `force-run`, so a gate suite with no entry in
+    # the map can NEVER be skipped. Measured: 23 of the 70 suites were in that state, which is why an
+    # engine-only change selected 58 suites (35 declared + every undeclared one) and any single-file
+    # change paid for all of them. This is the assertion that keeps the gap closed: a suite added to
+    # `gateSuites.<repo>` without a declaration here FAILS, instead of silently widening every gate.
+    # The two tracker suites are the documented exception (their drivers live in a sibling checkout that
+    # no repo-relative glob can express), so they are named rather than merely missing.
+    # the REAL checkout, not the fixture ($repo is a temp repo built above). TWO levels up: $PSScriptRoot
+    # is ps\tests, so one `..` is ps\ (the same arithmetic line 35 uses for the module default).
+    $realRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+    $cfg = Get-Content -LiteralPath (Join-Path $realRoot 'ps\bin\agentq-config.json') -Raw | ConvertFrom-Json
+    $gateList = @($cfg.gateSuites.agentq)
+    $declared = @(Get-AqSuiteInputMap)
+    # Get-AqSuiteInputMap returns an ordered dictionary in the module; accept either shape a refactor gives
+    $names = if ($declared.Count -eq 1 -and $declared[0] -is [Collections.IDictionary]) { @($declared[0].Keys) } elseif ($declared -is [Collections.IDictionary]) { @($declared.Keys) } else { @($declared) }
+    $allow = @('tracker lint', 'tracker schema')
+    $undeclared = @($gateList | Where-Object { $n = "$_"; ($names -notcontains $n) -and ($allow -notcontains $n) })
+    $undN = @($undeclared).Count
+    Check 'every gate suite is DECLARED in the input map (no suite can be forgotten into always-run)' ($undN -eq 0) "undeclared=$undN [$(@($undeclared) -join ', ')] gate=$(@($gateList).Count) names=$(@($names).Count) shape=$($declared.GetType().Name)"
+    Check 'the map declares more than the four minimum suites (the block is really loaded)' ($names.Count -ge 60) "declared=$($names.Count)"
+>>>>>>> 193f5e6 (perf(agentq): declare the 20 gate suites that could never be skipped)
     $script:sawEnd = $true
 }
 finally {
