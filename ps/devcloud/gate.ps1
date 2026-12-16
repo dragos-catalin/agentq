@@ -306,7 +306,23 @@ if ($PSBoundParameters.ContainsKey('PoolParallel')) { $PoolParallel = [int]$PSBo
         $mb = "$(& git -C $repoRoot merge-base $base HEAD 2>$null)".Trim()
         if ($LASTEXITCODE -eq 0 -and $mb) { $base = $mb }
     }
-    $selection = Select-AqSuites -Suites $gateList -Base $base -Head 'HEAD' -RepoRoot $repoRoot
+    # AGENTQ_GATE_BASE_TREE (2026-12-16): the land sets this to the TREE its PRE-GATE already gated.
+    # Then the only inputs NEW since that gate are the ones this diff shows, so a suite whose inputs did
+    # not move cannot change its verdict and is skipped - which is what turns the second full gate
+    # (~74 min, the whole reason a land cost ~2 h) into a diff of a few files. `git diff` accepts a TREE
+    # against a commit, which a `A...B` range cannot express, so the caller passes the path list.
+    $selection = $null
+    $baseTree = "$env:AGENTQ_GATE_BASE_TREE".Trim()
+    if ($baseTree) {
+      $treePaths = @(& git -C $repoRoot diff --name-only $baseTree HEAD 2>$null)
+      if ($LASTEXITCODE -eq 0) {
+        $selection = Select-AqSuites -Suites $gateList -ChangedPaths @($treePaths)
+        "AGENTQ-CLOUD-GATE: narrowing against the pre-gate tree $(($baseTree).Substring(0, [Math]::Min(12, $baseTree.Length))) - $($treePaths.Count) path(s) changed since it was gated."
+      } else {
+        "AGENTQ-CLOUD-GATE: AGENTQ_GATE_BASE_TREE='$baseTree' does not resolve here - using the merge-base selection."
+      }
+    }
+    if (-not $selection) { $selection = Select-AqSuites -Suites $gateList -Base $base -Head 'HEAD' -RepoRoot $repoRoot }
 } catch {
     "AGENTQ-CLOUD-GATE: suite selection failed ('$($_.Exception.Message)') - running the full list."
     $selection = $null
