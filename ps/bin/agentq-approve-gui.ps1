@@ -56,6 +56,7 @@ function Invoke-AqGuiMint([string[]]$globs, [double]$hours, [string]$ticket, [sw
     }
     $argv = @('-NoProfile', '-File', $ticket, '-Issue', '-Hours', "$hours", '-Scope', ($globs -join ','))
     if ($NoWindow) { $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru -NoNewWindow }
+    # console-visible-ok: the interactive mint needs a real console for the owner's typed YES; the AUTO path above already passes -NoWindow.
     else { $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru }
     return [int]$p.ExitCode
 }

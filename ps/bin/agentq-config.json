@@ -200,6 +200,7 @@
       "resident freshness",
       "resident deadline",
       "task actions hidden",
+      "start process hidden",
       "slo second red",
       "hook reachability",
       "perf",

@@ -81,6 +81,11 @@ $suites = [ordered]@{
   'repo-migrate'   = @('-File', (Join-Path $PSScriptRoot 'test-repo-migrate.ps1'), '-Tool', (Join-Path $bin 'repo-migrate.ps1'))
   'guard'          = @('-File', (Join-Path $PSScriptRoot 'test-guard-v2.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'console flash catcher' = @('-File', (Join-Path $PSScriptRoot 'test-console-flash-catcher.ps1'))
+  # 2026-12-16 night: the Start-Process side of the console-flash class. The task-action lint ('task
+  # actions hidden') already guards scheduled tasks; this one lints every ps/*.ps1 for a bare
+  # Start-Process of a console host, which ShellExecute turns into a NEW VISIBLE window even from a
+  # hidden parent. Registered here, in gateSuites.agentq and in the install map in one slice.
+  'start process hidden' = @('-File', (Join-Path $PSScriptRoot 'test-start-process-hidden.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
     # 2026-11-25: both prewarm suites were runnable by hand and by NOTHING else - they were in neither this
     # table nor the install map, so no gate ever executed them and a regression in the wake path would have

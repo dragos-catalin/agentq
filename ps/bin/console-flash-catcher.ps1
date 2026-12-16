@@ -15,10 +15,25 @@
 #
 # Launched hidden by the scheduled task through wscript + hidden-run.vbs; it never opens a window
 # itself and never blocks anything. Log: <script dir>\console-flash-catch.jsonl (rotated at 64 MB).
+#
+# v3 (2026-12-16 night): AUTO-HIDE. Recording a flash was never enough - the owner still saw every one
+# of them. When a console window becomes visible and a console-subsystem process created within the
+# previous 5 s explains it, the window is hidden (ShowWindow SW_HIDE) within ~120 ms and logged as
+# kind=HIDE with the app it was attributed to. Exemptions, each one a measured case:
+#   - no recent app process at all  -> leave it (cannot attribute; also covers a RESTORED window,
+#     which re-fires SHOW with an already-seen hwnd and is skipped by the seen-set anyway)
+#   - a process created in the same window whose chain reaches explorer.exe -> the user launched it
+#   - title starts with 'Administrator' -> the owner's elevated session
+#   - any ancestor command line names agentq-approve-gui / rules-ticket -> the approval mint's
+#     deliberately interactive console (the owner is at the keyboard clicking Approve)
+#   - pause file console-hide.pause next to this script, or -NoHide, disables hiding (A/B probes)
+# A crash (any termination of the loop) logs kind=crash and, only after the loop had lived >60 s,
+# re-launches itself hidden once, so a kill cannot leave the machine blind for up to 15 min.
 param(
     [int]$PollSec = 2,
     [int]$SweepSec = 1,
     [int]$NearSec = 10,
+    [switch]$NoHide,
     [string]$LogPath = (Join-Path $PSScriptRoot 'console-flash-catch.jsonl')
 )
 $ErrorActionPreference = 'Continue'
@@ -40,6 +55,7 @@ public static class FlashCatcher {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint f);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
     public static List<string> Q = new List<string>();
     public static readonly object L = new object();
     public static string Describe(IntPtr h) {
@@ -58,6 +74,7 @@ public static class FlashCatcher {
     public static WinEventDelegate Cb = new WinEventDelegate(OnShow);
     public static void Install() { Hook = SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, Cb, 0, 0, 0); }
     public static void Remove() { if (Hook != IntPtr.Zero) UnhookWinEvent(Hook); }
+    public static void Hide(IntPtr h) { ShowWindow(h, 0); }
     public static List<string> Sweep() {
         var f = new List<string>();
         EnumWindows((h, l) => {
@@ -86,6 +103,7 @@ function J($o) { W ($o | ConvertTo-Json -Compress -Depth 6) }
 
 $consoleNames = 'pwsh.exe','powershell.exe','cmd.exe','node.exe','conhost.exe','OpenConsole.exe','WindowsTerminal.exe','wscript.exe','cscript.exe','python.exe','pythonw.exe','python3.exe','py.exe','git.exe','bash.exe','wsl.exe','WerFault.exe'
 $hosts = 'WindowsTerminal.exe','OpenConsole.exe','conhost.exe'
+$pausePath = Join-Path $PSScriptRoot 'console-hide.pause'
 
 $ring = New-Object System.Collections.Generic.List[object]
 $lastPoll = Get-Date
@@ -94,7 +112,7 @@ $seen = @{}
 $seq = 0
 
 [FlashCatcher]::Install() | Out-Null
-J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=2; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec })
+J ([ordered]@{ ts=(Get-Date -Format o); kind='start'; ver=3; pid=$PID; pollSec=$PollSec; sweepSec=$SweepSec; nearSec=$NearSec; hide=$(if ($NoHide) { 'off' } elseif (Test-Path $pausePath) { 'paused' } else { 'on' }) })
 
 # Heartbeat: the ensure script (scheduled every 15 min) decides on THIS file's freshness instead of
 # scanning process command lines - a scan cannot tell this script from its own ensure/job wrappers,
@@ -153,11 +171,76 @@ function Dump-Window([string]$kind, [string]$hwnd, [int]$wpid, [string]$cls, [st
             @{ at = $r.t.ToString('HH:mm:ss.fff'); pid = $r.pid; name = $r.name; cmd = $r.cmd; chain = (& $chainOf ([int]$r.pid)); src = (& $srcOf ([int]$r.ppid)) }
         }
     })
-    J ([ordered]@{ ts=$nowT.ToString('o'); kind=$kind; hwnd=$hwnd; pid=$wpid; owner=$(if($owner){$owner.Name}else{'dead'}); ownerChain=$(& $chainOf ([int]$wpid)); ownerSrc=$(& $srcOf ([int]$wpid)); ownerCmd=$(if($owner){($owner.CommandLine -replace '\s+',' ')}else{''}); class=$cls; title=$title; state=$state; children=$kids; near=$near; recent=$recent })
+    # ---- v3 hide decision (only console window classes; #32770 stays watch-only) ----------------
+    $hide = 'no:not-console-class'
+    $app = $null
+    if ($cls -in 'CASCADIA_HOSTING_WINDOW_CLASS','ConsoleWindowClass') {
+        $cutH = $nowT.AddSeconds(-5)
+        # A USER launch has exactly three measured shapes, anything else is an agent/background spawn:
+        #   .bat double-clicked        parent IS explorer
+        #   typed into an open console parent is the console host (the window already existed)
+        #   shell in a Start-menu WT   parent WindowsTerminal, grandparent explorer
+        # Anything distance-based is wrong: the first version accepted explorer within 12 levels (every
+        # agent chain reaches it through Code - Insiders), the second accepted grandparent==explorer
+        # (every VS Code HELPER PROCESS is Code <- Code <- explorer: measured culprit
+        # 'Code - Insiders.exe:36548' on the A/B probe, 2026-12-16 night).
+        $isUserLaunched = {
+            param([int]$x)
+            if (-not $map.ContainsKey($x)) { return $false }
+            $a = [int]$map[$x].ParentProcessId
+            if ($a -le 0 -or -not $map.ContainsKey($a)) { return $false }
+            $an = "$($map[$a].Name)"
+            if ($an -eq 'explorer.exe') { return $true }
+            if ($an -in 'WindowsTerminal.exe','OpenConsole.exe','conhost.exe') { return $true }
+            if ($an -eq 'WindowsTerminal.exe') { return $true }
+            $b = [int]$map[$a].ParentProcessId
+            if ($b -gt 0 -and $map.ContainsKey($b) -and $map[$b].Name -eq 'explorer.exe' -and $an -eq 'WindowsTerminal.exe') { return $true }
+            return $false
+        }
+        # Candidates come from the near snapshot taken HERE (the fresh process table), not from the
+        # 2 s ring poll: the poll can lag a flash by up to 2 s and decided 'no-recent-app' on a
+        # window whose app had just been spawned (measured on the A/B probe, 2026-12-16 night).
+        $cands = @(foreach ($n in $near) {
+            if ($n.name -in $hosts) { continue }
+            if (& $isUserLaunched ([int]$n.pid)) { continue }
+            $n
+        })
+        $userRecent = $false
+        $userWho = ''
+        foreach ($p in $map.Values) {
+            if ($p.CreationDate -lt $cutH) { continue }
+            if (& $isUserLaunched ([int]$p.ProcessId)) { $userRecent = $true; $userWho = "$($p.Name):$($p.ProcessId)"; break }
+        }
+        $exempt = ''
+        foreach ($c in $cands) {
+            $x = [int]$c.pid
+            for ($i = 0; $i -lt 8 -and $x -gt 0 -and $map.ContainsKey($x); $i++) {
+                $cmd = "$($map[$x].CommandLine)"
+                if ($cmd -match 'agentq-approve-gui|rules-ticket') { $exempt = "$($map[$x].Name):$($map[$x].ProcessId)"; break }
+                $x = [int]$map[$x].ParentProcessId
+            }
+            if ($exempt) { break }
+        }
+        if ($NoHide) { $hide = 'no:disabled' }
+        elseif (Test-Path $pausePath) { $hide = 'no:paused' }
+        elseif ($title -match '^Administrator') { $hide = 'no:owner-title' }
+        elseif ($exempt) { $hide = 'no:exempt(' + $exempt + ')' }
+        elseif ($cands.Count -eq 0) { $hide = 'no:no-recent-app' }
+        elseif ($userRecent) { $hide = 'no:user-recent(' + $userWho + ')' }
+        else {
+            $app = $cands | Sort-Object created -Descending | Select-Object -First 1
+            $hide = 'yes'
+            try { [FlashCatcher]::Hide([IntPtr]([int64]$hwnd)) | Out-Null } catch { $hide = 'no:hide-failed' }
+            if ($hide -eq 'yes') { $kind = 'HIDE' }
+        }
+    }
+    J ([ordered]@{ ts=$nowT.ToString('o'); kind=$kind; hwnd=$hwnd; pid=$wpid; owner=$(if($owner){$owner.Name}else{'dead'}); ownerChain=$(& $chainOf ([int]$wpid)); ownerSrc=$(& $srcOf ([int]$wpid)); ownerCmd=$(if($owner){($owner.CommandLine -replace '\s+',' ')}else{''}); class=$cls; title=$title; state=$state; hide=$hide; app=$(if ($app) { @{ pid=$app.pid; name=$app.name; cmd=$app.cmd; chain=(& $chainOf ([int]$app.pid)) } } else { $null }); children=$kids; near=$near; recent=$recent })
 }
 
+$startedAt = Get-Date
 try {
     while ($true) {
+        try {
         $now = Get-Date
         if (($now - $lastPoll).TotalSeconds -ge $PollSec) {
             $filter = ($consoleNames | ForEach-Object { "Name='$_'" }) -join ' OR '
@@ -199,7 +282,24 @@ try {
                 Dump-Window 'SWEEP' $f[0] ([int]$f[1]) $f[2] $f[3] $f[4]
             }
         }
+        } catch {
+            # a transient CIM/property failure must never end the watch: log and keep going
+            J ([ordered]@{ ts=(Get-Date -Format o); kind='error'; msg=$_.Exception.Message })
+        }
         Start-Sleep -Milliseconds 120
+    }
+} catch {
+    J ([ordered]@{ ts=(Get-Date -Format o); kind='crash'; msg=$_.Exception.Message; stack="$($_.ScriptStackTrace)" })
+    # self-heal: only if the loop had actually lived (a deterministic startup crash must not spin)
+    if (((Get-Date) - $startedAt).TotalSeconds -gt 60) {
+        try {
+            $psi = [Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = (Get-Command pwsh -ErrorAction Stop).Source
+            $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"'
+            $psi.UseShellExecute = $true
+            $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+            [Diagnostics.Process]::Start($psi) | Out-Null
+        } catch { }
     }
 } finally {
     [FlashCatcher]::Remove() | Out-Null
