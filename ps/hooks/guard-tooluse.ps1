@@ -767,6 +767,74 @@ if (-not $isEditTool -and $cmd -and (Test-Path $script:DeniedDir)) {
 }
 if (-not $cmd -and -not $isEditTool) { Flush-Stderr; exit 0 }
 
+# ---- visible console windows: a Start-Process of a console host MUST hide its window (2026-12-16) --
+# Measured A/B on this machine, run from a VS Code agent terminal (a ConPTY - what every agent uses):
+#   Start-Process pwsh                       -> 1 NEW VISIBLE WindowsTerminal window
+#   Start-Process pwsh -WindowStyle Hidden   -> 0
+#   Start-Process pwsh -NoNewWindow          -> 0
+#   Start-Process pwsh -RedirectStandardOutput ... -RedirectStandardError ...  -> STILL A WINDOW
+#   Start-Process cmd /c ...                 -> A WINDOW;   & pwsh ... (direct call) -> 0
+# ShellExecute from a pseudoconsole ALWAYS allocates a NEW console, and the default terminal (Windows
+# Terminal) SHOWS it; the output redirects do NOT prevent it - and the redirect form is exactly what an
+# agent reaches for to "run in background and capture output". Caught live 2026-12-16 15:06: a research
+# chat's `pwsh -File ...\fetch2.ps1` popped a window over every application and stole focus (the owner
+# reported these flashes repeatedly; the .out/.err files beside that script are the tell).
+# Safe forms: -WindowStyle Hidden / -NoNewWindow on the SAME Start-Process, a direct call (& exe ...),
+# or job-start.ps1 for background work (own hidden console + a log).
+# Deliberate one-off visible console (rare): set CONSOLE_WINDOW_ALLOW=1 for that command.
+if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
+  # Backtick continuations and newlines are joined first: a wrapped Start-Process is still one command.
+  $spText = ($cmd -replace '`\s*[\r\n]+', ' ') -replace '[\r\n]+', ' '
+  # Already hidden: -WindowStyle Hidden in any quoting/separator form, -NoNewWindow, or a splat hash
+  # (`@{ WindowStyle = 'Hidden' }` - the name then appears without the dash).
+  $spHidden = ($spText -match "(?i)\bWindowStyle\b\s*[:=]?\s*['`"]?Hidden") -or ($spText -match '(?i)\bNoNewWindow\b')
+  if (-not $spHidden) {
+    $spM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(start-process|saps)\s+([^;|&]{1,300})')
+    if ($spM.Success) {
+      # Candidate executable tokens ONLY: the first token, plus the token after -FilePath. A console name
+      # appearing later (an -ArgumentList value, a path inside a string) is not what Start-Process launches.
+      $spToks = @($spM.Groups[3].Value.Trim() -split '\s+')
+      # Merge a quoted path WITH SPACES back into one token: '"C:\Program' + 'Files\...\pwsh.exe"'.
+      $spMerged = @()
+      for ($si = 0; $si -lt $spToks.Count; $si++) {
+        $tok = $spToks[$si]
+        if ($tok.Length -ge 1 -and $tok[0] -eq '"' -and $tok.IndexOf('"', 1) -lt 0) {
+          $sj = $si + 1
+          while ($sj -lt $spToks.Count -and $spToks[$sj].IndexOf('"') -lt 0) { $tok += ' ' + $spToks[$sj]; $sj++ }
+          if ($sj -lt $spToks.Count) { $tok += ' ' + $spToks[$sj]; $si = $sj }
+        }
+        $spMerged += $tok
+      }
+      $spCand = @()
+      if ($spMerged.Count -ge 1 -and $spMerged[0] -notmatch '^-') { $spCand += $spMerged[0] }
+      for ($si = 0; $si -lt $spMerged.Count - 1; $si++) {
+        if ($spMerged[$si] -match '^-FilePath$') { $spCand += $spMerged[$si + 1] }
+      }
+      $spNames = @('pwsh', 'powershell', 'cmd', 'node', 'python', 'python3', 'py', 'git', 'wsl', 'bash', 'npm', 'npx', 'pnpm', 'yarn', 'gcloud', 'gsutil')
+      $spHit = $false
+      foreach ($spT in $spCand) {
+        if (-not $spT) { continue }
+        $spLeaf = $spT.Trim([char]39, [char]34)
+        if (-not $spLeaf -or $spLeaf[0] -eq '$' -or $spLeaf[0] -eq '%') { continue }   # unresolved variable: never guessed
+        $spLeaf = ($spLeaf -replace '[\\/]+$', '')
+        $spSeg = @($spLeaf -split '[\\/]')
+        $spLeaf = $spSeg[$spSeg.Count - 1]
+        $spLeaf = $spLeaf -replace '(?i)\.(exe|cmd)$', ''
+        if ($spNames -contains $spLeaf.ToLowerInvariant()) { $spHit = $true; break }
+      }
+      if ($spHit) {
+        [Console]::Error.WriteLine('BLOCKED by guard-command hook: Start-Process launches a console program, and from an agent terminal (which owns no console) Windows gives the child a NEW VISIBLE console window that pops over every application and steals focus.')
+        [Console]::Error.WriteLine('Hide it:  Start-Process <exe> -WindowStyle Hidden ...   (or -NoNewWindow, or call it directly: & <exe> ...)')
+        [Console]::Error.WriteLine('-RedirectStandardOutput/-Error does NOT hide the window (measured 2026-12-16). For background work use job-start.ps1 (own hidden console + a log):')
+        [Console]::Error.WriteLine("  pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\job-start.ps1`" -Label <x> -File <script.ps1>")
+        [Console]::Error.WriteLine('A deliberate visible console (rare): prefix the command with CONSOLE_WINDOW_ALLOW=1 - only when the user asked for it.')
+        Signal-Blocked 'visible console spawn'
+        Deny-Exit -HardBlock -HardBlockNote 'a console window flashing over every app - add -WindowStyle Hidden/-NoNewWindow or use job-start.ps1'
+      }
+    }
+  }
+}
+
 # pattern -> why it is blocked
 $blocked = [ordered]@{
   # Shared clone: sweeps other agents' uncommitted work into your commit.

@@ -47,6 +47,16 @@ $cases = [ordered]@{
   'delete bake instance allowed'       = @{ cmd = "gcloud compute instances delete codai1-bake-win-desktop-1 --zone europe-west1-b --project codai-inference --quiet"; block = $false; rule = '' }
   'list instances allowed'             = @{ cmd = 'gcloud compute instances list --project codai-inference'; block = $false; rule = '' }
   'delete unrelated vm allowed'        = @{ cmd = 'gcloud compute instances delete some-other-vm --zone us-central1-a'; block = $false; rule = '' }
+  # Start-Process of a console host: hidden or refused (2026-12-16; A/B measured, live catch 15:06).
+  'startproc plain pwsh blocked'       = @{ cmd = 'Start-Process pwsh -NoProfile -Command "x"'; block = $true; rule = 'startproc-hide' }
+  'startproc redirects blocked'        = @{ cmd = 'Start-Process pwsh -ArgumentList @("-NoProfile") -RedirectStandardOutput o.txt -RedirectStandardError e.txt -PassThru'; block = $true; rule = 'startproc-hide' }
+  'startproc cmd /c blocked'           = @{ cmd = 'Start-Process cmd -ArgumentList @("/c","echo hi")'; block = $true; rule = 'startproc-hide' }
+  'startproc -FilePath quoted blocked' = @{ cmd = 'Start-Process -FilePath "C:\Program Files\PowerShell\7\pwsh.exe" -ArgumentList "-NoProfile"'; block = $true; rule = 'startproc-hide' }
+  'startproc with -WindowStyle Hidden allowed' = @{ cmd = 'Start-Process pwsh -WindowStyle Hidden -ArgumentList @("-NoProfile","-Command","x")'; block = $false; rule = '' }
+  'startproc with -NoNewWindow allowed' = @{ cmd = 'Start-Process pwsh -NoNewWindow -ArgumentList @("-NoProfile")'; block = $false; rule = '' }
+  'startproc gui app allowed'          = @{ cmd = 'Start-Process notepad'; block = $false; rule = '' }
+  'startproc variable target allowed'  = @{ cmd = 'Start-Process $exe -ArgumentList x'; block = $false; rule = '' }
+  'startproc argument mention allowed' = @{ cmd = 'Start-Process notepad -ArgumentList "pwsh"'; block = $false; rule = '' }
 }
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
@@ -72,6 +82,7 @@ $mutations = [ordered]@{
   'raw-add'      = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+add\b' -and `$cmd -notmatch '(?i)(worktree|agentq|deploy-clean)\.ps1') {", 'if ($false) {')
   'raw-remove'   = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+(remove|move)\b' -and", 'if ($false -and')
   'node-delete'  = @("'\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(--filter|\bbulk\b|codai1-(?!(stock-?probe|bake|sandbox|test|selftest|probe)\b))'", "'zzNEVERMATCHzz'")
+  'startproc-hide' = @('if ($spM.Success) {', 'if ($false) {')
 }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]
