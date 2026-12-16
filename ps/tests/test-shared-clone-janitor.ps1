@@ -92,7 +92,9 @@ $a = New-Repo 'scj-a'
 Write-Cfg @{ 'scj-a' = 'refuse' } @($a.a)
 W (Join-Path $a.a 'base.txt') "edited-by-nobody`n"
 Age (Join-Path $a.a 'base.txt')
-$r = RunJ @('-Repo', $a.a, '-Apply', '-LiveWriterSec', '0')
+# (2026-12-16) the clean step is OPT-IN (owner rule: nothing may leave a shared clone), so the section that
+# pins the CLEAN behaviour asks for it explicitly. The DEFAULT is pinned by A2 right below.
+$r = RunJ @('-Repo', $a.a, '-Apply', '-CleanDirty', '-LiveWriterSec', '0')
 Ok ($r.code -eq 0) 'A exit 0 when it acted'
 Ok ((Dirty $a.a).Count -eq 0) 'A worktree clean after the clean step'
 $refs = PublishRefs $a.o
@@ -132,6 +134,23 @@ if ($pm.Count -eq 1) {
   Ok ((InRef $a.o $sj.salvageRef 'base.txt') -eq 'edited-by-nobody') 'A the manifest ref really holds the content'
 }
 Ok ((JEvents 'scj-a') -contains 'salvaged') 'A journaled salvaged'
+
+# ---- A2 (2026-12-16, OWNER RULE): with NO -CleanDirty the pass SALVAGES and KEEPS. Nothing may ever leave
+#      the working tree of a shared clone - this is the fix for "files keep disappearing while an agent
+#      works". The salvage must still be complete (topic + salvage ref + on-disk backup), so the pass stays
+#      useful; only the removal is opt-in. MUTATION: pass -CleanDirty and the file goes (section A proves it).
+$a2 = New-Repo 'scj-a2'
+Write-Cfg @{ 'scj-a2' = 'refuse' } @($a2.a)
+W (Join-Path $a2.a 'base.txt') "must-survive`n"
+Age (Join-Path $a2.a 'base.txt')
+$r2 = RunJ @('-Repo', $a2.a, '-Apply', '-LiveWriterSec', '0')
+Ok ($r2.code -eq 0) 'A2 exit 0 when it salvaged and kept'
+Ok ((Dirty $a2.a).Count -eq 1) 'A2 the file is KEPT in the tree (the owner rule)'
+Ok ((Stashes $a2.a).Count -eq 0) 'A2 no stash was taken, so nothing left the tree'
+Ok ((Get-Content -LiteralPath (Join-Path $a2.a 'base.txt') -Raw) -eq "must-survive`n") 'A2 the bytes are untouched'
+Ok ((PublishRefs $a2.o).Count -eq 1) 'A2 the salvage topic was still published (the pass stayed useful)'
+Ok ((JEvents 'scj-a2') -contains 'backup' -and (JEvents 'scj-a2') -contains 'published') "A2 journaled the salvage (got $((JEvents 'scj-a2') -join ','))"
+Ok ((JEvents 'scj-a2') -contains 'salvaged-kept') 'A2 journaled salvaged-kept, not cleaned'
 
 # ---- B: a path written seconds ago belongs to a live writer -> skip, touch nothing
 $b = New-Repo 'scj-b'
@@ -287,7 +306,7 @@ Ok ((Stashes $k.a).Count -eq 0) 'K nothing was stashed'
 Ok ((JEvents 'scj-k') -contains 'skipped') 'K journaled skipped'
 # once nobody owns it, the very same repo is salvaged and cleaned
 W $stub "exit 0`n"
-$r = RunJ @('-Repo', $k.a, '-Apply', '-LiveWriterSec', '0')
+$r = RunJ @('-Repo', $k.a, '-Apply', '-CleanDirty', '-LiveWriterSec', '0')
 Ok ($r.code -eq 0) 'K exit 0 once the owner is gone'
 Ok ((Dirty $k.a).Count -eq 0) 'K the path is salvaged + cleaned'
 Ok ((Stashes $k.a).Count -eq 1) 'K exactly one stash now'
