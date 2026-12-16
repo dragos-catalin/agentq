@@ -46,13 +46,17 @@ function Write-AqGuiAtomic([string]$Path, [string]$Text) {
 # Runs the ONE command that can mint the ticket, in its own console (a real one: Start-Process with
 # no -NoNewWindow creates it), and returns its exit code. The scope goes as ONE comma-joined value,
 # which is the form the ticket script documents and splits itself.
-function Invoke-AqGuiMint([string[]]$globs, [double]$hours, [string]$ticket) {
+# -NoWindow: the INTERACTIVE path keeps the real console (the typed-YES fallback needs it), but an
+# AUTO path (an answer with no human at the keyboard) must not flash a console window - measured
+# 2026-12-16: the gate suite drives -AutoApprove, and each mint opened one visible WindowsTerminal.
+function Invoke-AqGuiMint([string[]]$globs, [double]$hours, [string]$ticket, [switch]$NoWindow) {
     if (-not (Test-Path -LiteralPath $ticket)) {
         Write-AqGuiErr "the ticket script is missing: $ticket"
         return 127
     }
     $argv = @('-NoProfile', '-File', $ticket, '-Issue', '-Hours', "$hours", '-Scope', ($globs -join ','))
-    $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru
+    if ($NoWindow) { $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru -NoNewWindow }
+    else { $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru }
     return [int]$p.ExitCode
 }
 
@@ -90,7 +94,7 @@ if ($AutoDeny) {
 
 if ($AutoApprove) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $code = Invoke-AqGuiMint $globs $hours $TicketScript
+    $code = Invoke-AqGuiMint $globs $hours $TicketScript -NoWindow
     $sw.Stop()
     Write-AqGuiVerdict $verdictPath 'approved' $code $sw.ElapsedMilliseconds ''
     Write-Output "approved (mint exit $code)"
