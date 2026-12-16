@@ -93,6 +93,14 @@ param(
   # -Prune DROPS a janitor stash ONLY when the backup the SAME pass wrote (BackupRoot\<repo>\<ts>\manifest.json)
   # still verifies sha256 per present path - so a drop never removes the only copy of anyone's work.
   [switch]$Prune,
+  # OWNER RULE (2026-12-16): nothing may ever LEAVE the working tree of a shared clone. The salvage step
+  # (publish to `salvage/<repo>/<ts>` + the on-disk backup dir + SALVAGE.json) is additive and always
+  # runs; the CLEAN step below (`git stash push -u`) is what actually removed a live edit from the tree,
+  # and it ran every 15 minutes under the installed task. It is now OPT-IN: pass -CleanDirty, or set
+  # SHARED_CLONE_JANITOR_CLEAN=on, to restore the old behaviour. Default = salvage and report, change
+  # nothing. Measured 2026-12-16: the installed task supplies -Apply every 15 min, so the 15-min mtime
+  # window was the only thing between a live edit and the stash.
+  [switch]$CleanDirty,
   [int]$PruneMinAgeDays = 0,
   # Above this many dirty paths the set is a live agent, not debris.
   [int]$MaxFiles = 50,
@@ -506,6 +514,19 @@ function Invoke-Repo([string]$top) {
       foreach ($f in $fresh) { $L.Add("     $f") }
       $L.Add("   the salvaged copy is on $where; the tree was NOT cleaned")
       $r.decision = 'skip'; $r.reason = 'a writer appeared during the pass'; $r.code = 3
+      $r.lines = $L.ToArray(); return $r
+    }
+
+    # ---- 4b. OWNER RULE (2026-12-16): keep every file in the tree unless explicitly asked to clean.
+    # The salvaged copy above is complete (topic published and verified, salvage ref pushed, on-disk
+    # backup, SALVAGE.json). Removing the tree copy therefore buys the janitor nothing but a clean
+    # `git status` - and it is what made edits and whole files vanish under a running agent. Report and
+    # stop here; `-CleanDirty` (or SHARED_CLONE_JANITOR_CLEAN=on) restores the old clean step.
+    if (-not $CleanDirty -and $env:SHARED_CLONE_JANITOR_CLEAN -ne 'on') {
+      Write-Journal @{ event = 'salvaged-kept'; repo = $name; paths = $paths; topic = $topic; where = "$where"; backup = $backupDir; tool = 'shared-clone-janitor'; reason = 'the owner rule keeps every dirty path in the tree; only the salvage ran' }
+      $L.Add("   KEPT: $($paths.Count) path(s) salvaged to $where and LEFT IN THE TREE (owner rule 2026-12-16: nothing leaves a shared clone)")
+      $L.Add("   the clean step is opt-in - pass -CleanDirty or set SHARED_CLONE_JANITOR_CLEAN=on for the old behaviour")
+      $r.decision = 'salvaged-kept'; $r.reason = 'salvaged and kept (clean is opt-in)'; $r.code = 0
       $r.lines = $L.ToArray(); return $r
     }
 
