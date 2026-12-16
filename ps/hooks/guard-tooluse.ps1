@@ -145,6 +145,7 @@ function Flush-Stderr {
   $notes = @()
   if ($script:SharedWarn) { $notes += $script:SharedWarn }
   if ($script:AskWarn) { $notes += $script:AskWarn }
+  if ($script:WarnNotes -and @($script:WarnNotes).Count) { $notes += $script:WarnNotes }
   if ($notes.Count -and $payload.PSObject.Properties.Name -contains 'hook_event_name') {
     @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; additionalContext = ($notes -join "`n`n") } } | ConvertTo-Json -Compress -Depth 4 | Write-Output
   }
@@ -788,8 +789,11 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
   # Already hidden: -WindowStyle Hidden in any quoting/separator form, -NoNewWindow, or a splat hash
   # (`@{ WindowStyle = 'Hidden' }` - the name then appears without the dash).
   $spHidden = ($spText -match "(?i)\bWindowStyle\b\s*[:=]?\s*['`"]?Hidden") -or ($spText -match '(?i)\bNoNewWindow\b')
+  $spNames = @('pwsh', 'powershell', 'cmd', 'node', 'python', 'python3', 'py', 'git', 'wsl', 'bash', 'npm', 'npx', 'pnpm', 'yarn', 'gcloud', 'gsutil')
   if (-not $spHidden) {
-    $spM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(start-process|saps)\s+([^;|&]{1,300})')
+    # `start` is Start-Process's own alias in PowerShell; `cmd /c start ...` is cmd's builtin - both
+    # open a NEW WINDOW for a console program (unlike `start /b`, which is suppressed below).
+    $spM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(start-process|saps|start)\s+([^;|&]{1,300})')
     if ($spM.Success) {
       # Candidate executable tokens ONLY: the first token, plus the token after -FilePath. A console name
       # appearing later (an -ArgumentList value, a path inside a string) is not what Start-Process launches.
@@ -810,7 +814,6 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
       for ($si = 0; $si -lt $spMerged.Count - 1; $si++) {
         if ($spMerged[$si] -match '^-FilePath$') { $spCand += $spMerged[$si + 1] }
       }
-      $spNames = @('pwsh', 'powershell', 'cmd', 'node', 'python', 'python3', 'py', 'git', 'wsl', 'bash', 'npm', 'npx', 'pnpm', 'yarn', 'gcloud', 'gsutil')
       $spHit = $false
       foreach ($spT in $spCand) {
         if (-not $spT) { continue }
@@ -831,6 +834,54 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
         Signal-Blocked 'visible console spawn'
         Deny-Exit -HardBlock -HardBlockNote 'a console window flashing over every app - add -WindowStyle Hidden/-NoNewWindow or use job-start.ps1'
       }
+    }
+    # cmd's builtin `start`: `cmd /c start pwsh ...` opens a new window unless `start /b` is used.
+    $csM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)cmd(\.exe)?\b[^\r\n;|&]{0,80}?\s/c\s+([^;|&]{1,300})')
+    if ($csM.Success) {
+      $csT = [regex]::Match($csM.Groups[3].Value, '(?i)\bstart\b\s+([^\r\n;|&]{1,200})')
+      if ($csT.Success -and ($csT.Groups[1].Value -notmatch '^\s*/b\b')) {
+        $csToks = @($csT.Groups[1].Value.Trim() -split '\s+' | Where-Object { $_ } | Select-Object -First 2)
+        foreach ($ct in $csToks) {
+          $cl = $ct.Trim([char]39, [char]34)
+          if (-not $cl -or $cl[0] -eq '$' -or $cl[0] -eq '%') { continue }
+          $cl = ($cl -replace '[\\/]+$', '')
+          $cseg = @($cl -split '[\\/]')
+          $cl = $cseg[$cseg.Count - 1] -replace '(?i)\.(exe|cmd)$', ''
+          if ($spNames -contains $cl.ToLowerInvariant()) {
+            [Console]::Error.WriteLine('BLOCKED by guard-command hook: `cmd /c start <console program>` opens a NEW VISIBLE console window (cmd start''s default for console apps) - the same flash class as a bare Start-Process.')
+            [Console]::Error.WriteLine('Use `start /b ...` for a windowless background start, call the program directly, or use job-start.ps1 for background work with a log.')
+            Signal-Blocked 'visible console spawn (cmd start)'
+            Deny-Exit -HardBlock -HardBlockNote 'a console window flashing over every app - use start /b, a direct call, or job-start.ps1'
+          }
+        }
+      }
+    }
+  }
+  # ---- python: pythonw has no console, so its children each get a NEW VISIBLE one; an inline python
+  # that spawns a console program is at least a candidate for the same class (it flashes from any
+  # no-console parent), so it warns with the one flag that fixes it. Measured 2026-12-16: the original
+  # incident of this class was a pythonw poller whose subprocess.run had no creationflags.
+  $pyPos = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(pythonw(\.exe)?|python3?(\.exe)?|py(\.exe)?)\s')
+  if ($pyPos.Success) {
+    $pyProg = $pyPos.Groups[2].Value.ToLowerInvariant()
+    if ($pyProg -like 'pythonw*') {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: pythonw.exe has NO console, so every console program it spawns gets a NEW VISIBLE window (the original incident of this class).')
+      [Console]::Error.WriteLine('Run it as `python ...` (inherits this terminal), or keep pythonw but give every subprocess creationflags=0x08000000 (CREATE_NO_WINDOW).')
+      Signal-Blocked 'pythonw spawn'
+      Deny-Exit -HardBlock -HardBlockNote 'pythonw has no console - its children flash; use python or CREATE_NO_WINDOW'
+    }
+    $pySpawn = $spText -match '(?i)subprocess\.(run|Popen|call|check_output|check_call)\s*\(|os\.(system|popen)\s*\('
+    $pyConsole = $spText -match '(?i)(^|[\s''"\[({,=])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python3?|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|[\s\]),}]|$)'
+    $pySafe = $spText -match '(?i)creationflags|CREATE_NO_WINDOW|DETACHED_PROCESS|startupinfo|STARTF_'
+    if ($pySpawn -and $pyConsole -and -not $pySafe) {
+      # Soft (a WARNING): from THIS terminal the child would inherit the console, so this is a
+      # heuristic, not a measured window - the hard form is pythonw and explicit detach flags above.
+      # Collected, not Deny-Exit'ed: a warning must never skip the HARD rules that follow (a command
+      # can both spawn python and contain a destructive pattern).
+      if (-not $script:WarnNotes) { $script:WarnNotes = [System.Collections.Generic.List[string]]::new() }
+      $pyWarn = 'WARNING (allowed) - flagged by guard-command hook: inline python spawns a console program with no creationflags=0x08000000 (CREATE_NO_WINDOW). From a no-console parent (task, GUI app, pythonw) that is a visible window; from this terminal it is not. Add creationflags=0x08000000, or run the program directly.'
+      $script:WarnNotes.Add($pyWarn)
+      [Console]::Error.WriteLine($pyWarn)
     }
   }
 }

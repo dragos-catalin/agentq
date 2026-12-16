@@ -57,6 +57,14 @@ $cases = [ordered]@{
   'startproc gui app allowed'          = @{ cmd = 'Start-Process notepad'; block = $false; rule = '' }
   'startproc variable target allowed'  = @{ cmd = 'Start-Process $exe -ArgumentList x'; block = $false; rule = '' }
   'startproc argument mention allowed' = @{ cmd = 'Start-Process notepad -ArgumentList "pwsh"'; block = $false; rule = '' }
+  # extended 2026-12-16: the `start` alias, cmd's builtin start, and python spawns
+  'start alias blocked'                = @{ cmd = 'start pwsh -ArgumentList @("-NoProfile")'; block = $true; rule = 'startproc-hide' }
+  'start gui allowed'                  = @{ cmd = 'start notepad'; block = $false; rule = '' }
+  'cmd /c start blocked'               = @{ cmd = 'cmd /c start pwsh -NoProfile'; block = $true; rule = 'cmdstart-hide' }
+  'cmd /c start /b allowed'            = @{ cmd = 'cmd /c start /b pwsh -NoProfile'; block = $false; rule = '' }
+  'pythonw blocked'                    = @{ cmd = 'pythonw scripts/tray.py'; block = $true; rule = 'pyw-hide' }
+  'python inline subprocess warns'     = @{ cmd = 'python -c "import subprocess; subprocess.run([''pwsh''])"'; flag = $true; rule = '' }
+  'python inline with CREATE_NO_WINDOW allowed' = @{ cmd = 'python -c "import subprocess; subprocess.run([''pwsh''], creationflags=0x08000000)"'; block = $false; rule = '' }
 }
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
@@ -83,6 +91,8 @@ $mutations = [ordered]@{
   'raw-remove'   = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+(remove|move)\b' -and", 'if ($false -and')
   'node-delete'  = @("'\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(--filter|\bbulk\b|codai1-(?!(stock-?probe|bake|sandbox|test|selftest|probe)\b))'", "'zzNEVERMATCHzz'")
   'startproc-hide' = @('if ($spM.Success) {', 'if ($false) {')
+  'cmdstart-hide'  = @('cmd(\.exe)?\b[^\r\n;|&]{0,80}?\s/c\s+', 'zzNEVERMATCHzz')
+  'pyw-hide'       = @("if (`$pyProg -like 'pythonw*') {", 'if ($false) {')
 }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]
