@@ -197,9 +197,17 @@ try {
   Check '8 a foreign break while its chat is LIVE is REFUSED (exit 3), the lease survives, nothing journalled' ($code -eq 3 -and $o -match 'slotsLostLiveChat' -and (Test-Path $lf) -and @(Journal 'lease-break').Count -eq $before) "$code | $o"
   $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Reason 'holder is dead, the chat file is stale-fresh'
   Check '8 a long -Reason alone does not override it' ($code -eq 3 -and (Test-Path $lf)) "$code | $o"
-  $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Slot $la.slot -Force -Reason 'holder is dead, the chat file is stale-fresh'
+  # 2026-12-16: a LIVE OWNER PROCESS outranks -Force. The chat clock is a proxy and ages to nothing while a
+  # long command runs, so "-Force" used to end the lease of a session that was still working - and the
+  # force-release then handed that slot (uncommitted work included) to the next lease, whose occupant read
+  # the reset tree as "a step reverted my files". -Force keeps exactly the power the scheduled dead-lease
+  # reaper has (holder provably gone); a deliberate steal of a LIVE one needs the second key.
+  $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Slot $la.slot -Force -Reason 'the process is still alive'
+  Check '8 -Force alone is REFUSED while the owner PROCESS is alive' ($code -eq 3 -and $o -match 'STILL ALIVE' -and (Test-Path $lf)) "$code | $o"
+  $o = AQ unlease -Repo $lc.path -LeaseId $lc.leaseId -Slot $la.slot -ForceLive -Reason 'holder is dead, the chat file is stale-fresh'
   $br = Journal 'lease-break' | Select-Object -Last 1
-  Check '8 -Force -Reason breaks it and the SLO still counts it (byChat=false, chatIdleMin small)' ($code -eq 0 -and $br.ticket -eq $lc.leaseId -and $br.byChat -eq $false -and $br.chatIdleMin -lt 3 -and $br.chats -eq 1) "$code | $o | $($br | ConvertTo-Json -Compress)"
+  Check '8 -ForceLive -Reason breaks it and the SLO still counts it (byChat=false, chatIdleMin small)' ($code -eq 0 -and $br.ticket -eq $lc.leaseId -and $br.byChat -eq $false -and $br.chatIdleMin -lt 3 -and $br.chats -eq 1) "$code | $o | $($br | ConvertTo-Json -Compress)"
+  Check '8 the deliberate steal is journalled as lease-forcelive' (@(Journal 'lease-forcelive').Count -ge 1) "$(Journal 'lease-forcelive' | ConvertTo-Json -Compress)"
   Check '8 the slot is free after the forced break' (-not (Test-Path $lf))
 
   # 9 the release runs from a SCRIPT FILE: the command names only the script. The hook reads the script for a
