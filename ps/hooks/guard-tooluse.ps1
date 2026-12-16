@@ -60,6 +60,26 @@ $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.nam
 # Single source of truth for "this block is HARD" (no agent override). Deny-Exit and the blocked-
 # rules loop both read it; keeping one copy means a mutation to the list cannot desync the two.
 $script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete|Deleting a live codai1 production GPU node'
+# ---- path separators are PLATFORM-specific --------------------------------------------------------
+# Every rule in this file compares PATHS, and each comparison normalised with a hard-coded
+# `.Replace('/', '\')`. On a Unix host that turns `/work/agentq` into `\work\agentq`, so every Test-Path
+# and every segment match against it fails and the rule SILENTLY never fires - measured 2026-12-15 on a
+# Linux workspace: `guard format` reported `block=False` for 27 denying cases (and its refusal text showed
+# the mock repo as `\tmp\gf-...\cfgless`) while the same payload denied correctly on Windows. Normalise to
+# the HOST separator instead. AltDirectorySeparatorChar is '/' on every platform and equals
+# DirectorySeparatorChar on Unix, so the Replace below is the identity there and unchanged on Windows.
+$script:SepChar = [string][IO.Path]::DirectorySeparatorChar
+function Get-GuardNativePath([string]$p) {
+  if (-not $p) { return $p }
+  $t = ([string]$p).Trim()
+  if ($t -match '^(?i)file:') {
+    # `file:///C:/x` -> `C:/x` and `file:///work/x` -> `/work/x`: drop the scheme and the authority
+    # slashes, but KEEP the one that belongs to the path.
+    $t = $t -replace '^(?i)file:[\\/]{2}', ''
+    $t = $t -replace '^[\\/](?=[A-Za-z]:[\\/])', ''
+  }
+  $t.Replace([IO.Path]::AltDirectorySeparatorChar, [IO.Path]::DirectorySeparatorChar)
+}
 # VS Code reports an exit-2 hook as "NonBlockingError" and RUNS the tool (verified 2026-09-27:
 # 21 real blocks executed; a harmless probe string with a destructive pattern ran twice). It only
 # honours a JSON PreToolUse decision on stdout with EXIT 0. So every block goes through Deny-Exit:
@@ -125,6 +145,7 @@ function Flush-Stderr {
   $notes = @()
   if ($script:SharedWarn) { $notes += $script:SharedWarn }
   if ($script:AskWarn) { $notes += $script:AskWarn }
+  if ($script:WarnNotes -and @($script:WarnNotes).Count) { $notes += $script:WarnNotes }
   if ($notes.Count -and $payload.PSObject.Properties.Name -contains 'hook_event_name') {
     @{ hookSpecificOutput = @{ hookEventName = 'PreToolUse'; additionalContext = ($notes -join "`n`n") } } | ConvertTo-Json -Compress -Depth 4 | Write-Output
   }
@@ -155,6 +176,47 @@ function Signal-Blocked([string]$Why) {
   (@{ _m = 'POST'; event = 'blocked'; text = $Why.Substring(0, [Math]::Min(120, $Why.Length)); session = $sid; source = 'guard' } | ConvertTo-Json -Compress) | Set-Content $tmp
   $worker = Join-Path $PSScriptRoot 'lib\copilot-signal-send.ps1'
   Start-Process -WindowStyle Hidden -FilePath pwsh -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker, '-Queue', $tmp, '-EnvFile', $envFile -ErrorAction SilentlyContinue | Out-Null
+}
+
+# One judge for "this text starts a console program in a new window", shared by the top-level rule
+# and the nested round-4 rule (a Start-Process hidden inside another shell's -Command argument).
+# Returns $true only when a console executable is the LAUNCHED program (first token or -FilePath) and
+# no suppression (-WindowStyle Hidden / -NoNewWindow) appears in the same text. Variables are never
+# guessed. Extracted 2026-12-16; the top-level messages stay where they were.
+function Test-VisibleConsoleSpawn {
+  param([string]$text, [string[]]$names)
+  if (-not $text) { return $false }
+  if ($text -match "(?i)\bWindowStyle\b\s*[:=]?\s*['`"]?Hidden") { return $false }
+  if ($text -match '(?i)\bNoNewWindow\b') { return $false }
+  $m = [regex]::Match($text, '(?i)(^|[;&|({]\s*)(start-process|saps|start)\s+([^;|&]{1,300})')
+  if (-not $m.Success) { return $false }
+  $toks = @($m.Groups[3].Value.Trim() -split '\s+')
+  $merged = @()
+  for ($i = 0; $i -lt $toks.Count; $i++) {
+    $tok = $toks[$i]
+    if ($tok.Length -ge 1 -and $tok[0] -eq '"' -and $tok.IndexOf('"', 1) -lt 0) {
+      $j = $i + 1
+      while ($j -lt $toks.Count -and $toks[$j].IndexOf('"') -lt 0) { $tok += ' ' + $toks[$j]; $j++ }
+      if ($j -lt $toks.Count) { $tok += ' ' + $toks[$j]; $i = $j }
+    }
+    $merged += $tok
+  }
+  $cand = @()
+  if ($merged.Count -ge 1 -and $merged[0] -notmatch '^-') { $cand += $merged[0] }
+  for ($i = 0; $i -lt $merged.Count - 1; $i++) {
+    if ($merged[$i] -match '^-FilePath$') { $cand += $merged[$i + 1] }
+  }
+  foreach ($t in $cand) {
+    if (-not $t) { continue }
+    $leaf = $t.Trim([char]39, [char]34)
+    if (-not $leaf -or $leaf[0] -eq '$' -or $leaf[0] -eq '%') { continue }
+    $leaf = ($leaf -replace '[\\/]+$', '')
+    $seg = @($leaf -split '[\\/]')
+    $leaf = $seg[$seg.Count - 1]
+    $leaf = $leaf -replace '(?i)\.(exe|cmd)$', ''
+    if ($names -contains $leaf.ToLowerInvariant()) { return $true }
+  }
+  return $false
 }
 
 # ---------------------------------------------------------------- commands --
@@ -298,12 +360,13 @@ foreach ($container in $payload.tool_input, $payload.toolInput) {
     foreach ($m in [regex]::Matches("$($container.input)", '\*\*\* (?:Update|Add|Delete) File: ([^\r\n]+)')) { $touchText += " $($m.Groups[1].Value.Trim())" }
   }
 }
-$touchNorm = $touchText.Replace('/', '\')
-# A literal \.wt\ segment (the default root, as before) OR the configured slot root (CODAI_WT_ROOT):
-# with a root not named ".wt" nothing matched, so neither the heartbeat nor the chat binding ran.
-# For the default root both tests select exactly the same calls.
-$wtRootN = $script:WtRootG.Replace('/', '\').TrimEnd('\') + '\'
-$touchesWt = (($touchNorm -match '(?i)\\\.wt\\') -or ($touchNorm.IndexOf($wtRootN, [StringComparison]::OrdinalIgnoreCase) -ge 0)) -and (Test-Path $script:LeaseRootG)
+$touchNorm = Get-GuardNativePath $touchText
+# A literal <sep>.wt<sep> segment (the default root, as before) OR the configured slot root
+# (CODAI_WT_ROOT): with a root not named ".wt" nothing matched, so neither the heartbeat nor the chat
+# binding ran. For the default root both tests select exactly the same calls. The segment test accepts
+# EITHER separator, because a target may legitimately be written with forward slashes on Windows too.
+$wtRootN = (Get-GuardNativePath $script:WtRootG).TrimEnd($script:SepChar) + $script:SepChar
+$touchesWt = (($touchNorm -match '(?i)[\\/]\.wt[\\/]') -or ($touchNorm.IndexOf($wtRootN, [StringComparison]::OrdinalIgnoreCase) -ge 0)) -and (Test-Path $script:LeaseRootG)
 
 # The chat (not a shell) is what works in a slot. A chat that WORKS in a leased slot - an edit inside
 # it, or a command that names it - is bound to that lease: <coord>/chats/<chat>.json lists the leases,
@@ -495,9 +558,9 @@ function Test-GuardSharedClone([string]$repoTop) {
 # LINKED worktree (a leased slot) looks like, so slots resolve to nothing and stay writable; the slots
 # root itself (`.wt`) is refused explicitly.
 function Resolve-GuardRepoPath([string]$file, [string]$root) {
-  $p = "$file".Replace('/', '\') -replace '^(?i)file:\\+', ''
-  $rootN = "$root".TrimEnd('\')
-  if (-not $p.StartsWith($rootN + '\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $p = Get-GuardNativePath "$file"
+    $rootN = (Get-GuardNativePath "$root").TrimEnd($script:SepChar)
+    if (-not $p.StartsWith($rootN + $script:SepChar, [StringComparison]::OrdinalIgnoreCase)) { return $null }
   $dir = Split-Path -Parent $p
   while ($dir -and $dir.Length -gt $rootN.Length) {
     $name = Split-Path -Leaf $dir
@@ -660,13 +723,26 @@ if (-not $isEditTool -and $cmd -and $cmd -match '(?i)(^|[;&|]\s*)git\s+(?:-[^;&|
   }
   if (-not $targetA -and $payload.cwd) { $targetA = "$($payload.cwd)" }
   if ($targetA) {
-    $tnA = $targetA.Replace('/', '\') -replace '^(?i)file:\\+', ''
+    $tnA = Get-GuardNativePath $targetA
     $scA = Get-GuardSharedClone $tnA
     if ($scA) {
-      $script:SharedWarn = "WARNING (shared clone): a git commit run in $($scA.top) (the SHARED clone of $($scA.repo)). A raw commit here becomes an UNPUSHED commit, and git-autosync cannot fast-forward the clone while one exists - it refuses (2026-11-22: 5f3f1a3b did exactly this to codai). Commit from a leased slot, or publish the paths: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" publish -Paths a,b -Message `"type(scope): msg`" -Purpose `"why`" [-Onto main]. Deliberate one-off: set AGENTQ_SHARED_CLONE_COMMIT_OK=1 (journaled)."
-      [Console]::Error.WriteLine($script:SharedWarn)
+      [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004, sharedCloneMode=refuse): a raw 'git commit' run in $($scA.top) (the SHARED clone of $($scA.repo)). A raw commit here becomes an UNPUSHED commit and git-autosync cannot fast-forward the clone while one exists (2026-11-22: 5f3f1a3b did exactly this to codai). Work in a leased slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>]; or publish the paths: agentq publish -Paths a,b -Message `"type(scope): msg`" -Purpose `"why`" [-Onto main].")
+      Deny-Exit -HardBlock -HardBlockNote 'a raw git commit in a refuse shared clone; lease a slot or use agentq publish'
     }
   }
+}
+
+# ---- Rule A3: an AGENT must not use the shared-clone write escape (2026-12-15, owner) ---------
+# CODAI_SHARED_CLONE_WRITE_OK / AGENTQ_SHARED_CLONE_COMMIT_OK are the OWNER's manual one-off escapes
+# (the owner never runs through this guard). An agent SETTING them from a tool call is bypassing
+# ADR 0004 - the exact shared-clone drift this guard stops. Deny only a WRITE form (assignment,
+# setx, SetEnvironmentVariable): merely NAMING the variable - e.g. in a message that explains the
+# rule - must not be blocked (a mention is not an escape).
+$escapeName = '(CODAI_SHARED_CLONE_WRITE_OK|AGENTQ_SHARED_CLONE_COMMIT_OK)'
+$escapeWrite = "(?i)(\`$(env:)?$escapeName\s*=|setx\s+['""]?$escapeName|SetEnvironmentVariable\(\s*['""]?$escapeName)"
+if (-not $isEditTool -and $cmd -and $cmd -match $escapeWrite) {
+  [Console]::Error.WriteLine("BLOCKED by guard (HARD, ADR 0004): an agent must NOT set CODAI_SHARED_CLONE_WRITE_OK / AGENTQ_SHARED_CLONE_COMMIT_OK - that is the OWNER's manual one-off escape, and using it from a tool call is the shared-clone drift this guard exists to stop. Do the work in a leased slot: pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\agentq.ps1`" lease -Purpose <why> [-Branch <topic>], commit + push there, then unlease.")
+  Deny-Exit -HardBlock -HardBlockNote 'the shared-clone write/commit escape is owner-only; lease a slot'
 }
 
 # ---- ADR 0001: slot leases (E:\gh\.wt\<repo>\<slot>) --------------------------------------
@@ -685,15 +761,15 @@ if ($touchesWt) {
     if ($isDelete -and -not $viaTool) {
       # Judge each statement on its own: `rmdir /s X; Get-ChildItem E:\gh\.wt` must not read as
       # "recursive delete of E:\gh\.wt" (false positive hit live 2026-10-06).
-      $segs = @($cmd.Replace('/', '\') -split '\s*(?:;|&&|\|\||\r?\n)\s*' | Where-Object { $_ -match '(?i)\b(Remove-Item|rm|rmdir|rd|del|ri|erase)\b|worktree\s+(remove|move|prune)|Directory\.Delete|rmSync|rimraf' })
+      $segs = @((Get-GuardNativePath $cmd) -split '\s*(?:;|&&|\|\||\r?\n)\s*' | Where-Object { $_ -match '(?i)\b(Remove-Item|rm|rmdir|rd|del|ri|erase)\b|worktree\s+(remove|move|prune)|Directory\.Delete|rmSync|rimraf' })
       foreach ($l in $gl) {
         $lp = $l.path
         $parent = Split-Path -Parent $lp
         $hitsSlot = $false; $hitsParent = $false
         foreach ($sg in $segs) {
           # Only the slot ROOT (or a parent) - the holder must still be able to delete files inside it.
-          if ($sg -match ('(?i)' + [regex]::Escape($lp) + '\\?([''"\s]|$)')) { $hitsSlot = $true }
-          if (($sg -match ('(?i)' + [regex]::Escape($parent) + '\\?([''"\s]|$)') -or $sg -match ('(?i)' + [regex]::Escape($script:WtRootG) + '\\?([''"\s]|$)')) -and $sg -match '(?i)(-Recurse|-r\b|/s\b|-rf?\b|recursive)') { $hitsParent = $true }
+          if ($sg -match ('(?i)' + [regex]::Escape($lp) + '[\\/]?([''"\s]|$)')) { $hitsSlot = $true }
+          if (($sg -match ('(?i)' + [regex]::Escape($parent) + '[\\/]?([''"\s]|$)') -or $sg -match ('(?i)' + [regex]::Escape((Get-GuardNativePath $script:WtRootG)) + '[\\/]?([''"\s]|$)')) -and $sg -match '(?i)(-Recurse|-r\b|/s\b|-rf?\b|recursive)') { $hitsParent = $true }
         }
         if ($hitsSlot -or $hitsParent) {
           [Console]::Error.WriteLine("BLOCKED by guard (ADR 0001): '$lp' is a LEASED worktree slot - held by $($l.who). Deleting it destroys another agent's live work (incident 2026-10-06: a cleanup removed a live worktree and a deploy slot mid-release).")
@@ -732,6 +808,209 @@ if (-not $isEditTool -and $cmd -and (Test-Path $script:DeniedDir)) {
   }
 }
 if (-not $cmd -and -not $isEditTool) { Flush-Stderr; exit 0 }
+
+# ---- visible console windows: a Start-Process of a console host MUST hide its window (2026-12-16) --
+# Measured A/B on this machine, run from a VS Code agent terminal (a ConPTY - what every agent uses):
+#   Start-Process pwsh                       -> 1 NEW VISIBLE WindowsTerminal window
+#   Start-Process pwsh -WindowStyle Hidden   -> 0
+#   Start-Process pwsh -NoNewWindow          -> 0
+#   Start-Process pwsh -RedirectStandardOutput ... -RedirectStandardError ...  -> STILL A WINDOW
+#   Start-Process cmd /c ...                 -> A WINDOW;   & pwsh ... (direct call) -> 0
+# ShellExecute from a pseudoconsole ALWAYS allocates a NEW console, and the default terminal (Windows
+# Terminal) SHOWS it; the output redirects do NOT prevent it - and the redirect form is exactly what an
+# agent reaches for to "run in background and capture output". Caught live 2026-12-16 15:06: a research
+# chat's `pwsh -File ...\fetch2.ps1` popped a window over every application and stole focus (the owner
+# reported these flashes repeatedly; the .out/.err files beside that script are the tell).
+# Safe forms: -WindowStyle Hidden / -NoNewWindow on the SAME Start-Process, a direct call (& exe ...),
+# or job-start.ps1 for background work (own hidden console + a log).
+# Deliberate one-off visible console (rare): set CONSOLE_WINDOW_ALLOW=1 for that command.
+if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
+  # Backtick continuations and newlines are joined first: a wrapped Start-Process is still one command.
+  $spText = ($cmd -replace '`\s*[\r\n]+', ' ') -replace '[\r\n]+', ' '
+  # Already hidden: -WindowStyle Hidden in any quoting/separator form, -NoNewWindow, or a splat hash
+  # (`@{ WindowStyle = 'Hidden' }` - the name then appears without the dash).
+  $spHidden = ($spText -match "(?i)\bWindowStyle\b\s*[:=]?\s*['`"]?Hidden") -or ($spText -match '(?i)\bNoNewWindow\b')
+  $spNames = @('pwsh', 'powershell', 'cmd', 'node', 'python', 'python3', 'py', 'git', 'wsl', 'bash', 'npm', 'npx', 'pnpm', 'yarn', 'gcloud', 'gsutil')
+  if (-not $spHidden) {
+    # `start` is Start-Process's own alias in PowerShell; `cmd /c start ...` is cmd's builtin - both
+    # open a NEW WINDOW for a console program (unlike `start /b`, which is suppressed below).
+    # Candidate extraction and suppression live in Test-VisibleConsoleSpawn (shared with the nested
+    # round-4 rule below); the messages stay byte-identical to the measured round-1 ones.
+    if (Test-VisibleConsoleSpawn $spText $spNames) {
+        [Console]::Error.WriteLine('BLOCKED by guard-command hook: Start-Process launches a console program, and from an agent terminal (which owns no console) Windows gives the child a NEW VISIBLE console window that pops over every application and steals focus.')
+        [Console]::Error.WriteLine('Hide it:  Start-Process <exe> -WindowStyle Hidden ...   (or -NoNewWindow, or call it directly: & <exe> ...)')
+        [Console]::Error.WriteLine('-RedirectStandardOutput/-Error does NOT hide the window (measured 2026-12-16). For background work use job-start.ps1 (own hidden console + a log):')
+        [Console]::Error.WriteLine("  pwsh -NoProfile -File `"$env:USERPROFILE\.copilot\bin\job-start.ps1`" -Label <x> -File <script.ps1>")
+        [Console]::Error.WriteLine('A deliberate visible console (rare): prefix the command with CONSOLE_WINDOW_ALLOW=1 - only when the user asked for it.')
+        Signal-Blocked 'visible console spawn'
+        Deny-Exit -HardBlock -HardBlockNote 'a console window flashing over every app - add -WindowStyle Hidden/-NoNewWindow or use job-start.ps1'
+    }
+    # cmd's builtin `start`: `cmd /c start pwsh ...` opens a new window unless `start /b` is used.
+    $csM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)cmd(\.exe)?\b[^\r\n;|&]{0,80}?\s/c\s+([^;|&]{1,300})')
+    if ($csM.Success) {
+      $csT = [regex]::Match($csM.Groups[3].Value, '(?i)\bstart\b\s+([^\r\n;|&]{1,200})')
+      if ($csT.Success -and ($csT.Groups[1].Value -notmatch '^\s*/b\b')) {
+        $csToks = @($csT.Groups[1].Value.Trim() -split '\s+' | Where-Object { $_ } | Select-Object -First 2)
+        foreach ($ct in $csToks) {
+          $cl = $ct.Trim([char]39, [char]34)
+          if (-not $cl -or $cl[0] -eq '$' -or $cl[0] -eq '%') { continue }
+          $cl = ($cl -replace '[\\/]+$', '')
+          $cseg = @($cl -split '[\\/]')
+          $cl = $cseg[$cseg.Count - 1] -replace '(?i)\.(exe|cmd)$', ''
+          if ($spNames -contains $cl.ToLowerInvariant()) {
+            [Console]::Error.WriteLine('BLOCKED by guard-command hook: `cmd /c start <console program>` opens a NEW VISIBLE console window (cmd start''s default for console apps) - the same flash class as a bare Start-Process.')
+            [Console]::Error.WriteLine('Use `start /b ...` for a windowless background start, call the program directly, or use job-start.ps1 for background work with a log.')
+            Signal-Blocked 'visible console spawn (cmd start)'
+            Deny-Exit -HardBlock -HardBlockNote 'a console window flashing over every app - use start /b, a direct call, or job-start.ps1'
+          }
+        }
+      }
+    }
+  }
+  # ---- python: pythonw has no console, so its children each get a NEW VISIBLE one; an inline python
+  # that spawns a console program is at least a candidate for the same class (it flashes from any
+  # no-console parent), so it warns with the one flag that fixes it. Measured 2026-12-16: the original
+  # incident of this class was a pythonw poller whose subprocess.run had no creationflags.
+  $pyPos = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(pythonw(\.exe)?|python3?(\.exe)?|py(\.exe)?)\s')
+  if ($pyPos.Success) {
+    $pyProg = $pyPos.Groups[2].Value.ToLowerInvariant()
+    if ($pyProg -like 'pythonw*') {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: pythonw.exe has NO console, so every console program it spawns gets a NEW VISIBLE window (the original incident of this class).')
+      [Console]::Error.WriteLine('Run it as `python ...` (inherits this terminal), or keep pythonw but give every subprocess creationflags=0x08000000 (CREATE_NO_WINDOW).')
+      Signal-Blocked 'pythonw spawn'
+      Deny-Exit -HardBlock -HardBlockNote 'pythonw has no console - its children flash; use python or CREATE_NO_WINDOW'
+    }
+    $pySpawn = $spText -match '(?i)subprocess\.(run|Popen|call|check_output|check_call)\s*\(|os\.(system|popen)\s*\('
+    $pyConsole = $spText -match '(?i)(^|[\s''"\[({,=])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python3?|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|[\s\]),}]|$)'
+    $pySafe = $spText -match '(?i)creationflags|CREATE_NO_WINDOW|DETACHED_PROCESS|startupinfo|STARTF_'
+    if ($pySpawn -and $pyConsole -and -not $pySafe) {
+      # Soft (a WARNING): from THIS terminal the child would inherit the console, so this is a
+      # heuristic, not a measured window - the hard form is pythonw and explicit detach flags above.
+      # Collected, not Deny-Exit'ed: a warning must never skip the HARD rules that follow (a command
+      # can both spawn python and contain a destructive pattern).
+      if (-not $script:WarnNotes) { $script:WarnNotes = [System.Collections.Generic.List[string]]::new() }
+      $pyWarn = 'WARNING (allowed) - flagged by guard-command hook: inline python spawns a console program with no creationflags=0x08000000 (CREATE_NO_WINDOW). From a no-console parent (task, GUI app, pythonw) that is a visible window; from this terminal it is not. Add creationflags=0x08000000, or run the program directly.'
+      $script:WarnNotes.Add($pyWarn)
+      [Console]::Error.WriteLine($pyWarn)
+    }
+  }
+  # ---- scheduled tasks that run a console host DIRECTLY (2026-12-16, caught live) ------------------
+  # The flash the owner kept seeing at 20:13 was a SIBLING chat's one-shot retry task: `svchost` (the
+  # Task Scheduler) created `pwsh -File ...rs-land4-....ps1` with no console, so Windows gave it a NEW
+  # VISIBLE WindowsTerminal window in the FOREGROUND - and the task deleted itself after firing, which
+  # is why a task inventory shows nothing. The machine convention that never flashes is
+  # `wscript.exe <hidden-run.vbs> [--wait] <pwsh|powershell|cmd|node|...> ...`; S4U logon also works.
+  # This rule judges the TEXT of the registration command, so it fires before the task exists.
+  $schPos = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)schtasks(\.exe)?\b[^;|&]{0,400}?(/create|/change)\b[^;|&]{0,600}')
+  if ($schPos.Success) {
+    $trM = [regex]::Match($schPos.Value, "(?i)/tr\s+(""([^""]{1,400})""|'([^']{1,400})'|(\S{1,400}))")
+    if ($trM.Success) {
+      $trVal = "$($trM.Groups[2].Value)$($trM.Groups[3].Value)$($trM.Groups[4].Value)"
+      $trHidden = $trVal -match '(?i)hidden-run|wscript'
+      $trConsole = $trVal -match '(?i)(^|[\s''"])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|\s|$)'
+      if ($trConsole -and -not $trHidden -and $trVal -notmatch '^\s*\$') {
+        [Console]::Error.WriteLine('BLOCKED by guard-command hook: this registers a scheduled task that runs a console program DIRECTLY. The Task Scheduler owns no console, so every fire creates a NEW VISIBLE console window in the foreground (a sibling chat''s one-shot retry task flashed exactly this way at 20:13 today, then deleted itself).')
+        [Console]::Error.WriteLine('Register the task through the hidden runner instead:')
+        [Console]::Error.WriteLine('  /TR "wscript.exe C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait \"<pwsh.exe>\" -NoProfile -File \"<script.ps1>\""')
+        [Console]::Error.WriteLine('(S4U logon is the other flash-free variant.) If the visible console is intended, the owner must ask for it.')
+        Signal-Blocked 'visible console via scheduled task'
+        Deny-Exit -HardBlock -HardBlockNote 'a scheduled task without the hidden runner flashes a console window on EVERY fire'
+      }
+    }
+  }
+  $regPos = [regex]::Match($spText, '(?i)New-ScheduledTaskAction\b[^;|&]{0,300}')
+  if ($regPos.Success) {
+    $exM = [regex]::Match($regPos.Value, "(?i)-Execute\s+(""([^""]{1,200})""|'([^']{1,200})'|(\S{1,200}))")
+    if ($exM.Success) {
+      $exVal = "$($exM.Groups[2].Value)$($exM.Groups[3].Value)$($exM.Groups[4].Value)"
+      if ($exVal -and $exVal[0] -ne '$' -and $exVal -notmatch '(?i)wscript|hidden-run' -and $exVal -match '(?i)(pwsh|powershell|cmd|node|python|git|wsl|bash)(\.exe|\.cmd)?$') {
+        [Console]::Error.WriteLine('BLOCKED by guard-command hook: New-ScheduledTaskAction -Execute names a console host directly; the task will flash a visible console window on every fire (see the machine convention in scripts/ops/lib/hidden-task.ps1 with hidden-run.vbs).')
+        [Console]::Error.WriteLine('Use:  New-ScheduledTaskAction -Execute "wscript.exe" -Argument "<hidden-run.vbs> --wait \"<pwsh.exe>\" -NoProfile -File \"<script>\""')
+        Signal-Blocked 'visible console via task action'
+        Deny-Exit -HardBlock -HardBlockNote 'register through hidden-run.vbs (or S4U) so every fire stays windowless'
+      }
+    }
+  }
+
+  # ---- round 4 (2026-12-16): the remaining side doors to the same measured flash -------------------
+  # A/B. CIM and WMI process creation (`Invoke-CimMethod ... Win32_Process ... Create`, `wmic process
+  # call create`): like the Task Scheduler, these APIs own no console, so a console program started
+  # this way gets a NEW VISIBLE window. Judge the FIRST executable token of the CommandLine (a console
+  # name later in the line is an ARGUMENT - e.g. hidden-run.vbs is passed a pwsh path); fall back to
+  # "any console name in the window" only when no CommandLine parses, exempting wscript/hidden-run.
+  $cimM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(invoke-cimmethod|icim|invoke-wmimethod|iwmi)\b[^;|&]{0,300}?\bwin32_process\b[^;|&]{0,300}?\bcreate\b[^;|&]{0,500}')
+  if ($cimM.Success) {
+    $cimCl = [regex]::Match($cimM.Value, "(?i)commandline\s*[=:]\s*(['""]([^'""]{1,600})['""]|(\S{1,600}))")
+    $cimBad = $false
+    if ($cimCl.Success) {
+      $cimVal = "$($cimCl.Groups[2].Value)$($cimCl.Groups[3].Value)"
+      $cimTok = ($cimVal.Trim() -split '\s+' | Where-Object { $_ } | Select-Object -First 1)
+      if ($cimTok) {
+        $cimLeaf = $cimTok.Trim([char]39, [char]34)
+        if ($cimLeaf -and $cimLeaf[0] -ne '$' -and $cimLeaf[0] -ne '%') {
+          $cimLeaf = ($cimLeaf -replace '[\\/]+$', '')
+          $cseg = @($cimLeaf -split '[\\/]')
+          $cimLeaf = $cseg[$cseg.Count - 1] -replace '(?i)\.(exe|cmd)$', ''
+          if ($spNames -contains $cimLeaf.ToLowerInvariant()) { $cimBad = $true }
+        }
+      }
+    } elseif ($cimM.Value -notmatch '(?i)wscript|hidden-run' -and $cimM.Value -match '(?i)(^|[\s''"\[({,=;|&])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python3?|py|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|[\s\]),};|&]|$)') {
+      $cimBad = $true
+    }
+    if ($cimBad) {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: CIM/WMI process creation starts a program with NO console of its own, so a console executable gets a NEW VISIBLE window (the same class as the scheduled-task flash).')
+      [Console]::Error.WriteLine('Start it through the hidden runner (wscript + hidden-run.vbs) or call the program directly instead.')
+      Signal-Blocked 'visible console via CIM/WMI create'
+      Deny-Exit -HardBlock -HardBlockNote 'WMI/CIM create of a console program flashes a new console window - use the hidden runner'
+    }
+  }
+  $wmicM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)wmic(\.exe)?\b[^;|&]{0,200}?\bprocess\b[^;|&]{0,200}?\bcall\s+create\b[^;|&]{0,500}')
+  if ($wmicM.Success) {
+    $wmicArg = [regex]::Match($wmicM.Value, "(?i)call\s+create\s+(['""]([^'""]{1,600})['""]|(\S{1,600}))")
+    $wmicBad = $false
+    if ($wmicArg.Success) {
+      $wVal = "$($wmicArg.Groups[2].Value)$($wmicArg.Groups[3].Value)"
+      $wTok = ($wVal.Trim() -split '\s+' | Where-Object { $_ } | Select-Object -First 1)
+      if ($wTok) {
+        $wLeaf = $wTok.Trim([char]39, [char]34)
+        if ($wLeaf -and $wLeaf[0] -ne '$' -and $wLeaf[0] -ne '%') {
+          $wLeaf = ($wLeaf -replace '[\\/]+$', '')
+          $wseg = @($wLeaf -split '[\\/]')
+          $wLeaf = $wseg[$wseg.Count - 1] -replace '(?i)\.(exe|cmd)$', ''
+          if ($spNames -contains $wLeaf.ToLowerInvariant()) { $wmicBad = $true }
+        }
+      }
+    } elseif ($wmicM.Value -notmatch '(?i)wscript|hidden-run' -and $wmicM.Value -match '(?i)(^|[\s''"\[({,=;|&])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python3?|py|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|[\s\]),};|&]|$)') {
+      $wmicBad = $true
+    }
+    if ($wmicBad) {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: `wmic process call create` starts a program with NO console of its own - a console executable gets a NEW VISIBLE window.')
+      [Console]::Error.WriteLine('Use the hidden runner (wscript + hidden-run.vbs) or a direct call instead.')
+      Signal-Blocked 'visible console via wmic create'
+      Deny-Exit -HardBlock -HardBlockNote 'wmic process call create of a console program flashes a new console window'
+    }
+  }
+  # C/D. A Start-Process hidden INSIDE another shell's -Command argument (measured gap: rule 1 anchors
+  # on a statement start, so quoted inner text slipped through) and its -EncodedCommand twin. The
+  # inner text is judged by the SAME helper, so -WindowStyle Hidden inside the inner string counts as
+  # suppressed. An -EncodedCommand that does not decode is left alone (never guessed).
+  $ncM = [regex]::Match($spText, "(?i)(^|[;&|({]\s*)(""?[^""\s]*[\\/])?(pwsh|powershell)(\.exe)?\b[^;|&]{0,200}?-(c|command|e|encodedcommand)\s+((\""([^\""]{1,1200})\"")|('([^']{1,1200})')|(\S{1,1200}))")
+  if ($ncM.Success) {
+    $ncFlag = $ncM.Groups[5].Value.ToLowerInvariant()
+    $ncArg = "$($ncM.Groups[8].Value)$($ncM.Groups[10].Value)$($ncM.Groups[11].Value)"
+    $ncInner = $ncArg
+    if ($ncFlag -in 'e', 'encodedcommand') {
+      $ncInner = ''
+      try { $ncInner = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ncArg.Trim())) } catch { $ncInner = '' }
+    }
+    if ($ncInner -and (Test-VisibleConsoleSpawn $ncInner $spNames)) {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: the -Command argument of this shell invocation contains a Start-Process of a console program with no -WindowStyle Hidden/-NoNewWindow. Hiding the OUTER shell does not hide the INNER one - the inner process opens its own new console window.')
+      [Console]::Error.WriteLine('Add -WindowStyle Hidden (or -NoNewWindow) to the inner Start-Process, or call the program directly inside the -Command string.')
+      Signal-Blocked 'visible console spawn (nested -Command)'
+      Deny-Exit -HardBlock -HardBlockNote 'an inner Start-Process inside -Command flashes its own console window - hide it inside the string'
+    }
+  }
+}
 
 # pattern -> why it is blocked
 $blocked = [ordered]@{
@@ -858,7 +1137,7 @@ if ((Test-Path $markDir) -and $cmd -notmatch 'agentq\.ps1') {
     $repoName = $null
     try {
       $cd = git rev-parse --path-format=absolute --git-common-dir 2>$null
-      if ($LASTEXITCODE -eq 0 -and $cd) { $repoName = (Split-Path -Leaf (Split-Path -Parent $cd.Replace('/', '\'))).ToLowerInvariant() }
+      if ($LASTEXITCODE -eq 0 -and $cd) { $repoName = (Split-Path -Leaf (Split-Path -Parent (Get-GuardNativePath "$cd"))).ToLowerInvariant() }
     } catch { }
     foreach ($m in $marks) {
       $r = "$($m.resource)"
@@ -971,7 +1250,7 @@ if ($isBuild -and -not $viaWrapper) {
   $lock = Join-Path (Get-Location) '.copilot-tmp\build.lock'
   try {
     $top = git rev-parse --show-toplevel 2>$null
-    if ($LASTEXITCODE -eq 0 -and $top) { $lock = Join-Path $top.Replace('/', '\') '.copilot-tmp\build.lock' }
+    if ($LASTEXITCODE -eq 0 -and $top) { $lock = [IO.Path]::Combine((Get-GuardNativePath "$top"), '.copilot-tmp', 'build.lock') }
   } catch { }
 
   $busy = $false
@@ -1102,7 +1381,7 @@ if ($fmtTool -and $fmtWrites) {
   $fmtRepo = $null
   try {
     $top = @(& git -C $fmtCwd rev-parse --show-toplevel 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $top.Count -and "$($top[0])".Trim()) { $fmtRepo = "$($top[0])".Trim().Replace('/', '\') }
+    if ($LASTEXITCODE -eq 0 -and $top.Count -and "$($top[0])".Trim()) { $fmtRepo = Get-GuardNativePath ("$($top[0])".Trim()) }
   } catch { }
   if ($fmtRepo) {
     # The repo's own formatter entry point. Two uses: it names the real tool when the command is

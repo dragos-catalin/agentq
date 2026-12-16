@@ -47,6 +47,45 @@ $cases = [ordered]@{
   'delete bake instance allowed'       = @{ cmd = "gcloud compute instances delete codai1-bake-win-desktop-1 --zone europe-west1-b --project codai-inference --quiet"; block = $false; rule = '' }
   'list instances allowed'             = @{ cmd = 'gcloud compute instances list --project codai-inference'; block = $false; rule = '' }
   'delete unrelated vm allowed'        = @{ cmd = 'gcloud compute instances delete some-other-vm --zone us-central1-a'; block = $false; rule = '' }
+  # Start-Process of a console host: hidden or refused (2026-12-16; A/B measured, live catch 15:06).
+  'startproc plain pwsh blocked'       = @{ cmd = 'Start-Process pwsh -NoProfile -Command "x"'; block = $true; rule = 'startproc-hide' }
+  'startproc redirects blocked'        = @{ cmd = 'Start-Process pwsh -ArgumentList @("-NoProfile") -RedirectStandardOutput o.txt -RedirectStandardError e.txt -PassThru'; block = $true; rule = 'startproc-hide' }
+  'startproc cmd /c blocked'           = @{ cmd = 'Start-Process cmd -ArgumentList @("/c","echo hi")'; block = $true; rule = 'startproc-hide' }
+  'startproc -FilePath quoted blocked' = @{ cmd = 'Start-Process -FilePath "C:\Program Files\PowerShell\7\pwsh.exe" -ArgumentList "-NoProfile"'; block = $true; rule = 'startproc-hide' }
+  'startproc with -WindowStyle Hidden allowed' = @{ cmd = 'Start-Process pwsh -WindowStyle Hidden -ArgumentList @("-NoProfile","-Command","x")'; block = $false; rule = '' }
+  'startproc with -NoNewWindow allowed' = @{ cmd = 'Start-Process pwsh -NoNewWindow -ArgumentList @("-NoProfile")'; block = $false; rule = '' }
+  'startproc gui app allowed'          = @{ cmd = 'Start-Process notepad'; block = $false; rule = '' }
+  'startproc variable target allowed'  = @{ cmd = 'Start-Process $exe -ArgumentList x'; block = $false; rule = '' }
+  'startproc argument mention allowed' = @{ cmd = 'Start-Process notepad -ArgumentList "pwsh"'; block = $false; rule = '' }
+  # extended 2026-12-16: the `start` alias, cmd's builtin start, and python spawns
+  'start alias blocked'                = @{ cmd = 'start pwsh -ArgumentList @("-NoProfile")'; block = $true; rule = 'startproc-hide' }
+  'start gui allowed'                  = @{ cmd = 'start notepad'; block = $false; rule = '' }
+  'cmd /c start blocked'               = @{ cmd = 'cmd /c start pwsh -NoProfile'; block = $true; rule = 'cmdstart-hide' }
+  'cmd /c start /b allowed'            = @{ cmd = 'cmd /c start /b pwsh -NoProfile'; block = $false; rule = '' }
+  'pythonw blocked'                    = @{ cmd = 'pythonw scripts/tray.py'; block = $true; rule = 'pyw-hide' }
+  'python inline subprocess warns'     = @{ cmd = 'python -c "import subprocess; subprocess.run([''pwsh''])"'; flag = $true; rule = '' }
+  'python inline with CREATE_NO_WINDOW allowed' = @{ cmd = 'python -c "import subprocess; subprocess.run([''pwsh''], creationflags=0x08000000)"'; block = $false; rule = '' }
+  # scheduled tasks that run a console host directly (caught live 20:13: a sibling chat's one-shot retry task)
+  'schtasks create pwsh direct blocked'= @{ cmd = 'schtasks /Create /TN rs-retry /SC ONCE /ST 21:00 /F /TR "pwsh -NoProfile -File E:\gh\.copilot-tmp\rs-land4.ps1"'; block = $true; rule = 'schtask-hide' }
+  'schtasks create cmd direct blocked' = @{ cmd = 'schtasks /Create /TN x /SC DAILY /TR "cmd /c echo hi"'; block = $true; rule = 'schtask-hide' }
+  'schtasks create via hidden-run allowed' = @{ cmd = 'schtasks /Create /TN x /SC ONCE /TR "wscript.exe C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait pwsh -File a.ps1"'; block = $false; rule = '' }
+  'schtasks query allowed'             = @{ cmd = 'schtasks /query /tn x /v /fo list'; block = $false; rule = '' }
+  'new-scheduledtaskaction pwsh blocked' = @{ cmd = 'New-ScheduledTaskAction -Execute ''pwsh.exe'' -Argument ''-NoProfile -File a.ps1'''; block = $true; rule = 'taskaction-hide' }
+  'new-scheduledtaskaction wscript allowed' = @{ cmd = 'New-ScheduledTaskAction -Execute ''wscript.exe'' -Argument ''C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait pwsh -File a.ps1'''; block = $false; rule = '' }
+  # round 4 (2026-12-16): CIM/WMI process creation, a Start-Process nested in another shell's
+  # -Command, and its -EncodedCommand twin - the remaining side doors to the same visible flash.
+  'cim create pwsh blocked'            = @{ cmd = "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='pwsh -NoProfile -Command exit'}"; block = $true; rule = 'cim-hide' }
+  'cim read allowed'                   = @{ cmd = 'Get-CimInstance Win32_Process | Select-Object -First 1 ProcessId'; block = $false; rule = '' }
+  'cim hidden-run allowed'             = @{ cmd = "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='wscript.exe C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait pwsh -NoProfile -File x.ps1'}"; block = $false; rule = '' }
+  'cim variable commandline allowed'   = @{ cmd = 'Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$cl}'; block = $false; rule = '' }
+  'wmic call create cmd blocked'       = @{ cmd = 'wmic process call create "cmd /c exit"'; block = $true; rule = 'wmic-hide' }
+  'wmic query allowed'                 = @{ cmd = 'wmic process list brief'; block = $false; rule = '' }
+  'nested -Command start-process blocked' = @{ cmd = 'pwsh -NoProfile -Command "Start-Process pwsh -ArgumentList ''-Command'',''exit''"'; block = $true; rule = 'nested-hide' }
+  'nested -Command hidden allowed'     = @{ cmd = 'pwsh -NoProfile -Command "Start-Process pwsh x -WindowStyle Hidden"'; block = $false; rule = '' }
+  'nested -Command read allowed'       = @{ cmd = 'pwsh -NoProfile -Command "Get-Process pwsh"'; block = $false; rule = '' }
+  'encoded command spawn blocked'      = @{ cmd = ('pwsh -NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Process pwsh -Command exit'))); block = $true; rule = 'nested-hide' }
+  'encoded command hidden allowed'     = @{ cmd = ('pwsh -NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Process pwsh x -WindowStyle Hidden'))); block = $false; rule = '' }
+  'encoded command bad base64 allowed' = @{ cmd = 'pwsh -NoProfile -EncodedCommand not-base64-at-all'; block = $false; rule = '' }
 }
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
@@ -72,6 +111,14 @@ $mutations = [ordered]@{
   'raw-add'      = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+add\b' -and `$cmd -notmatch '(?i)(worktree|agentq|deploy-clean)\.ps1') {", 'if ($false) {')
   'raw-remove'   = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+(remove|move)\b' -and", 'if ($false -and')
   'node-delete'  = @("'\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(--filter|\bbulk\b|codai1-(?!(stock-?probe|bake|sandbox|test|selftest|probe)\b))'", "'zzNEVERMATCHzz'")
+  'startproc-hide' = @('if (Test-VisibleConsoleSpawn $spText $spNames) {', 'if ($false) {')
+  'cmdstart-hide'  = @('cmd(\.exe)?\b[^\r\n;|&]{0,80}?\s/c\s+', 'zzNEVERMATCHzz')
+  'pyw-hide'       = @("if (`$pyProg -like 'pythonw*') {", 'if ($false) {')
+  'schtask-hide'   = @('if ($schPos.Success) {', 'if ($false) {')
+  'taskaction-hide' = @('if ($regPos.Success) {', 'if ($false) {')
+  'cim-hide'       = @('if ($cimM.Success) {', 'if ($false) {')
+  'wmic-hide'      = @('if ($wmicM.Success) {', 'if ($false) {')
+  'nested-hide'    = @('if ($ncM.Success) {', 'if ($false) {')
 }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]

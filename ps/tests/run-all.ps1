@@ -49,6 +49,19 @@ $suites = [ordered]@{
   # real tool against 6 property assertions and 4 mutants that must each break one.
   'archive drafts' = @('-File', (Join-Path $PSScriptRoot 'test-git-archive-drafts.ps1'), '-Sut', (Join-Path $bin 'git-archive-drafts.ps1'))
   'agentq v3'      = @('-File', (Join-Path $stage 'test-agentq-v3.ps1'))
+  # 2026-12-15: the profiler is the only instrument that measures the FLEET (per-repo land wait, gate
+  # cost, workspace sharing) and it was registered nowhere - not installed, not gated - so a regression
+  # in its verdict would have shipped green. The suite drives Compare-ProfileBaseline out of
+  # bin\agentq-profile.ps1 by AST and pins both directions: a regression is reported, and an unchanged
+  # (or improved) shape is NOT. It deliberately asserts that `depth` alone is never a finding, because a
+  # depth-based gate would fail on the land it just queued itself.
+  'profiler regression' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-profile.ps1'))
+  # 2026-12-16: the two land guards that shipped today must run IN THE GATE, not only when someone remembers
+  # to start them by hand - an unpinned guard is one refactor away from being decorative. Covers the
+  # anti-revert detector (`Test-LandRevert`: a land may not undo lines main gained after the topic forked)
+  # and the slow-gate threshold (`Test-GateSlow`, the owner's "a gate over 15 min must be visible from the
+  # machinery" ask). Hermetic: a temp fixture repo, no machine state, ~6 s.
+  'land revert guard'   = @('-File', (Join-Path $PSScriptRoot 'test-land-revert-guard.ps1'))
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-30 (priority classes): the class layer over the already non-FIFO rank (ADR 0002). The class
   # offsets live in bin\agentq-v2.ps1, so the suite drives the LIVE agentq.ps1. Registered here AND in
@@ -67,6 +80,7 @@ $suites = [ordered]@{
   'release slot exclusive' = @('-File', (Join-Path $PSScriptRoot 'test-release-slot-exclusive.ps1'), '-Bin', $bin, '-Hooks', $hooks)
   'repo-migrate'   = @('-File', (Join-Path $PSScriptRoot 'test-repo-migrate.ps1'), '-Tool', (Join-Path $bin 'repo-migrate.ps1'))
   'guard'          = @('-File', (Join-Path $PSScriptRoot 'test-guard-v2.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'console flash catcher' = @('-File', (Join-Path $PSScriptRoot 'test-console-flash-catcher.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
     # 2026-11-25: both prewarm suites were runnable by hand and by NOTHING else - they were in neither this
     # table nor the install map, so no gate ever executed them and a regression in the wake path would have
@@ -495,24 +509,53 @@ $selected = if ($onlyNames.Count) { @($names | Where-Object { $onlyNames -contai
 # ---- -LogDir / -TimeoutMin: the suite runs under cmd.exe with stdout+stderr redirected to a FILE, and
 # only the process is waited for. Waiting on a pipe instead never returns when a suite leaves a
 # background process holding the inherited handle. The file is read after the process has exited.
+# PORTABILITY (2026-12-15): this used to be cmd.exe-only, which quietly made the agentq gate a
+# WINDOWS-ONLY gate. `-Parallel` (what the pool runs) goes through Start-Logged, so on a LINUX workspace
+# every one of the 70 suites failed with "could not start the suite: ... 'cmd.exe' with working directory
+# '/work/agentq'. No such file or directory" in 1.1 s - measured on ws-codai, while ws-agentq (a Windows
+# workspace) ran the same list fine. That is a real single point of failure: the gate could only ever run
+# on the one Windows VM, so a dead ws-agentq failed every land. The shell, the kill and the cleanup now
+# follow the platform.
+# $IsWindows is a PowerShell 7 automatic variable; 5.1 (which only runs on Windows) has no such variable,
+# so testing it alone would read Windows as "not Windows" there. Resolve once, explicitly.
+$isWin = if ($PSVersionTable.PSEdition -eq 'Core') { [bool]$IsWindows } else { $true }
 function ConvertTo-CmdArg([string]$Text) {
   if ($Text -match '["%]') { throw "argument not supported with -LogDir/-TimeoutMin (double quote or percent sign): $Text" }
   '"' + ($Text -replace '(\\+)$', '$1$1') + '"'
 }
+# POSIX single-quoting: the only character that needs care inside '...' is the quote itself.
+function ConvertTo-ShArg([string]$Text) { "'" + ("$Text" -replace "'", "'\''") + "'" }
 function Start-Logged([string]$Exe, [string[]]$Argv, [string]$Log) {
-  $line = (@($Exe) + $Argv | ForEach-Object { ConvertTo-CmdArg $_ }) -join ' '
   $psi = [Diagnostics.ProcessStartInfo]::new()
-  $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-  $psi.Arguments = '/d /s /c "' + $line + ' > ' + (ConvertTo-CmdArg $Log) + ' 2>&1 < NUL"'
+  if ($isWin) {
+    $line = (@($Exe) + $Argv | ForEach-Object { ConvertTo-CmdArg $_ }) -join ' '
+    $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $psi.Arguments = '/d /s /c "' + $line + ' > ' + (ConvertTo-CmdArg $Log) + ' 2>&1 < NUL"'
+  } else {
+    # ArgumentList, NOT Arguments: on Unix .NET RE-TOKENISES the Arguments string before exec, so a
+    # carefully built `'/bin/sh -c 'quoted''` reaches sh with the escaping already mangled - measured
+    # 2026-12-15 as `'\''-NoProfile'\'': 1: Syntax error: Unterminated quoted string` for every suite.
+    # ArgumentList hands each element to execve verbatim, so the script below is quoted exactly once.
+    $line = (@($Exe) + $Argv | ForEach-Object { ConvertTo-ShArg $_ }) -join ' '
+    $psi.FileName = '/bin/sh'
+    $psi.ArgumentList.Add('-c')
+    $psi.ArgumentList.Add("$line > " + (ConvertTo-ShArg $Log) + ' 2>&1 </dev/null')
+  }
   $psi.UseShellExecute = $false
   [Diagnostics.Process]::Start($psi)
+}
+function Stop-Logged($Proc) {
+  if ($isWin) { & taskkill.exe /T /F /PID $Proc.Id 2>&1 | Out-Null; return }
+  # Killing the direct child is not enough: a suite spawns pwsh -> node -> a toolchain, so signal the
+  # GROUP when there is one and always signal the child as the backstop.
+  & /bin/sh -c "kill -KILL -$($Proc.Id) 2>/dev/null; kill -KILL $($Proc.Id) 2>/dev/null" 2>&1 | Out-Null
 }
 function Wait-Logged($Proc, [int]$TimeoutSec) {
   $timedOut = $false
   if ($TimeoutSec -gt 0) {
     if (-not $Proc.WaitForExit([int][math]::Min([int]::MaxValue, [long]$TimeoutSec * 1000))) {
       $timedOut = $true
-      & taskkill.exe /T /F /PID $Proc.Id 2>&1 | Out-Null
+      Stop-Logged $Proc
       $null = $Proc.WaitForExit(15000)
     }
   } else { $Proc.WaitForExit() }
@@ -523,26 +566,41 @@ function Invoke-Logged([string]$Exe, [string[]]$Argv, [string]$Log, [int]$Timeou
 }
 # start a suite without waiting for it (the -Parallel pool) and finish/report it later
 function Start-Suite([string]$Name, [string[]]$Argv, [string]$Log) {
-  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); TimeoutSec = ($TimeoutMin * 60); TimedOut = $false
+  # T0/T1 are ABSOLUTE clock stamps (HH:mm:ss), added 2026-12-16 because `sec=` alone cannot be trusted
+  # under -Parallel: every suite in a wave starts together, so three of them can print the same wall-clock
+  # number (measured: `install drift`, `shared janitor` and `gate suites exist` all printed sec=334 in one
+  # run) and a reader then attributes the pool's drain time to each of them. With the two stamps the
+  # OVERLAP is visible: a suite whose [t0,t1] stands alone is its own cost, and one that shares its window
+  # with three others is contention. That is what makes a parallel run usable as a per-suite profile
+  # without paying for a serial re-run.
+  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); T0 = (Get-Date).ToString('HH:mm:ss'); TimeoutSec = ($TimeoutMin * 60); TimedOut = $false
     Proc = (Start-Logged $pwshExe $Argv $Log) }
 }
 function Complete-Suite($Job) {
   $r = Wait-Logged $Job.Proc $Job.TimeoutSec
   [pscustomobject]@{ Name = $Job.Name; Log = $Job.Log; Sec = [int][math]::Round($Job.Sw.Elapsed.TotalSeconds)
+    T0 = "$($Job.T0)"; T1 = (Get-Date).ToString('HH:mm:ss')
     Code = $r.Code; TimedOut = ($r.TimedOut -or $Job.TimedOut) }
 }
 # one result line per suite (+ FAIL lines, + the tail of the log when a suite died without a FAIL line)
-function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath) {
+function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath, [string]$T0 = '', [string]$T1 = '') {
+  # A process that never INITIALISED is not a verdict about the code (see the RETRY block at the end of the
+  # run): 0xC0000142 STATUS_DLL_INIT_FAILED / 0xC0000140 is what the box returns when it cannot create the
+  # process at all. Remember the name so the suite can be re-run serially after the pool drains.
+  if ($Code -in @(-1073741502, 3221225794, -1073741504, 3221225792)) { $script:initFailSig[$Name] = $Code }
   $fails = @($Lines | Where-Object { $_ -match '^\s*(FAIL)\b' })
   # Under -Parallel > 1 this `sec` is WALL-CLOCK under contention, not this suite's cost: every suite
   # competes for the box, so the number is shared with the suites running beside it. Say it on the line
   # so nobody reads a pooled number as a per-suite cost again (2026-11-27: a pooled sec=47 printed on
   # three unrelated suites - identical, because it was the run total - was read as each suite's own 47 s
-  # and a 30 s delay was attributed to the wrong code). The suffix is appended AFTER the fields scripts
+  # and a 30 s delay was attributed to the wrong code). Both suffixes are appended AFTER the fields scripts
   # and humans parse (`exit=`, `pass=`, `fail=`, `sec=`) so the format stays parseable; a solo run
-  # (-Parallel 1) leaves $usePool false and prints the bare line exactly as before.
+  # (-Parallel 1) leaves $usePool false, so it only gains the t0/t1 window and drops this note.
   $costNote = if ($usePool) { " (pooled: wall-clock under contention; -Only '$Name' for its own cost)" } else { '' }
-  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $costNote)
+  # t0/t1 go AFTER every field scripts and humans parse, like the pool note: a window that stands alone in
+  # the run is that suite's own cost even under -Parallel (see Start-Suite).
+  $span = if ($T0 -and $T1) { " t0=$T0 t1=$T1" } else { '' }
+  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $span, $costNote)
   $fails | ForEach-Object { Write-Host "   $_" }
   if ($TimedOut) { Write-Host "   TIMEOUT after $TimeoutMin min" }
   $failed = [bool]($Code -or $TimedOut)
@@ -577,7 +635,7 @@ if ($useProc) {
 $prevNoAdmission = $env:AGENTQ_NO_ADMISSION
 $env:AGENTQ_NO_ADMISSION = '1'
 
-$bad = @(); $ran = 0; $skipped = 0
+$bad = @(); $ran = 0; $skipped = 0; $initFailSig = @{}; $retried = 0
 $total = [Diagnostics.Stopwatch]::StartNew()
 # Hash BEFORE the suites: a run that is edited mid-flight must not record the tree it did not test
 # (2026-11-20: a 35-min full run was edited while it ran; without this the record would have claimed
@@ -625,12 +683,12 @@ function Finish-Suite($j) {
   $expired = $j.TimeoutSec -gt 0 -and $j.Sw.Elapsed.TotalSeconds -gt $j.TimeoutSec
   if ($expired -and -not $j.Proc.HasExited) {
     $j.TimedOut = $true; $j.TimeoutSec = 0
-    & taskkill.exe /T /F /PID $j.Proc.Id 2>&1 | Out-Null
+    Stop-Logged $j.Proc
     $null = $j.Proc.WaitForExit(15000)
   }
   $r = Complete-Suite $j
   $script:ran++
-  [bool](Report-Suite $r.Name $r.Code $r.TimedOut $r.Sec @(Read-LogLines $r.Log) $r.Log)
+  [bool](Report-Suite $r.Name $r.Code $r.TimedOut $r.Sec @(Read-LogLines $r.Log) $r.Log $r.T0 $r.T1)
 }
 function Drain-Pool {
   foreach ($j in @($running)) {
@@ -667,7 +725,7 @@ foreach ($k in $selected) {
   # barrier was misread as a `-Parallel 8` hang). A solo run (-Parallel 1) sets $barrier false and is unchanged.
   $barrier = $usePool -and ($serialOnly -contains $k)
   if ($barrier) { Write-Host "BARRIER $k (serial-only: no suite starts until it finishes)" }
-  $sw = [Diagnostics.Stopwatch]::StartNew(); $code = 0; $timedOut = $false; $log = $null
+  $sw = [Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToString('HH:mm:ss'); $code = 0; $timedOut = $false; $log = $null
   if ($useProc) {
     $log = Get-SuiteLog $k
     try {
@@ -679,13 +737,43 @@ foreach ($k in $selected) {
     $code = $LASTEXITCODE
   }
   $ran++
-  if (Report-Suite $k $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log) { $bad += $k }
+  if (Report-Suite $k $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log $t0 (Get-Date).ToString('HH:mm:ss')) { $bad += $k }
   if ($barrier) { Write-Host "BARRIER $k done (pool resumes)" }
 }
 if ($running.Count) { Drain-Pool }
-cmd /c rmdir /s /q "`"$stage`"" 2>$null
+  # RETRY (2026-12-16) - one bounded, serial re-run for suites whose PROCESS never initialised.
+  # MEASURED in a real land gate (aq28): with the box at 48/48 task slots, 31 of 71 suites exited
+  # -1073741502 (0xC0000142, STATUS_DLL_INIT_FAILED) at the SAME second, and the gate log carried
+  # `The Win32 internal error "No process is on the other end of the pipe." 0xE9 occurred while setting the
+  # console window title` - a resource storm, not a code failure. The run charged every one of those suites
+  # to the topic, the gate went red with `failed=31`, and the land died with it. A suite that could not START
+  # says nothing about what it tests, so each such suite is re-run ONCE, here, where the pool has drained and
+  # nothing else competes; a green retry REPLACES the red. Only this exact signature retries: a suite that
+  # really failed keeps its red, and a retry that fails again keeps it too (reported as `<name> (retry)`).
+  $initFails = @($bad | Where-Object { $initFailSig.ContainsKey($_) } | Select-Object -Unique)
+  foreach ($k in $initFails) {
+    $a = $suites[$k]
+    $log = Get-SuiteLog $k
+    Write-Host "RETRY $k (its process failed to initialise: $($initFailSig[$k]); the pool is drained now)"
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToString('HH:mm:ss'); $code = 1; $timedOut = $false; $out = @()
+    if ($useProc) {
+      try { $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log ($TimeoutMin * 60); $code = $r.Code; $timedOut = $r.TimedOut; $out = @(Read-LogLines $log) }
+      catch { $code = 1; $out = @("FAIL run-all could not start the suite (retry): $($_.Exception.Message)") }
+    } else {
+      $out = @(& pwsh -NoProfile @a 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE
+    }
+    $retried++
+    $stillBad = Report-Suite "$k (retry)" $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log $t0 (Get-Date).ToString('HH:mm:ss')
+    if (-not $stillBad) { $bad = @($bad | Where-Object { $_ -ne $k }); Write-Host "   recovered: $k started on the retry - the first verdict was the box, not the code" }
+  }
+  # Platform-aware: `cmd /c rmdir` is meaningless on Linux, where it also SPAMMED an error per run.
+  Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue
 if ($null -ne $prevNoAdmission) { $env:AGENTQ_NO_ADMISSION = $prevNoAdmission } else { Remove-Item Env:AGENTQ_NO_ADMISSION -ErrorAction SilentlyContinue }
 Write-Host ("TOTAL sec={0} suites={1} failed={2} skipped={3}" -f [int][math]::Round($total.Elapsed.TotalSeconds), $ran, $bad.Count, $skipped)
+if ($retried) {
+  $recovered = @($initFails | Where-Object { $_ -notin $bad }).Count
+  Write-Host "RETRIED $retried suite(s) hit the process-init signature and were re-run serially: $recovered recovered (the box, not the code), $($retried - $recovered) still red"
+}
 if ($bad) { Write-Host "FAILED: $($bad -join ', ')"; exit 1 }
 # -Only/-Skip (or missing files) can leave nothing to run: that is not a pass
 if (-not $ran) { Write-Host 'NO SUITES RAN'; exit 1 }

@@ -78,6 +78,15 @@ $map = [ordered]@{
   # formatted FOR the agent (PostToolUse), instead of the agent being refused later.
   'hooks\post-create-format.ps1' = 'hooks\post-create-format.ps1'
   'tests\test-land-changelog.ps1' = 'bin\test-land-changelog.ps1'
+  # 2026-12-15: e9189e8 added the suite and registered it in run-all.ps1, but the install map was not
+  # given the matching entry, so 'install wiring' went red with "the install map is missing
+  # test-land-noop-guard.ps1" - a red gate for every land until this pair existed.
+  'tests\test-land-noop-guard.ps1' = 'bin\test-land-noop-guard.ps1'
+  # 2026-12-15: the fleet profiler and its regression suite. The profiler was written but never added to
+  # this map, so nothing ever deployed it; paired with the run-all.ps1 entry in the same slice because
+  # 'install wiring' pins the two (the exact defect the comment above records for the land-noop guard).
+  'bin\agentq-profile.ps1' = 'bin\agentq-profile.ps1'
+  'tests\test-agentq-profile.ps1' = 'bin\test-agentq-profile.ps1'
   'bin\repo-migrate.ps1' = 'bin\repo-migrate.ps1'; 'tests\test-repo-migrate.ps1' = 'bin\test-repo-migrate.ps1'
   # background jobs: bounded wait + registry (mirrored by agentq-sync)
   'bin\agentq-jobs-lib.ps1' = 'bin\agentq-jobs-lib.ps1'; 'bin\wait-job.ps1' = 'bin\wait-job.ps1'; 'bin\job-start.ps1' = 'bin\job-start.ps1'
@@ -87,6 +96,9 @@ $map = [ordered]@{
   # devcloud F2: cloud placement client + its tests
   # shared-clone fast-forward + park (scheduled task git-autosync)
   'bin\git-autosync.ps1' = 'bin\git-autosync.ps1'; 'tests\test-git-autosync.ps1' = 'bin\test-git-autosync.ps1'; 'tests\test-guard-shared.ps1' = 'hooks\test-guard-shared.ps1'; 'tests\test-autosync-wip-snapshot.ps1' = 'bin\test-autosync-wip-snapshot.ps1'
+  # console-flash catcher (2026-12-16): the visible-window net, versioned so every install gets it.
+  # The register script wires the 15-min task through hidden-run.vbs (a bare pwsh action would flash).
+  'bin\console-flash-catcher.ps1' = 'bin\console-flash-catcher.ps1'; 'bin\ensure-console-flash-catcher.ps1' = 'bin\ensure-console-flash-catcher.ps1'; 'bin\register-console-flash-catcher.ps1' = 'bin\register-console-flash-catcher.ps1'; 'tests\test-console-flash-catcher.ps1' = 'bin\test-console-flash-catcher.ps1'
   # 2026-11-28: the snapshotter itself had a repo copy that the install never deployed (only the
   # git-wip-snapshot wrapper travelled), and its suite ran nowhere. Paired with the run-all.ps1 entry -
   # 'install wiring' pins the two, and the suite is handed <bin>\wip-snapshot.ps1 at run time.
@@ -114,6 +126,11 @@ $map = [ordered]@{
   # 2026-11-27: the stale-base land guard - a merge resolution that reverts origin content with no
   # conflict. Registered in run-all.ps1 in the same slice; 'install wiring' pins the two together.
   'tests\test-land-stale-base.ps1' = 'bin\test-land-stale-base.ps1'
+  # 2026-12-16: the land revert guard's suite (a rebase resolution that DELETES lines main gained is refused
+  # before the gate, not after the push). Declared in gateSuites/repo-suites/run-all.ps1 in the same slice -
+  # and the map was missed first, so 'install wiring' went red with exactly this name, for every land, until
+  # the pair existed. This is the third time the map and the registry drifted apart; keep them in one slice.
+  'tests\test-land-revert-guard.ps1' = 'bin\test-land-revert-guard.ps1'
   # ADR 0008 (2026-11-11): post-land hook (agentq-v2.ps1 runs the landed tree's scripts/post-land.ps1 after the push)
   'tests\test-post-land.ps1' = 'bin\test-post-land.ps1'
   # 2026-11-28: the wall-clock bound on a network git verb (Invoke-GitNet / Invoke-GitBounded). A wedged
@@ -406,6 +423,24 @@ $map = [ordered]@{
   # in this same commit - 'install wiring' pins the two.
   'tests\test-land-gate-pool.ps1' = 'bin\test-land-gate-pool.ps1'
   'tests\land-gate-pool.allow.json' = 'bin\land-gate-pool.allow.json'
+  # 2026-12-16 (install-map drift, VERIFIED against the disk): these SEVEN ps\bin scripts existed in the
+  # checkout but carried NO map key, so a fresh install - and the `agentq-install-sync` task that copies
+  # THIS map - never deployed them. The installed tree is where the tools actually run, so each was
+  # 'runnable by hand and by nothing else' - the same defect class the notes above record for
+  # bin\agentq-perf.ps1, test-land-default-gate.ps1 and agentq-doctor's two extra checks. Their OWN code
+  # already expects the installed copy: bin\agentq-proposals.md documents
+  # `$env:USERPROFILE\.copilot\bin\agentq-proposals.ps1`; bin\install-cloud-queue-report-task.ps1 (line 26)
+  # resolves `~\.copilot\bin\cloud-queue-report.ps1` and throws "copy it to ~/.copilot/bin first
+  # (agentq ps/install.ps1), or pass -Source" when it is absent; and install.ps1 itself (below) registers
+  # the agentq-install-sync task. Every key here is tracked by git AND present on disk (checked), so
+  # `install wiring` checks 2 (exists) and 3 (tracked) stay green, and the destinations are unique.
+  'bin\agentq-install-sync.ps1' = 'bin\agentq-install-sync.ps1'
+  'bin\agentq-proposals.ps1' = 'bin\agentq-proposals.ps1'
+  'bin\archive-drafts-scheduled.ps1' = 'bin\archive-drafts-scheduled.ps1'
+  'bin\cloud-queue-report.ps1' = 'bin\cloud-queue-report.ps1'
+  'bin\install-cloud-queue-report-task.ps1' = 'bin\install-cloud-queue-report-task.ps1'
+  'bin\probe-missing-tracked.ps1' = 'bin\probe-missing-tracked.ps1'
+  'bin\track-tasks-mirror.ps1' = 'bin\track-tasks-mirror.ps1'
 }
 $dst = if ($env:AGENTQ_INSTALL_DIR) { $env:AGENTQ_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.copilot' }
 # ANTI-REGRESSION (2026-12-01, measured): every install COPIES the source tree over the live ~/.copilot, and
