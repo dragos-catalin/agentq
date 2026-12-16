@@ -134,10 +134,17 @@ $script:AqSuiteInputMap = [ordered]@{
 $script:AqGlobalInputGlobs = @(
     'ps/tests/run-all.ps1'                 # the runner and the suite table itself
     'ps/bin/agentq-config.json'            # gateSuites.<repo> - the list being narrowed
-    'ps/install.ps1'                       # the installer that consumes the green record
     'ps/devcloud/gate.ps1'                 # the caller
     'ps/devcloud/pool-suites.ps1'          # the pool half the selection is transported to
     'ps/bin/agentq-suite-inputs.ps1'       # this map
+    # DELIBERATELY NOT HERE (measured 2026-12-16): `ps/install.ps1`. It was listed as a global AND
+    # declared scoped below ('install' = ps/**, 'script scope' = ps/**, 'install wiring' = ps/install.ps1),
+    # so the global won and ANY change touching the installer widened to all 70 suites - a measured
+    # `full list - global input changed: ps/install.ps1`, ~48 min per land instead of the ~2 min the three
+    # suites cost. gate.ps1's own comment states the intended rule: "SCOPED global (ps/install.ps1: an
+    # installer that runs no suite) - a change narrows to the suites that DECLARE it (install / script
+    # scope / install wiring), never to all". The scoped declarations are the precise statement, so the
+    # global entry was the bug. Do NOT re-add it: `install` already declares `ps/**`, which covers it.
 )
 
 function Get-AqSuiteInputMap { $script:AqSuiteInputMap }
@@ -247,7 +254,11 @@ function Resolve-AqSuiteInputDecision {
 
     $verdict = 'force-run'; $reason = ''; $globs = @()
 
-    if (-not $Base -or -not "$Base".Trim()) {
+    # A caller that ALREADY has the changed-path list (agentq's land narrowing: the diff between the
+    # pre-gate's TREE and the tree about to be pushed - not an `A...B` commit range, so git's three-dot
+    # form cannot express it) needs no base: the range was resolved by the caller. Without this the guard
+    # would force-run every suite and the narrowing would be silently lost.
+    if ((-not $Base -or -not "$Base".Trim()) -and $null -eq $ChangedPaths) {
         $reason = 'no base commit given - cannot diff a range'
     } else {
         # case-insensitive lookup, like run-all's suite resolution
@@ -292,25 +303,45 @@ function Select-AqSuites {
         [string]$RepoRoot = '.',
         $Map,
         [string[]]$GlobalGlobs,
+        # A caller-supplied path list. Used when the range is not a commit range (agentq's land diffs the
+        # pre-gate's tree against the tree about to be pushed), so the module never shells out to git.
+        [string[]]$ChangedPaths,
         [switch]$Force
     )
     if ($null -eq $Map) { $Map = Get-AqSuiteInputMap }
     if ($null -eq $GlobalGlobs) { $GlobalGlobs = Get-AqGlobalInputGlobs }
 
     $globalChanged = $false; $globalReason = ''
-    $changedPaths = @()
+    # NOTE the name: `$changedPaths` would BE the parameter `$ChangedPaths` (PowerShell variable names are
+    # case-INSENSITIVE), so `$changedPaths = @()` silently REPLACED whatever the caller passed and the
+    # selection collapsed to "nothing changed" - every suite that declares inputs skipped. Measured
+    # 2026-12-16 on this very fix. Keep this local distinctly named.
+    $deltaPaths = @()
     if ($Force) { $globalChanged = $true; $globalReason = '-Force' }
+    elseif ($null -ne $ChangedPaths) {
+        # The caller resolved the range. The GLOBAL globs are still checked against it: a changed global
+        # input must force the full list even when the caller computed a narrow delta, or a suite outside
+        # the delta could be skipped on the strength of an input that did move.
+        $deltaPaths = @($ChangedPaths)
+        $globals = @($GlobalGlobs | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        foreach ($g in $globals) {
+            $rx = ConvertFrom-AqGlob $g
+            if ($null -eq $rx) { $globalChanged = $true; $globalReason = "a global input glob is unusable ('$g') - running every suite"; break }
+            $hit = @($deltaPaths | Where-Object { "$_" -match $rx })
+            if ($hit.Count) { $globalChanged = $true; $globalReason = "global input changed: $($hit -join ', ')"; break }
+        }
+    }
     elseif (-not $Base -or -not "$Base".Trim()) { $globalChanged = $true; $globalReason = 'no base commit - cannot prove the selection' }
     else {
         $cp = Get-AqChangedPaths -RepoRoot $RepoRoot -Base $Base -Head $Head
         if (-not $cp.Ok) { $globalChanged = $true; $globalReason = 'cannot read the changed-path range (git error)' }
         else {
-            $changedPaths = $cp.Paths
+            $deltaPaths = $cp.Paths
             $globals = @($GlobalGlobs | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
             foreach ($g in $globals) {
                 $rx = ConvertFrom-AqGlob $g
                 if ($null -eq $rx) { $globalChanged = $true; $globalReason = "a global input glob is unusable ('$g') - running every suite"; break }
-                $hit = @($changedPaths | Where-Object { "$_" -match $rx })
+                $hit = @($deltaPaths | Where-Object { "$_" -match $rx })
                 if ($hit.Count) { $globalChanged = $true; $globalReason = "global input changed: $($hit -join ', ')"; break }
             }
         }
@@ -321,7 +352,7 @@ function Select-AqSuites {
         if ($globalChanged) {
             $decisions += [pscustomobject]@{ Suite = $s; Decision = 'force-run'; Reason = $globalReason; Globs = @(); Changed = @() }
         } else {
-            $decisions += Resolve-AqSuiteInputDecision -Suite $s -Base $Base -Head $Head -RepoRoot $RepoRoot -Map $Map -ChangedPaths $changedPaths
+            $decisions += Resolve-AqSuiteInputDecision -Suite $s -Base $Base -Head $Head -RepoRoot $RepoRoot -Map $Map -ChangedPaths $deltaPaths
         }
     }
 

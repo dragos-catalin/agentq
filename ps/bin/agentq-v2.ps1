@@ -2650,6 +2650,31 @@ function Get-GateKey([string]$tree, [string]$gate) {
   "$tree|$h"
 }
 function Get-GreenFile([string]$repoName) { Join-Path (Join-Path $Root 'green') ((Safe $repoName) + '.json') }
+# The TREE the PRE-GATE already gated for a branch, or ''. `Invoke-LandPregate` records `land-pregate-ok`
+# with branch + tree, and the in-queue gate is narrowed against exactly that tree: the only inputs NEW
+# since the pre-gate are the ones a diff against it shows, so every other suite's verdict must still hold
+# and need not be paid for a second time (2026-12-16; measured: a topic touching the agentq engine selects
+# 60 of 70 suites, so the second run was ~74 min and the land ~2 h). Read straight from the journal - the
+# ONE durable record of the pre-gate - and the LAST match wins, because the log is append-only.
+function Get-PregateTree([string]$repoName, [string]$branch) {
+  if (-not $repoName -or -not $branch) { return '' }
+  $tree = ''
+  try {
+    $f = Join-Path $Root 'journal.jsonl'
+    if (-not [IO.File]::Exists($f)) { return '' }
+    $needle = '"branch":"' + $branch + '"'
+    foreach ($ln in [IO.File]::ReadLines($f)) {
+      if ($ln.IndexOf('"land-pregate-ok"', [StringComparison]::Ordinal) -lt 0) { continue }
+      if ($ln.IndexOf($needle, [StringComparison]::Ordinal) -lt 0) { continue }
+      # the journal carries the repo on the same line; a same-named BRANCH in another repo must not match
+      if ($ln.IndexOf('"repo":"' + $repoName + '"', [StringComparison]::Ordinal) -lt 0) { continue }
+      try { $j = $ln | ConvertFrom-Json -AsHashtable } catch { continue }
+      $t = "$(P $j 'tree' '')"
+      if ($t) { $tree = $t }
+    }
+  } catch { return '' }
+  $tree
+}
 function Test-GreenTree([string]$repoName, [string]$tree, [string]$gate) {
   if (-not $tree -or -not $gate -or $env:AGENTQ_NO_GREEN -eq '1') { return $null }
   try {
@@ -3782,7 +3807,27 @@ function Invoke-LandSet([object[]]$set) {
         Write-Output "land: gate skipped for $names - tree $(Short $gateTree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
       } else {
         $script:GateExit = 1; $script:GateSec = 0
-        Invoke-GateRun $wt "land gate $names" $repo.Name
+        # NARROW THE IN-QUEUE GATE against the tree the PRE-GATE gated (2026-12-16). `Test-GreenTree` keys
+        # on an EXACT tree, and the land's tree differs from the pre-gate's the moment origin/<onto> moves,
+        # so with a busy fleet the exact hit almost never happens and the FULL gate ran a second time inside
+        # the cap-1 land lock - measured 60 of 70 suites, ~74 min, the whole reason a land cost ~2 h and why
+        # every sibling land of the repo waited behind it. Only a SINGLE-topic pick has a pre-gate tree to
+        # narrow against (a batch has no single branch), and the tree must resolve in this worktree; when it
+        # does not, the full gate runs exactly as before.
+        $preGateTree = if ($picked.Count -eq 1) { Get-PregateTree $repo.Name "$($picked[0].branch)" } else { '' }
+        $narrowed = ''
+        if ($preGateTree) {
+          if ("$(& git -C $wt cat-file -t $preGateTree 2>$null)".Trim() -eq 'tree') {
+            $narrowed = $preGateTree
+            $env:AGENTQ_GATE_BASE_TREE = $preGateTree
+            Write-Journal @{ event = 'land-gate-narrowed'; resource = $res; branch = $picked[0].branch; base = $preGateTree; reason = 'the in-queue gate diffs against the tree the pre-gate already judged, so suites whose inputs did not move are skipped'; repo = $repo.Name }
+            Write-Output "land: gate narrowed to the inputs that moved since the pre-gate (tree $(Short $preGateTree 12))"
+          } else {
+            Write-Journal @{ event = 'land-gate-narrow-skipped'; resource = $res; branch = $picked[0].branch; base = $preGateTree; reason = 'the pre-gate tree does not resolve in the land worktree'; repo = $repo.Name }
+          }
+        }
+        try { Invoke-GateRun $wt "land gate $names" $repo.Name }
+        finally { if ($narrowed) { Remove-Item Env:\AGENTQ_GATE_BASE_TREE -ErrorAction SilentlyContinue } }
         $gx = $script:GateExit
         if ($script:LandAcc) { $script:LandAcc.gateRuns = [int]$script:LandAcc.gateRuns + 1; $script:LandAcc.gateSec = [int]$script:LandAcc.gateSec + [int]$script:GateSec }
         if ($gx) {
