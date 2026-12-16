@@ -214,7 +214,13 @@ function Invoke-ReclaimRelease($lease, $why) {
   if (-not $slot -or -not $id) { return @{ Ok = $false; Why = 'lease id/slot missing - refusing to guess' } }
   $r = "agentq-reclaim: $why"
   if ($Reason) { $r = "$r; $Reason" }
-  $uargs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $agentq, 'unlease', '-Repo', $path, '-Slot', $slot, '-LeaseId', $id, '-Force', '-Reason', $r)
+  # -Force AND -ForceLive (2026-12-16): the two keys the engine now asks for. `-Force` is refused while the
+  # owner PROCESS is alive (a live-but-idle owner must not lose its slot by accident), and reclaim's own
+  # verdict IS the deliberate proof - it released only a slot that is clean AND pushed (or dirty with a real
+  # backup) after checking the worktree - so it passes the deliberate key too. Without it, a 48 h idle lease
+  # with a leftover live shell was UNRELEASABLE through any verb (measured: reclaim suite exit 3, 'NOT
+  # released - relidle/relidle is held by sib (pid ...)').
+  $uargs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $agentq, 'unlease', '-Repo', $path, '-Slot', $slot, '-LeaseId', $id, '-Force', '-ForceLive', '-Reason', $r)
   $out = @(& pwsh @uargs 2>&1 | ForEach-Object { "$_" })
   $code = $LASTEXITCODE
   if ($code -eq 0) { return @{ Ok = $true; Why = (@($out | Where-Object { $_ -match '\S' }) -join ' | ') } }
