@@ -6,6 +6,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq publish` could silently delete a record a sibling had already landed (2026-12-15).** `publish`
+  sends the whole file for each `-Paths` entry, so an agent whose worktree copy of an `*.ledger.jsonl` (the
+  union-merged Codwen ledger) predated a sibling's append reverted it - and the existing revert guard could
+  not see it, because it compares only the lines added BETWEEN `-Base` and the tip, while the default base is
+  taken at publish time (base == tip). Measured: a tracker note landed on main and was then DELETED twice,
+  the ledger's LINE COUNT staying equal (a line replaced, which is the tell). A new append-only guard in
+  `Invoke-Publish` compares, for every `-Paths` entry matching `\.ledger\.jsonl$`, the LINE SETS of the tip
+  and of the result: any line the tip has that the result would drop is refused with
+  `publish: REFUSED - the append-only ledger(s) below would LOSE records that origin/<onto> already has ...`
+  and **exit 6**. `-Force` skips it and the refusal is journalled as `publish-refused`. Only ledger paths are
+  affected, so an ordinary file may still have lines legitimately removed. Case 12 of
+  `test-agentq-publish.ps1` (a stale copy refused, a correctly appended copy published), mutation-proven:
+  disabling the guard makes the stale publish succeed and the case fail.
+
 - **`agentq status`/`bump` failed fleet-wide on ONE malformed journal `ts` (2026-11-29).** A janitor line
   wrote its stash stamp (`20261123-045110`) as `ts`; `ParseUtc` threw inside `Read-Journal`'s `$since`
   filter and took the verb down. `ParseUtc` is now tolerant (a bad value reads as the unknown/old
