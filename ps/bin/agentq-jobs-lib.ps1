@@ -75,6 +75,10 @@ function Get-AllJobs {
   $seen = [Collections.Generic.HashSet[string]]::new()
   $out = [Collections.Generic.List[object]]::new()
   foreach ($f in $files) {
+    # `.seen-<session>.json` cursors (Get-JobsFinishedSince) share this directory but are NOT job rows:
+    # Win32 globbing matches a dot-leading name against `*.json`, so without this skip the cursor parses
+    # as a job whose only field is `seenAt` and leaks into `jobs list` and the hub mirror.
+    if ($f.Name.StartsWith('.')) { continue }
     $k = $f.FullName; [void]$seen.Add($k)
     $stamp = "$($f.LastWriteTimeUtc.Ticks):$($f.Length)"
     $c = $script:JobParseCache[$k]
@@ -356,4 +360,76 @@ function Show-JobPrewarmHint([string]$repoName) {
   Write-Output ''
   Write-Output "note: ws-$ws (where $repoName runs in the cloud) is SUSPENDED - the next cloud job pays ~41 s"
   Write-Output "      to resume it. Warm it now: agentq prewarm -Ws $ws"
+}
+
+# ---- "jobs finished since your last check" (2026-12-17) --------------------------------------------
+# An agent that polls `job_wait` or simply forgets a background job ended has no cheap way to learn what
+# finished while it was not looking; `agentq since` and `agentq status` print one line per job that ended
+# after the session's stored cursor. The cursor is PER SESSION (`term-<host pid>`, sanitised for a file
+# name), so a new chat starts clean - and the FIRST call for a session never dumps history: it just
+# starts the clock. A notice that fires for week-old jobs teaches agents to ignore it (same rule as the
+# prewarm hint), which is why that first call returns nothing.
+function Set-JobsSeenCursor([string]$session, $at) {
+  $san = ("$session" -replace '[^A-Za-z0-9_-]', '_')
+  if (-not $san) { $san = 'default' }
+  $f = Join-Path (Get-JobDir) ".seen-$san.json"
+  $iso = if ($at -is [datetime]) { Get-JobIso $at } elseif ($at -is [datetimeoffset]) { Get-JobIso $at.UtcDateTime } else { "$at" }
+  $tmp = "$f.tmp-$PID"
+  [IO.File]::WriteAllText($tmp, (@{ seenAt = $iso } | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+  [IO.File]::Move($tmp, $f, $true)
+}
+# Rows = terminal jobs (STORED state done|failed|killed - a computed view is the job tools' business,
+# never a "finished since" fact) whose endedAt lies in (cursor, now], newest first, at most $max, with
+# anything older than 24 h ignored. $max is clamped to >= 1 so a bad caller value cannot silently
+# disable the notice by asking for zero rows.
+function Get-JobsFinishedSince([string]$session, [int]$max = 5) {
+  $san = ("$session" -replace '[^A-Za-z0-9_-]', '_')
+  if (-not $san) { $san = 'default' }
+  $cf = Join-Path (Get-JobDir) ".seen-$san.json"
+  $cut = $null
+  if (Test-Path -LiteralPath $cf) {
+    # An unreadable cursor (half-written file, hand-edited JSON) reads as "no cursor": start over
+    # rather than throw inside a read verb.
+    try { $c = Get-Content -LiteralPath $cf -Raw | ConvertFrom-Json -AsHashtable -DateKind String; $cut = ConvertTo-JobUtc $c['seenAt'] } catch { $cut = $null }
+  }
+  if (-not $cut) {
+    Set-JobsSeenCursor $session ([DateTime]::UtcNow)
+    return @()
+  }
+  $floor = [DateTime]::UtcNow.AddHours(-24)
+  $out = [Collections.Generic.List[object]]::new()
+  foreach ($j in Get-AllJobs) {
+    $st = "$($j['state'])"
+    if ($st -notin 'done', 'failed', 'killed') { continue }
+    $end = ConvertTo-JobUtc $j['endedAt']
+    if (-not $end) { continue }
+    if ($end -le $cut -or $end -lt $floor) { continue }
+    $started = ConvertTo-JobUtc $j['startedAt']
+    $out.Add([pscustomobject]@{
+        id         = "$($j['id'])"
+        label      = "$($j['label'])"
+        state      = $st
+        exitCode   = $j['exitCode']
+        endedAt    = Get-JobIso $end
+        runtimeMin = $(if ($started) { [math]::Round(($end - $started).TotalMinutes, 1) } else { $null })
+      })
+  }
+  # endedAt is always Get-JobIso ('o' UTC), so a lexicographic sort IS the chronological one.
+  @($out | Sort-Object endedAt -Descending | Select-Object -First ([math]::Max(1, $max)))
+}
+# The notice printer for `agentq since` / `agentq status`. It advances the cursor ONLY when it printed
+# rows, and to the NEWEST endedAt it printed - never to "now": a cursor written past a job that ended
+# between the scan and the write would swallow that job forever (the "else now" of the design is the
+# first-call branch in Get-JobsFinishedSince, where nothing exists to swallow). A silent call changes
+# nothing at all.
+function Write-JobsSinceNotice([string]$session, [int]$max = 5) {
+  $rows = @(Get-JobsFinishedSince $session $max)
+  if (-not $rows.Count) { return }
+  Write-Output ("jobs: {0} finished since your last check (job_wait {1} for the verdict)" -f $rows.Count, $rows[0].id)
+  foreach ($r in $rows) {
+    $ex = if ($null -ne $r.exitCode) { "$($r.exitCode)" } else { '-' }
+    $rt = if ($null -ne $r.runtimeMin) { "$($r.runtimeMin)m" } else { '?' }
+    Write-Output ("  {0} {1}({2}) '{3}' {4}" -f $r.id, $r.state, $ex, $r.label, $rt)
+  }
+  Set-JobsSeenCursor $session $rows[0].endedAt
 }

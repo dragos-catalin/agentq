@@ -2978,6 +2978,12 @@ function Show-Status {
   foreach ($b in $bursts) { Write-Output ("== BURST {0} +{1} until {2} by {3}: {4}" -f $b.resource, $b.by, $b.until, $b.session, $b.reason) }
   # (b) 2026-11-28: a skipped resource is a fact about the fleet, not noise. One line, only when it happened.
   if ($churn.Count) { Write-Output ("== QUEUE CHURN {0} resource(s) skipped: a sample vanished mid-read (re-picked up to 3x): {1}" -f $churn.Count, ($churn -join ', ')) }
+  # "jobs finished since your last check" (2026-12-17): a background job that ended while the agent was
+  # not looking is reported at the next read the agent makes anyway. `since` inherits it (it calls
+  # Show-Status at its tail). LAZY on purpose - agentq.ps1 does not load the jobs lib for every verb -
+  # and silent when nothing finished; never under -Json (that path returned above).
+  $jobsLib = Join-Path $PSScriptRoot 'agentq-jobs-lib.ps1'
+  if (Test-Path -LiteralPath $jobsLib) { . $jobsLib; Write-JobsSinceNotice -Session $Session }
   # Discoverability (2026-11-20): an agent that only ever reads `status` must still learn where the rest
   # of the tool is. One line, always last, never in -Json (that path returned above, parsers).
   if ($script:JrnlBad) { Write-Output ("== NOTE {0} journal line(s) carry a malformed ``ts`` and were skipped (see: agentq journal-fsck)" -f $script:JrnlBad) }
