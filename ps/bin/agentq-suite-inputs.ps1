@@ -134,10 +134,17 @@ $script:AqSuiteInputMap = [ordered]@{
 $script:AqGlobalInputGlobs = @(
     'ps/tests/run-all.ps1'                 # the runner and the suite table itself
     'ps/bin/agentq-config.json'            # gateSuites.<repo> - the list being narrowed
-    'ps/install.ps1'                       # the installer that consumes the green record
     'ps/devcloud/gate.ps1'                 # the caller
     'ps/devcloud/pool-suites.ps1'          # the pool half the selection is transported to
     'ps/bin/agentq-suite-inputs.ps1'       # this map
+    # DELIBERATELY NOT HERE (measured 2026-12-16): `ps/install.ps1`. It was listed as a global AND
+    # declared scoped below ('install' = ps/**, 'script scope' = ps/**, 'install wiring' = ps/install.ps1),
+    # so the global won and ANY change touching the installer widened to all 70 suites - a measured
+    # `full list - global input changed: ps/install.ps1`, ~48 min per land instead of the ~2 min the three
+    # suites cost. gate.ps1's own comment states the intended rule: "SCOPED global (ps/install.ps1: an
+    # installer that runs no suite) - a change narrows to the suites that DECLARE it (install / script
+    # scope / install wiring), never to all". The scoped declarations are the precise statement, so the
+    # global entry was the bug. Do NOT re-add it: `install` already declares `ps/**`, which covers it.
 )
 
 function Get-AqSuiteInputMap { $script:AqSuiteInputMap }
