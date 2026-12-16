@@ -96,7 +96,13 @@ try {
 
   # =============================== owner-alive ladder: 90 min tier for a live owner, 45 for a dead one
   Clear-Leases
-  Set-Cfg '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"leaseIdleMin":45,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseChatGraceMin":20,"leaseMaxIdleMin":1440,"minFreeCommitGB":0}'
+  # leaseDirtyIdleMin 0 on purpose: this section measures the IDLE ladder (90 min for a live owner, 45 for a
+  # dead one), and the unsaved-work guard would mask it - the previous section leaves the slot DIRTY by design,
+  # and since `-Preserve` (2026-12-16) a re-lease KEEPS the occupant's work instead of resetting it, so the
+  # default 240-min guard window turned all three ladder checks into 'why=unsaved work' (measured 2026-12-16 in
+  # a real land gate: pass 36 fail 4). 0 means "no idle window is protected", i.e. the ladder is judged alone;
+  # the guard has its own section below.
+  Set-Cfg '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"leaseIdleMin":45,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseChatGraceMin":20,"leaseDirtyIdleMin":0,"leaseMaxIdleMin":1440,"minFreeCommitGB":0}'
   $env:AGENTQ_SESSION = 'ladder'
   $null = AQ lease -Purpose 'ladder'
   Set-Owner 'task-1' $true
@@ -113,7 +119,9 @@ try {
 
   # =============================== chat grace: a fresh chat protects, an old one does not
   Clear-Leases
-  Set-Cfg '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"leaseIdleMin":20,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseChatGraceMin":20,"leaseMaxIdleMin":1440,"minFreeCommitGB":0}'
+  # leaseDirtyIdleMin 0 for the same reason as the ladder above: the slot still carries the work the work-clock
+  # section wrote (a re-lease keeps it now), and the guard would answer 'unsaved work' for every grace case.
+  Set-Cfg '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"leaseIdleMin":20,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseChatGraceMin":20,"leaseDirtyIdleMin":0,"leaseMaxIdleMin":1440,"minFreeCommitGB":0}'
   $env:AGENTQ_SESSION = 'grace'
   $null = AQ lease -Purpose 'chat grace'
   Set-Owner 'task-1' $false
@@ -125,7 +133,7 @@ try {
   $l = L 'task-1'
   Check 'grace: idle 30 with a 30-min chat (> 20) -> stale' ($l -and $l.stale) ($l | ConvertTo-Json -Compress)
   Set-Chat 'task-1' 10
-  Set-Cfg '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"leaseIdleMin":20,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseChatGraceMin":0,"leaseMaxIdleMin":1440,"minFreeCommitGB":0}'
+  Set-Cfg '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"leaseIdleMin":20,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseChatGraceMin":0,"leaseDirtyIdleMin":0,"leaseMaxIdleMin":1440,"minFreeCommitGB":0}'
   $l = L 'task-1'
   Check 'grace: grace 0 (scratch-style) -> a fresh chat does not protect' ($l -and $l.stale) ($l | ConvertTo-Json -Compress)
 
