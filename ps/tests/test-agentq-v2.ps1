@@ -228,4 +228,83 @@ try {
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RELEASE_FILE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
   cmd /c rmdir /s /q "`"$tmp`"" 2>$null
 }
+
+# --- journal rows must not read a variable no scope defines (2026-12-17) --------------------------------
+# MEASURED: a land-machinery journal row once read `$narrowed`, a wave-local that existed only on another
+# path - StrictMode killed it at runtime and nothing textual caught it. A per-row regex guard covers the two
+# machinery rows; this one covers EVERY literal `Write-Journal @{...}` row in agentq-v2.ps1, parsed with the
+# PowerShell AST: each variable a row reads must be assigned textually EARLIER in v2 (assignment, param,
+# foreach iterator, ++/--), or be assigned in the launcher agentq.ps1 (v2 is dot-sourced into it and its
+# option block runs before any verb), or be an automatic/injected name. A name neither file assigns is the
+# incident class. Non-literal rows (`Write-Journal $j`, 1 today) are counted and PINNED, so a new one must
+# be a deliberate edit. Non-vacuity is proven every run by an internal mutation on a real row.
+function Get-JournalOrderFindings([string]$Source, [hashtable]$OuterNames) {
+  $tk = $null; $er = $null
+  $tree = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tk, [ref]$er)
+  if ($er.Count) { throw "parse errors: $($er.Count)" }
+  $exempt = @('_', 'null', 'true', 'false', 'args', 'input', 'this', 'PSItem', 'PSCmdlet', 'MyInvocation', 'MyCommand',
+    'PSScriptRoot', 'PSCommandPath', 'PSBoundParameters', 'LASTEXITCODE', 'Error', 'Host', 'PSDefaultParameterValues', '?', '^', '$')
+  $defs = @()
+  foreach ($a in $tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+    $lhs = $a.Left
+    while ($lhs -is [System.Management.Automation.Language.ConvertExpressionAst] -or $lhs -is [System.Management.Automation.Language.ParenExpressionAst]) {
+      $lhs = if ($lhs -is [System.Management.Automation.Language.ConvertExpressionAst]) { $lhs.Child } else { $lhs.Pipeline }
+    }
+    if ($lhs -is [System.Management.Automation.Language.VariableExpressionAst]) { $defs += [pscustomobject]@{ name = $lhs.VariablePath.UserPath; pos = $lhs.Extent.StartOffset } }
+  }
+  foreach ($a in $tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.UnaryExpressionAst] }, $true)) {
+    if ($a.TokenKind -in 'PostfixPlusPlus', 'PrefixPlusPlus', 'PostfixMinusMinus', 'PrefixMinusMinus' -and $a.Child -is [System.Management.Automation.Language.VariableExpressionAst]) {
+      $defs += [pscustomobject]@{ name = $a.Child.VariablePath.UserPath; pos = $a.Child.Extent.StartOffset }
+    }
+  }
+  foreach ($a in $tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.ParameterAst] }, $true)) {
+    $defs += [pscustomobject]@{ name = $a.Name.VariablePath.UserPath; pos = $a.Extent.StartOffset }
+  }
+  foreach ($a in $tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)) {
+    $defs += [pscustomobject]@{ name = $a.Variable.VariablePath.UserPath; pos = $a.Variable.Extent.StartOffset }
+  }
+  $rows = @($tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Write-Journal' }, $true))
+  $bad = @(); $nonLiteral = 0; $literal = 0
+  foreach ($row in $rows) {
+    $ht = $row.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.HashtableAst] } | Select-Object -First 1
+    if (-not $ht) { $nonLiteral++; continue }
+    $literal++
+    foreach ($v in $ht.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) {
+      $n = $v.VariablePath.UserPath
+      if ($n -like 'env:*' -or $n -like 'script:*' -or $n -like 'global:*' -or $n -like 'local:*') { continue }
+      if ($exempt -contains $n) { continue }
+      if (@($defs | Where-Object { $_.name -eq $n -and $_.pos -lt $row.Extent.StartOffset }).Count) { continue }
+      if ($OuterNames.ContainsKey($n)) { continue }
+      $bad += "line $($row.Extent.StartLineNumber): `$$n"
+    }
+  }
+  [pscustomobject]@{ rows = $rows.Count; literal = $literal; nonLiteral = $nonLiteral; unresolved = @($bad | Select-Object -Unique) }
+}
+$v2Path = (Resolve-Path (Join-Path $PSScriptRoot '..\bin\agentq-v2.ps1')).Path
+$outerNames = @{}
+$ltk = $null; $ler = $null
+$launcherTree = [System.Management.Automation.Language.Parser]::ParseFile($Aq, [ref]$ltk, [ref]$ler)
+if ($ler.Count) { Write-Host "FAIL launcher agentq.ps1 does not parse ($($ler.Count) error(s))" -ForegroundColor Red; $fail++ }
+else {
+  foreach ($a in $launcherTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.ParameterAst] }, $true)) { $outerNames[$a.Name.VariablePath.UserPath] = $true }
+  foreach ($a in $launcherTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+    $lhs = $a.Left
+    while ($lhs -is [System.Management.Automation.Language.ConvertExpressionAst] -or $lhs -is [System.Management.Automation.Language.ParenExpressionAst]) {
+      $lhs = if ($lhs -is [System.Management.Automation.Language.ConvertExpressionAst]) { $lhs.Child } else { $lhs.Pipeline }
+    }
+    if ($lhs -is [System.Management.Automation.Language.VariableExpressionAst]) { $outerNames[$lhs.VariablePath.UserPath] = $true }
+  }
+  foreach ($a in $launcherTree.FindAll({ param($x) $x -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)) { $outerNames[$a.Variable.VariablePath.UserPath] = $true }
+}
+$src = Get-Content -Raw -LiteralPath $v2Path
+$find = Get-JournalOrderFindings $src $outerNames
+Check 'every variable a journal row reads is defined in v2 earlier, or in the launcher scope' ($find.unresolved.Count -eq 0) ($find.unresolved -join '; ')
+Check 'the journal-order guard is not vacuous: at least 100 literal rows inspected' ($find.literal -ge 100) "literal=$($find.literal) rows=$($find.rows)"
+Check 'non-literal journal rows stay pinned at the known 1 (Write-Journal $j)' ($find.nonLiteral -eq 1) "nonLiteral=$($find.nonLiteral)"
+$mutated = $src.Replace("Write-Journal @{ event = 'lease-dead-takeover';", "Write-Journal @{ event = 'lease-dead-takeover'; waveOnlyProbe = `$waveOnlyProbe;")
+$mutFind = Get-JournalOrderFindings $mutated $outerNames
+Check 'mutation arm: a row reading a never-assigned variable is REPORTED with its name' `
+  (($mutated -ne $src) -and (@($mutFind.unresolved | Where-Object { $_ -match '\$waveOnlyProbe$' }).Count -ge 1)) `
+  ("mutation anchor gone or not reported: " + ($mutFind.unresolved -join '; '))
+
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
