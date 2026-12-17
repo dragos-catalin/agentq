@@ -203,10 +203,22 @@ $nv = $back | ConvertFrom-Json
 # one still is not, instead of leaving a zombie node.
 if ($metaFiles.Count) {
   'applying long metadata (create-time --metadata-from-file is unreliable)...'
-  $mfArgs = @()
-  foreach ($mf in $metaFiles) { $mfArgs += ("--metadata-from-file=" + $mf) }
-  & gcloud compute instances add-metadata $newVm --project $Project --zone $tz @mfArgs --quiet | Out-Null
+  # ONE comma-joined flag, not N repeated flags: measured 2026-12-17 on ws-codai-b1 - the repeated-flag form had gcloud answer 'No change requested; skipping update' while the keys were in fact absent from the VM, and the same files applied as a single --metadata-from-file=<k=v,k=v> landed immediately.
+  $mfJoined = ($metaFiles -join ',')
+  & gcloud compute instances add-metadata $newVm --project $Project --zone $tz "--metadata-from-file=$mfJoined" --quiet | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "add-metadata failed with exit $LASTEXITCODE" }
+  $chk = @(((& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json)
+  $chkKeys = @($chk.metadata.items | ForEach-Object { $_.key })
+  $miss1 = @($metaFiles | ForEach-Object { ($_ -split '=')[0] } | Where-Object { $chkKeys -notcontains $_ })
+  if ($miss1.Count) {
+    # one confirmation retry: a create that is still settling can drop a just-added key
+    Start-Sleep -Seconds 3
+    & gcloud compute instances add-metadata $newVm --project $Project --zone $tz "--metadata-from-file=$mfJoined" --quiet | Out-Null
+    $chk2 = @(((& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json)
+    $chkKeys = @($chk2.metadata.items | ForEach-Object { $_.key })
+    $miss2 = @($metaFiles | ForEach-Object { ($_ -split '=')[0] } | Where-Object { $chkKeys -notcontains $_ })
+    if ($miss2.Count) { throw ("metadata keys still missing after two add-metadata passes on ${newVm}: " + ($miss2 -join ', ')) }
+  }
   $raw2 = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>&1) -join "`n"
   $got = @((($raw2 | ConvertFrom-Json).metadata.items) | ForEach-Object { $_.key })
   $missing = @()
