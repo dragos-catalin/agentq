@@ -75,6 +75,11 @@ function Get-AllJobs {
   $seen = [Collections.Generic.HashSet[string]]::new()
   $out = [Collections.Generic.List[object]]::new()
   foreach ($f in $files) {
+    # A dot-leading name in this directory is never a job row: Win32 globbing matches it against
+    # `*.json` (the first cursor version, `.seen-<session>.json`, would have parsed as a job whose only
+    # field is `seenAt` and leaked into `jobs list` and the hub mirror), and neither editor swap files
+    # nor future bookmarks may show up as jobs.
+    if ($f.Name.StartsWith('.')) { continue }
     $k = $f.FullName; [void]$seen.Add($k)
     $stamp = "$($f.LastWriteTimeUtc.Ticks):$($f.Length)"
     $c = $script:JobParseCache[$k]
@@ -356,4 +361,61 @@ function Show-JobPrewarmHint([string]$repoName) {
   Write-Output ''
   Write-Output "note: ws-$ws (where $repoName runs in the cloud) is SUSPENDED - the next cloud job pays ~41 s"
   Write-Output "      to resume it. Warm it now: agentq prewarm -Ws $ws"
+}
+
+# "Jobs finished recently" notice support (2026-12-17). READ-ONLY BY DESIGN: `agentq status`/`log`/
+# `metrics`/`since` are pinned read-only by test-status-readonly.ps1 (ADR 0009, OQ-007) - a "since your
+# last check" cursor would have been a WRITE on a read verb, and on 2026-12-17 its first version
+# failed exactly that gate. A stateless WINDOW replaces it: terminal jobs whose endedAt lies in the
+# last -MaxAgeMin minutes are reported on every read until they age out (bounded, idempotent nagging),
+# and this function writes NOTHING - not even a bookmark.
+function Get-JobsFinishedRecently([int]$maxAgeMin = 45, [int]$max = 5) {
+  # CODAI_JOBS_NOTICE_MIN tunes the window without a code change; a bad value is ignored.
+  if ($env:CODAI_JOBS_NOTICE_MIN) { $v = 0; if ([int]::TryParse("$($env:CODAI_JOBS_NOTICE_MIN)", [ref]$v)) { $maxAgeMin = $v } }
+  $maxAgeMin = [math]::Max(1, [math]::Min($maxAgeMin, 1440))
+  # READ-ONLY, folder included: Get-JobDir CREATES the jobs directory, and the read-only gate diffs
+  # the whole coord root down to "every folder" - so on a coord with no jobs dir yet (a fresh machine,
+  # the gate's own fixture) this reader must return empty WITHOUT calling it. Measured 2026-12-17: the
+  # gate failed on exactly `D \jobs` (present in the after-snapshot only) before this guard.
+  $dir = Join-Path (Get-JobCoordRoot) 'jobs'
+  if (-not (Test-Path -LiteralPath $dir)) { return @() }
+  $cut = [DateTime]::UtcNow.AddMinutes(-$maxAgeMin)
+  $out = [Collections.Generic.List[object]]::new()
+  # STORED terminal states only (done|failed|killed): the computed view is the job tools' business,
+  # never a "finished" fact for a notice.
+  foreach ($j in Get-AllJobs) {
+    $st = "$($j['state'])"
+    if ($st -notin 'done', 'failed', 'killed') { continue }
+    $end = ConvertTo-JobUtc $j['endedAt']
+    if (-not $end -or $end -lt $cut) { continue }
+    $started = ConvertTo-JobUtc $j['startedAt']
+    $out.Add([pscustomobject]@{
+        id         = "$($j['id'])"
+        label      = "$($j['label'])"
+        state      = $st
+        exitCode   = $j['exitCode']
+        endedAt    = Get-JobIso $end
+        runtimeMin = $(if ($started) { [math]::Round(($end - $started).TotalMinutes, 1) } else { $null })
+      })
+  }
+  # endedAt is always Get-JobIso ('o' UTC), so a lexicographic sort IS the chronological one.
+  # $max is clamped to >= 1 so a bad caller value cannot silently disable the notice.
+  @($out | Sort-Object endedAt -Descending | Select-Object -First ([math]::Max(1, $max)))
+}
+
+# "jobs finished recently": a job that ended while the agent was not looking is reported at the next
+# read the agent makes anyway (`agentq status`, and `since` through its Show-Status tail). Print-only:
+# never throws, never fails the caller, and writes nothing to disk.
+function Write-JobsFinishedNotice([int]$maxAgeMin = 45, [int]$max = 5) {
+  $rows = @(Get-JobsFinishedRecently $maxAgeMin $max)
+  if (-not $rows.Count) { return }
+  # The effective window (after the env override) is what the header must name.
+  if ($env:CODAI_JOBS_NOTICE_MIN) { $v = 0; if ([int]::TryParse("$($env:CODAI_JOBS_NOTICE_MIN)", [ref]$v)) { $maxAgeMin = $v } }
+  $maxAgeMin = [math]::Max(1, [math]::Min($maxAgeMin, 1440))
+  Write-Output ("jobs: {0} finished in the last {1} min (job_wait {2} for the verdict)" -f $rows.Count, $maxAgeMin, $rows[0].id)
+  foreach ($r in $rows) {
+    $ex = if ($null -ne $r.exitCode) { "$($r.exitCode)" } else { '-' }
+    $rt = if ($null -ne $r.runtimeMin) { "$($r.runtimeMin)m" } else { '?' }
+    Write-Output ("  {0} {1}({2}) '{3}' {4}" -f $r.id, $r.state, $ex, $r.label, $rt)
+  }
 }
