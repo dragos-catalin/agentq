@@ -141,9 +141,9 @@ if ($cfg['cloudRegistry']) { foreach ($p in $cfg['cloudRegistry'].PSObject.Prope
 if (-not $registry.ContainsKey('codai')) { $registry['codai'] = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
 $auto = $cfg['cloudAutoscale']
 function Get-AutoPolicy([string]$ws) {
-  $p = @{ enabled = $true; reserve = @{}; maxNodesPerWs = 6; cooldownMin = 6; idleDeleteHours = 72; diskFloorGB = 24; standard = $false; machineType = ''; bootDiskType = ''; bootImage = ''; preferSpawn = $false; burstZones = @() }
+  $p = @{ enabled = $true; reserve = @{}; maxNodesPerWs = 6; cooldownMin = 6; idleDeleteHours = 72; diskFloorGB = 24; standard = $false; machineType = ''; bootDiskType = ''; bootImage = ''; preferSpawn = $false; burstZones = @(); zoneMachineTypes = @{} }
   if ($auto) {
-    foreach ($k in 'enabled', 'maxNodesPerWs', 'cooldownMin', 'idleDeleteHours', 'diskFloorGB', 'standard', 'machineType', 'bootDiskType', 'bootImage', 'preferSpawn') {
+    foreach ($k in 'enabled', 'maxNodesPerWs', 'cooldownMin', 'idleDeleteHours', 'diskFloorGB', 'standard', 'machineType', 'bootDiskType', 'bootImage', 'preferSpawn', 'zoneMachineTypes') {
       $v = $auto.PSObject.Properties[$k]; if ($v -and $null -ne $v.Value) { $p[$k] = $v.Value }
     }
     $r = $auto.PSObject.Properties['reserve']
@@ -421,7 +421,13 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
             $pargs = @('-NoProfile', '-File', "`"$prov`"", '-Source', $stem, '-Name', $a.node, '-ExtraLabels', "devcloud-burst=$stem", '-Apply')
             if ($z) { $pargs += @('-TargetZone', $z) }
             if ([bool]$pol.standard) { $pargs += '-Standard' }
-            if ("$($pol.machineType)") { $pargs += @('-MachineType', "$($pol.machineType)") }
+            # Per-zone machine type (2026-12-17): c2d-standard-32 exists only in SOME zones (west1/west3),
+            # while n2-standard-32 exists everywhere the N2 quota is free. A fixed single type made every
+            # spawn outside those zones die with "machine type does not exist"; the override map lets one
+            # burstZones list hold both kinds of region.
+            $mt = "$($pol.machineType)"
+            if ($z -and $pol.zoneMachineTypes -and $pol.zoneMachineTypes.PSObject.Properties[$z]) { $mt = "$($pol.zoneMachineTypes.PSObject.Properties[$z].Value)" }
+            if ($mt) { $pargs += @('-MachineType', $mt) }
             if ("$($pol.bootDiskType)") { $pargs += @('-BootDiskType', "$($pol.bootDiskType)") }
             if ("$($pol.bootImage)") { $pargs += @('-BootImage', "$($pol.bootImage)", '-BootImageProject', 'ubuntu-os-cloud') }
             $pr = Start-Process -FilePath 'pwsh' -ArgumentList $pargs -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput (Join-Path $StateDir "$stem.spawn.log") -RedirectStandardError (Join-Path $StateDir "$stem.spawn.err")

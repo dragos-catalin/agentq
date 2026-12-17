@@ -225,5 +225,11 @@ if ($metaFiles.Count) {
   foreach ($mf in $metaFiles) { $k = ($mf -split '=')[0]; if ($got -notcontains $k) { $missing += $k } }
   if ($missing.Count) { throw ("metadata keys still missing after add-metadata on ${newVm}: " + ($missing -join ', ')) }
   'long metadata verified: ' + (($metaFiles | ForEach-Object { ($_ -split '=')[0] }) -join ', ')
+  # The VM booted BEFORE its long metadata was re-applied, so google-startup-scripts has already run (or
+  # skipped) the boot script. One reset makes the bootstrap deterministic - measured 2026-12-17: ws-codai-b1
+  # needed exactly this, and without it the node looks RUNNING and never claims a job (a zombie).
+  'resetting once so the startup script runs with the COMPLETE metadata...'
+  & gcloud compute instances reset $newVm --project $Project --zone $tz --quiet | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "reset failed with exit $LASTEXITCODE" }
 }'Next: register it in ps/bin/agentq-config.json (cloudRegistry + cloudWorkspaces) and land that change.'
 'Teardown when done:  gcloud compute instances delete ' + $newVm + " --project=$Project --zone=$tz --quiet"
