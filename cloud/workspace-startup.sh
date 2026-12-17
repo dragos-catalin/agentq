@@ -9,6 +9,20 @@ exec > >(tee -a /var/log/devcloud-startup.log) 2>&1
 # read: pnpm then dies with ERR_PNPM_CLI_PREFIX_IO_ERROR and set -e skipped everything after it.
 cd /
 md() { curl -fsS -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1" || true; }
+# apt with retries (measured 2026-12-17 on ws-codai-b3): the first boot of a fresh image can carry a
+# package cache that answers every mirror with 'Hit' yet has no Packages file for `universe`, so
+# `apt-get install ripgrep` dies with 'Unable to locate package' and set -e kills the whole bootstrap
+# (no runner -> a RUNNING node that never claims a job). Every retry refreshes the lists first.
+apt_install() {
+  for i in 1 2 3; do
+    apt-get update -o Acquire::Retries=3 || true
+    if apt-get install -y --no-install-recommends "$@"; then return 0; fi
+    echo "startup: apt install failed (attempt $i) - refreshing lists and retrying"
+    rm -rf /var/lib/apt/lists/partial
+    sleep 5
+  done
+  return 1
+}
 NODE_VERSION="$(md node-version)"; NODE_VERSION="${NODE_VERSION:-24.21.0}"
 PNPM_VERSION="$(md pnpm-version)"; PNPM_VERSION="${PNPM_VERSION:-12.9.1}"
 
@@ -26,8 +40,7 @@ chown dev:dev /work
 
 if [ ! -f /opt/devcloud/.installed-$NODE_VERSION-$PNPM_VERSION ]; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y --no-install-recommends git curl ca-certificates jq unzip zstd xz-utils build-essential python3 ripgrep pkg-config libssl-dev
+  apt_install git curl ca-certificates jq unzip zstd xz-utils build-essential python3 ripgrep pkg-config libssl-dev
   timedatectl set-timezone Europe/Bucharest || true
   curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" | tar -xJ -C /usr/local --strip-components=1
   # The baked image already carries pnpm from its own release tarball (/usr/local/bin/pnpm is a
@@ -57,8 +70,7 @@ sudo -u dev -H bash -lc "pnpm config set store-dir /work/.pnpm-store >/dev/null"
 RUST_TOOLCHAIN="$(md rust-toolchain)"; RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.0}"
 if [ ! -f /opt/devcloud/.rust-$RUST_TOOLCHAIN ]; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+  apt_install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
   sudo -u dev -H bash -c 'command -v rustup >/dev/null 2>&1 || ~/.cargo/bin/rustup --version >/dev/null 2>&1 || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable -c clippy,rustfmt'
   sudo -u dev -H bash -c "~/.cargo/bin/rustup toolchain install $RUST_TOOLCHAIN --profile minimal -c clippy,rustfmt"
   touch /opt/devcloud/.rust-$RUST_TOOLCHAIN
@@ -79,8 +91,7 @@ case ",$TOOLCHAINS," in *,android-jdk21,*)
     curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public | gpg --dearmor --yes -o /usr/share/keyrings/adoptium.gpg
     echo "deb [signed-by=/usr/share/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb noble main" > /etc/apt/sources.list.d/adoptium.list
     curl -fsSL -o /tmp/msprod.deb https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb && dpkg -i /tmp/msprod.deb >/dev/null
-    apt-get update
-    apt-get install -y --no-install-recommends temurin-21-jdk powershell
+    apt_install temurin-21-jdk powershell
     mkdir -p "$A/cmdline-tools"
     if [ ! -x "$A/cmdline-tools/latest/bin/sdkmanager" ]; then
       curl -fsSL -o /tmp/clt.zip "https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip"
@@ -145,6 +156,21 @@ case ",$TOOLCHAINS," in *,jdk21,*)
     touch /opt/devcloud/.jdk21-v1
   fi
   printf 'JAVA_HOME=%s\n' "$J" >> /etc/devcloud/env.new
+  ;;
+esac
+# pwsh = PowerShell 7 only. Added 2026-12-15 for ws-agentq-lx: agentq's land gate IS PowerShell
+# (ps/tests/run-all.ps1 drives every suite), so a Linux lane without pwsh can honestly report only
+# "cannot run here" and every agentq land falls back to a workstation. `android-jdk21` also ships pwsh
+# but drags Temurin + the Android SDK (~1.5 GB) onto a runner that compiles no APK; `jdk21` ships no
+# pwsh. Same Microsoft prod repo as the android layer, same Ubuntu release.
+case ",$TOOLCHAINS," in *,pwsh,*)
+  if [ ! -f /opt/devcloud/.pwsh-v1 ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    curl -fsSL -o /tmp/msprod.deb https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb && dpkg -i /tmp/msprod.deb >/dev/null
+    apt_install powershell
+    command -v pwsh >/dev/null || { echo "::pwsh-missing"; exit 1; }
+    touch /opt/devcloud/.pwsh-v1
+  fi
   ;;
 esac
 # python-uv = uv (Astral) in /usr/local/bin + a managed CPython, for every Python repo on the VM. Added
