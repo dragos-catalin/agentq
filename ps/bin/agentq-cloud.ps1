@@ -72,6 +72,14 @@ $Status = $false; $Suspend = $false; $Json = $false; $Project = $null; $Zone = $
 # (workspace unavailable), the same contract the submit path already uses.
 $Prewake = $false; $PrewakeWaitSec = 300
 $StaleClaimMin = 3; $NoHeal = $false
+# -Cancel <jobid>: stop a job that is ALREADY in the pool, from the outside. The runner reads
+# `jobs/<id>/cancel` both before claiming (a queued job is retired without running) and every 5 s while a
+# job runs (its process tree is killed and a result is published, so the waiter ends at once instead of
+# timing out). This is the primitive `jobs.ps1 kill` now uses, and it is the only way to stop a run whose
+# local waiter is gone: a local kill used to leave the remote run holding the workspace for another 25 min
+# (measured 2026-12-15) because one VM runs one job at a time. Exits 0 whether or not the job was found -
+# a cancel is idempotent, and "there was nothing there" is a success.
+$Cancel = $null
 # Ship the whole history and ignore ws/<ws>/repos/<repo>.json (see WHAT TRAVELS): the manual remedy for a
 # claim that names commits the workspace no longer holds, and what the automatic retry re-invokes with.
 $FullBundle = $false
@@ -98,6 +106,7 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
     'noinstall' { $NoInstall = $true } 'status' { $Status = $true } 'suspend' { $Suspend = $true } 'json' { $Json = $true }
     'prewake' { $Prewake = $true } 'prewakewaitsec' { $PrewakeWaitSec = [int](& $val) }
     'staleclaimmin' { $StaleClaimMin = [int](& $val) } 'noheal' { $NoHeal = $true }
+    'cancel' { $Cancel = & $val }
     'wakefirsthealmin' { $WakeFirstHealMin = [double](& $val) }
     'asyncresume' { $AsyncResume = $true } 'asyncresumewaitsec' { $AsyncResumeWaitSec = [int](& $val) }
     'costeur' { $CostEur = [double](& $val) } 'idlesuspend' { $IdleSuspend = $true }
@@ -112,6 +121,25 @@ Set-StrictMode -Version 3
 # belongs to (link: AGENTQ_JOB_ID, set by job-run - see the note there). Dot-sourcing is how every
 # other job script loads it; the library defines functions only.
 . (Join-Path $PSScriptRoot 'agentq-jobs-lib.ps1')
+
+# -Cancel <jobid>: write the cancellation marker and return, before anything touches a workspace.
+# Deliberately independent of -Ws and of the registry: the marker lives at a FIXED bucket path, so a
+# caller that only has the job id (which is all `jobs.ps1 kill` reads out of a log) can stop a job it
+# cannot otherwise locate, and stopping work must never depend on resolving a machine.
+if ($Cancel) {
+  $bucket = "$CtlProject-devcloud-jobs"
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) "aq-cancel-$Cancel.json"
+  $body = @{ at = ([DateTime]::UtcNow.ToString('o')); by = "$env:COMPUTERNAME"; reason = 'agentq-cloud -Cancel' } | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($tmp, $body, (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
+  $o = & gcloud storage cp $tmp "gs://$bucket/jobs/$Cancel/cancel" --quiet 2>&1
+  $rc = $LASTEXITCODE
+  Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  if ($rc -ne 0) { [Console]::Error.WriteLine("agentq-cloud: could not cancel $Cancel ($($o -join ' '))"); exit 2 }
+  # Write-Output, not the module's Out-Line: -Cancel returns before Out-Line is defined further down the
+  # file, so calling it here threw "Out-Line is not recognized" AFTER the marker was written (measured).
+  Write-Output "cancelled $Cancel (the runner retires it if queued, or kills it if running, and publishes a result)"
+  exit 0
+}
 
 # Workspace registry: where each warm workspace lives (VM project/zone). Control plane = $CtlProject.
 # Built-ins + config `cloudRegistry` ({ "<ws>": { "project": "..", "zone": ".." } }) so a new
@@ -532,18 +560,38 @@ function Get-Token {
 }
 $script:Http = [Net.Http.HttpClient]::new(); $script:Http.Timeout = [TimeSpan]::FromMinutes(30)
 $BucketName = "$CtlProject-devcloud-jobs"
-function Invoke-Api([string]$method, [string]$url, $content = $null) {
+# A HARD wall-clock bound per HTTP call, because HttpClient.Timeout alone did NOT hold: measured
+# 2026-12-17, a probe run parked 2 h 30 min on ONE established socket to Google (pid alive, 0 child
+# processes, 20 s CPU, not one object written, no error) while `GetAwaiter().GetResult()` waited and the
+# 30-min Timeout never fired - sync-over-async starves the timer that would fire it. Task.Wait(TimeSpan)
+# is CLR-side and cannot be starved, so every call is bounded HERE and a stall is an ERROR the catch
+# turns into exit 4, never a park. AGENTQ_HTTP_STALL_SEC overrides the bound (uploads get the larger one).
+$script:HttpStallSec = 120
+if ($env:AGENTQ_HTTP_STALL_SEC) { try { $n = [int]$env:AGENTQ_HTTP_STALL_SEC; if ($n -ge 10 -and $n -le 3600) { $script:HttpStallSec = $n } } catch {} }
+$script:HttpUploadStallSec = if ($script:HttpStallSec -gt 120) { $script:HttpStallSec } else { 900 }
+function Await-Http($task, [int]$Sec, [string]$what) {
+  if (-not $task.Wait([TimeSpan]::FromSeconds($Sec))) { throw "http stalled ${Sec}s: $what answered nothing (bounded on purpose: an unbounded wait here parked a run 2.5 h on a dead socket)" }
+  $task.Result
+}
+function Invoke-Api([string]$method, [string]$url, $content = $null, [int]$StallSec = 0) {
+  if ($StallSec -le 0) { $StallSec = if ($null -ne $content) { $script:HttpUploadStallSec } else { $script:HttpStallSec } }
   for ($try = 0; $try -lt 2; $try++) {
+    $cts = [System.Threading.CancellationTokenSource]::new()
     $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($method), $url)
-    $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', (Get-Token))
-    if ($null -ne $content) { $req.Content = $content }
-    $r = $script:Http.SendAsync($req).GetAwaiter().GetResult()
-    $body = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-    # 401 = cached token expired/revoked early: drop it and retry once (body-less requests only;
-    # an upload stream is already consumed).
-    if ([int]$r.StatusCode -eq 401 -and $try -eq 0 -and $null -eq $content) { $script:Tok = $null; Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue; continue }
-    if ([int]$r.StatusCode -eq 401) { Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue }
-    return [pscustomobject]@{ code = [int]$r.StatusCode; body = $body }
+    try {
+      $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', (Get-Token))
+      if ($null -ne $content) { $req.Content = $content }
+      $r = Await-Http ($script:Http.SendAsync($req, $cts.Token)) $StallSec "$method $url"
+      $body = Await-Http ($r.Content.ReadAsStringAsync()) $StallSec "the body of $method $url"
+      # 401 = cached token expired/revoked early: drop it and retry once (body-less requests only;
+      # an upload stream is already consumed).
+      if ([int]$r.StatusCode -eq 401 -and $try -eq 0 -and $null -eq $content) { $script:Tok = $null; Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue; continue }
+      if ([int]$r.StatusCode -eq 401) { Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue }
+      return [pscustomobject]@{ code = [int]$r.StatusCode; body = $body }
+    } catch {
+      try { $cts.Cancel() } catch {}
+      throw
+    } finally { $cts.Dispose(); $req.Dispose() }
   }
 }
 function Read-Obj([string]$name) {
@@ -551,12 +599,23 @@ function Read-Obj([string]$name) {
   if ($r.code -eq 200) { return $r.body }; if ($r.code -eq 404) { return $null }; throw "GCS GET $name -> $($r.code) $($r.body)"
 }
 function Write-Obj([string]$name, [string]$file, [string]$type = 'application/octet-stream') {
-  $fs = [IO.File]::OpenRead($file)
-  try {
-    $c = [Net.Http.StreamContent]::new($fs); $c.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::Parse($type)
-    $r = Invoke-Api POST "https://storage.googleapis.com/upload/storage/v1/b/$BucketName/o?uploadType=media&name=$([uri]::EscapeDataString($name))" $c
+  # A media upload is idempotent (same object name), so a stalled socket is retried ONCE with a FRESH
+  # stream: a consumed FileStream cannot be replayed, and this upload is what parked the run of
+  # 2026-12-17 (0 bytes written, no error). The bound itself lives in Invoke-Api.
+  $url = "https://storage.googleapis.com/upload/storage/v1/b/$BucketName/o?uploadType=media&name=$([uri]::EscapeDataString($name))"
+  for ($try = 0; $try -lt 2; $try++) {
+    $fs = [IO.File]::OpenRead($file)
+    try {
+      $c = [Net.Http.StreamContent]::new($fs); $c.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::Parse($type)
+      $r = Invoke-Api POST $url $c
+    } catch {
+      if ($try -ge 1) { throw }
+      Out-Line ("[agentq-cloud] upload of $name stalled, retrying once: $($_.Exception.Message)")
+      continue
+    } finally { $fs.Dispose() }
     if ($r.code -ne 200) { throw "GCS PUT $name -> $($r.code) $($r.body)" }
-  } finally { $fs.Dispose() }
+    return
+  }
 }
 $VmUrl = "https://compute.googleapis.com/compute/v1/projects/$Project/zones/$Zone/instances/$Vm"
 function Get-VmStatus { $r = Invoke-Api GET "$VmUrl`?fields=status"; if ($r.code -ne 200) { throw "compute GET $Vm -> $($r.code) $($r.body)" }; ($r.body | ConvertFrom-Json).status }
@@ -1116,10 +1175,17 @@ try {
   }
   if (-not $submitted) {
     try {
-      New-Item -ItemType Directory -Force $DownDir | Out-Null
-      $dm = if ($reason -match '-> 404|was not found') { [math]::Max($DownMin, 120) } else { $DownMin }
-      $d = [ordered]@{ ws = $Ws; since = [DateTime]::UtcNow.ToString('o'); until = [DateTime]::UtcNow.AddMinutes($dm).ToString('o'); reason = $reason }
-      [IO.File]::WriteAllText("$DownFile.tmp", ($d | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false)); Move-Item -Force "$DownFile.tmp" $DownFile
+      # A CLIENT-side transport stall never reached the workspace, so the workspace is healthy and must
+      # not be marked down - that would send the next run of this repo local for no reason (measured
+      # 2026-12-17: the socket hung locally while ws-codai-2 was answering nothing because nothing asked).
+      $dm = if ($reason -match '^http stalled \d+s') { 0 }
+        elseif ($reason -match '-> 404|was not found') { [math]::Max($DownMin, 120) }
+        else { $DownMin }
+      if ($dm -gt 0) {
+        New-Item -ItemType Directory -Force $DownDir | Out-Null
+        $d = [ordered]@{ ws = $Ws; since = [DateTime]::UtcNow.ToString('o'); until = [DateTime]::UtcNow.AddMinutes($dm).ToString('o'); reason = $reason }
+        [IO.File]::WriteAllText("$DownFile.tmp", ($d | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false)); Move-Item -Force "$DownFile.tmp" $DownFile
+      }
     } catch {}
     exit 4
   }
