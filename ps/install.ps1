@@ -91,11 +91,17 @@ $map = [ordered]@{
   # background jobs: bounded wait + registry (mirrored by agentq-sync)
   'bin\agentq-jobs-lib.ps1' = 'bin\agentq-jobs-lib.ps1'; 'bin\wait-job.ps1' = 'bin\wait-job.ps1'; 'bin\job-start.ps1' = 'bin\job-start.ps1'
   'bin\job-run.ps1' = 'bin\job-run.ps1'; 'bin\jobs.ps1' = 'bin\jobs.ps1'; 'tests\test-jobs.ps1' = 'bin\test-jobs.ps1'
+  # 2026-12-17: the "finished recently" notice suite; paired with the run-all.ps1 entry in
+  # the same slice ('install wiring' pins every suite's -File to this map, and rejects an untracked key).
+  'tests\test-jobs-since.ps1' = 'bin\test-jobs-since.ps1'
   # 2026-12-01: weekly Stop-hook block/yield report + prune of per-session state files (codai A4).
   'bin\stop-report.ps1' = 'bin\stop-report.ps1'
   # devcloud F2: cloud placement client + its tests
   # shared-clone fast-forward + park (scheduled task git-autosync)
   'bin\git-autosync.ps1' = 'bin\git-autosync.ps1'; 'tests\test-git-autosync.ps1' = 'bin\test-git-autosync.ps1'; 'tests\test-guard-shared.ps1' = 'hooks\test-guard-shared.ps1'; 'tests\test-autosync-wip-snapshot.ps1' = 'bin\test-autosync-wip-snapshot.ps1'
+  # console-flash catcher (2026-12-16): the visible-window net, versioned so every install gets it.
+  # The register script wires the 15-min task through hidden-run.vbs (a bare pwsh action would flash).
+  'bin\console-flash-catcher.ps1' = 'bin\console-flash-catcher.ps1'; 'bin\ensure-console-flash-catcher.ps1' = 'bin\ensure-console-flash-catcher.ps1'; 'bin\register-console-flash-catcher.ps1' = 'bin\register-console-flash-catcher.ps1'; 'bin\console-flash-report.ps1' = 'bin\console-flash-report.ps1'; 'tests\test-console-flash-catcher.ps1' = 'bin\test-console-flash-catcher.ps1'
   # 2026-11-28: the snapshotter itself had a repo copy that the install never deployed (only the
   # git-wip-snapshot wrapper travelled), and its suite ran nowhere. Paired with the run-all.ps1 entry -
   # 'install wiring' pins the two, and the suite is handed <bin>\wip-snapshot.ps1 at run time.
@@ -103,6 +109,10 @@ $map = [ordered]@{
   'bin\agentq-cloud.ps1' = 'bin\agentq-cloud.ps1'; 'tests\test-agentq-cloud.ps1' = 'bin\test-agentq-cloud.ps1'; 'tests\test-guard-cloud.ps1' = 'hooks\test-guard-cloud.ps1'
   # Bounded prewarm of a suspended workspace before an agent needs it (see prewarm-cloud.ps1).
   'bin\prewarm-cloud.ps1' = 'bin\prewarm-cloud.ps1'; 'tests\test-prewarm-cloud.ps1' = 'bin\test-prewarm-cloud.ps1'
+    # 2026-12-17: cloud lane elasticity - the autoscaler (group tick + loadmap + spawn/resume/delete) and
+    # the bounded devcloud ssh wrapper; their suites travel with them.
+    'devcloud\devcloud-autoscale.ps1' = 'bin\devcloud-autoscale.ps1'; 'tests\test-devcloud-autoscale.ps1' = 'bin\test-devcloud-autoscale.ps1'
+    'devcloud\dev-ssh.ps1' = 'bin\dev-ssh.ps1'; 'tests\test-dev-ssh.ps1' = 'bin\test-dev-ssh.ps1'
   # 2026-11-25: the verb/-All/hint suite was missing here AND in run-all.ps1, so the install gate could not
   # run it even though the installed tree is where the hint must work. Paired with the run-all.ps1 entries
   # in this same slice - 'install wiring' pins the two.
@@ -123,6 +133,11 @@ $map = [ordered]@{
   # 2026-11-27: the stale-base land guard - a merge resolution that reverts origin content with no
   # conflict. Registered in run-all.ps1 in the same slice; 'install wiring' pins the two together.
   'tests\test-land-stale-base.ps1' = 'bin\test-land-stale-base.ps1'
+  # 2026-12-16: the land revert guard's suite (a rebase resolution that DELETES lines main gained is refused
+  # before the gate, not after the push). Declared in gateSuites/repo-suites/run-all.ps1 in the same slice -
+  # and the map was missed first, so 'install wiring' went red with exactly this name, for every land, until
+  # the pair existed. This is the third time the map and the registry drifted apart; keep them in one slice.
+  'tests\test-land-revert-guard.ps1' = 'bin\test-land-revert-guard.ps1'
   # ADR 0008 (2026-11-11): post-land hook (agentq-v2.ps1 runs the landed tree's scripts/post-land.ps1 after the push)
   'tests\test-post-land.ps1' = 'bin\test-post-land.ps1'
   # 2026-11-28: the wall-clock bound on a network git verb (Invoke-GitNet / Invoke-GitBounded). A wedged
@@ -221,6 +236,7 @@ $map = [ordered]@{
   # 2026-11-30: a scheduled-task registrar must not launch a console host directly (it flashed a window
   # every tick). Paired with the run-all.ps1 entry in this same commit - 'install wiring' pins the two.
   'tests\test-task-actions-hidden.ps1' = 'bin\test-task-actions-hidden.ps1'
+  'tests\test-start-process-hidden.ps1' = 'bin\test-start-process-hidden.ps1'
   # 2026-11-28: OQ-004's second red as a ratchet (the floor file travels WITH the suite - the suite
   # resolves it beside itself, so an installed suite without it cannot run), and the freshness gate that
   # stops verify-resident.ps1 measuring a live copy other than this checkout's. Paired with the
