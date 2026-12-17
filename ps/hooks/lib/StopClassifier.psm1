@@ -885,10 +885,14 @@ function Get-StopBlockReason {
     if ($Kind -eq 'wait') {
         return "You ended the turn to wait for a background job while other work remains. " +
         "A background job is not a pause: keep working on every independent item now (open " +
-        "todos, ripple surfaces, tests, docs, reviewing your diff). Wait only when everything " +
-        "left depends on the job, and then do ONE bounded wait: pwsh -NoProfile -File " +
-        "`$HOME\.copilot\bin\wait-job.ps1 -Log <log> -Done '<marker>' -MaxMin 10 " +
-        "(DONE/STALLED/TIMEOUT). If it STALLS or runs past 2x its expected time, investigate " +
+        "todos, ripple surfaces, tests, docs, reviewing your diff). Progress checks do not block: " +
+        "jobs.ps1 list is instant, and agentq status/since list the jobs that FINISHED since your " +
+        "last check. Waiting is the LAST resort (2026-12-17): call wait-job.ps1 only when nothing " +
+        "else is left AND the verdict blocks your next step, and start with a SHORT bound: " +
+        "pwsh -NoProfile -File `$HOME\.copilot\bin\wait-job.ps1 -Log <log> -Done '<marker>' -MaxMin 2 " +
+        "(DONE/STALLED/TIMEOUT). An exit 3 (still running) on a healthy job is the normal answer: " +
+        "go do other work instead of calling it again. If it STALLS or runs past 2x its expected " +
+        "time, investigate " +
         "(log tail, process tree, agentq status) and fix the cause. End the turn on a job only " +
         "after that, naming the job id and log. When you finally close, do it the way the user " +
         "asked on 2026-11-29: a genuine decision goes in ONE askQuestions round (ideas as " +
