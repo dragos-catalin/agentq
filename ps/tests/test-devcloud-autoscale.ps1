@@ -111,6 +111,33 @@ if (Test-Path -LiteralPath $aq) {
   Check 'agentq.ps1 exempts cloud gates from the load hold' ($atxt.Contains('Test-CloudGateWrapper'))
 } else { Check 'agentq.ps1 found (repo layout)' $false $aq }
 
+# --- Remove-ConfigMember: a one-element cloudWorkspaces value stays a LIST (2026-12-17) ------------
+# Owner-ticked ratchet: a scale-down left `cloudWorkspaces.codai = "codai"` (a scalar) and every
+# consumer that WALKS the value - the cloud-land-gate auto-pick - fell back to the parked primary
+# (40 of 48 gate failures that day). The fixture pins the TYPE, which is what the walkers break on;
+# the pre-fix text (47d6faa^) fails the first of these checks.
+$rmFns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-ConfigMember' }, $true))
+Check 'Remove-ConfigMember extracted' ($rmFns.Count -eq 1)
+if ($rmFns.Count -eq 1) {
+  function Update-Config([scriptblock]$mutate, [string]$what = '') { & $mutate $script:cfgFixture | Out-Null; $true }
+  $script:cfgFixture = [pscustomobject]@{
+    cloudWorkspaces = [pscustomobject]@{ codai = @('codai', 'codai-b4'); brivio = @('brivio') }
+    cloudRegistry   = [pscustomobject]@{
+      codai      = [pscustomobject]@{ project = 'codai-training'; zone = 'europe-west2-a' }
+      'codai-b4' = [pscustomobject]@{ project = 'codai-training'; zone = 'europe-west6-a' }
+    }
+  }
+  . ([scriptblock]::Create("Set-StrictMode -Version 3`n" + $rmFns[0].Extent.Text))
+  $rmOk = Remove-ConfigMember 'codai-b4'
+  Check 'Remove-ConfigMember reports ok' ($rmOk -eq $true)
+  $left = $script:cfgFixture.cloudWorkspaces.codai
+  Check 'cloudWorkspaces.codai is still an ARRAY after the last extra member left' ($left -is [array]) ("got " + $left.GetType().Name + " = " + $left)
+  Check '... holding exactly the primary' (@($left).Count -eq 1 -and @($left)[0] -eq 'codai') (@($left) -join ',')
+  Check 'the removed node is gone from cloudRegistry' (-not $script:cfgFixture.cloudRegistry.PSObject.Properties['codai-b4'])
+  Check 'a stem that was already single-member stays an ARRAY' ($script:cfgFixture.cloudWorkspaces.brivio -is [array] -and @($script:cfgFixture.cloudWorkspaces.brivio).Count -eq 1)
+  Remove-Item function:\Update-Config -ErrorAction SilentlyContinue
+}
+
 Write-Output ("pass=$pass fail=$fail")
 # MUTATION NOTE (proven 2026-12-17, not run here): changing `(?:b)?\d+` to `\d+` in Get-WsStem fails
 # the "stem('codai-b1') = codai" case; changing Get-WantNodes' floor branch to `return $w` breaks the
