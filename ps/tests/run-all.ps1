@@ -75,6 +75,11 @@ $suites = [ordered]@{
   'repo-migrate'   = @('-File', (Join-Path $PSScriptRoot 'test-repo-migrate.ps1'), '-Tool', (Join-Path $bin 'repo-migrate.ps1'))
   'guard'          = @('-File', (Join-Path $PSScriptRoot 'test-guard-v2.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
+  # 2026-12-17: "jobs finished recently" - the one-line notice `agentq since`/`status` print for a job
+  # that ended while the agent was not looking (lib: Get-JobsFinishedRecently; read-only by design).
+  # (temp AGENTQ_HOME, no machine state); registered here AND in the install map in the same slice
+  # because 'install wiring' pins the two lists together.
+  'jobs since'     = @('-File', (Join-Path $PSScriptRoot 'test-jobs-since.ps1'))
     # 2026-11-25: both prewarm suites were runnable by hand and by NOTHING else - they were in neither this
     # table nor the install map, so no gate ever executed them and a regression in the wake path would have
     # shipped green. Registered here and in install.ps1 in the same slice (the wiring guard pins the two).
