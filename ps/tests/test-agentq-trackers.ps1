@@ -107,6 +107,48 @@ try {
     Check '6 a missing plan exits 2' ($m.Code -eq 2) "exit=$($m.Code)"
     Check '6a a missing plan is one clear line' ($m.Text -match 'no plan for session' -and ($m.Text -split "`n").Count -eq 1) $m.Text
 
+    # ---- 6b. `plan set` defaults --session to THIS CHAT (2026-12-17, the writer half of the resume fix)
+    # The resume hook re-injects a plan only into the chat whose id its sessionId names (or an 8+ char
+    # prefix of it); a keyless or `term-<pid>`-keyed plan belongs to no conversation and is lost on
+    # "continue". The identity comes from $env:AGENTQ_CHAT_ID first, then the guard's fresh .last.json.
+    $env:AGENTQ_CHAT_ID = 'chat-ZZ'
+    $m = ModuleRun 'plan' @('set', '--goal', 'defaulted goal')
+    Check '6b plan set without --session exits 0' ($m.Code -eq 0) "exit=$($m.Code) text=$($m.Text)"
+    $cp = Join-Path $coord 'chats\chat-ZZ.plan.json'
+    $cpj = $null; try { $cpj = [IO.File]::ReadAllText($cp) | ConvertFrom-Json } catch {}
+    Check '6b1 the plan landed under THIS chat id' ($null -ne $cpj -and "$($cpj.sessionId)" -eq 'chat-ZZ' -and "$($cpj.goal)" -eq 'defaulted goal') "file=$cp"
+    # The documented call form with an EMPTY session variable expands to `--session --goal x`: the chat
+    # id must be INSERTED so the goal survives, never overwrite the next flag.
+    $m = ModuleRun 'plan' @('set', '--session', '--goal', 'repaired goal')
+    $cpj = $null; try { $cpj = [IO.File]::ReadAllText($cp) | ConvertFrom-Json } catch {}
+    Check '6b2 --session with no value is repaired without eating --goal' ($m.Code -eq 0 -and $null -ne $cpj -and "$($cpj.goal)" -eq 'repaired goal') "exit=$($m.Code) goal=$($cpj.goal)"
+    # An explicit --session is NEVER overridden, and the forwarded bytes still match the CLI exactly.
+    $d = DirectRun @('plan', 'set', '--session', 'explicit-1', '--goal', 'explicit goal')
+    $m = ModuleRun 'plan' @('set', '--session', 'explicit-1', '--goal', 'explicit goal')
+    Check '6b3 an explicit --session is forwarded byte-identical to the CLI' ($m.Text -ceq $d.Text -and $m.Code -eq $d.Code) "direct=$($d.Text) | module=$($m.Text)"
+    $ep = Join-Path $coord 'chats\explicit-1.plan.json'
+    $epj = $null; try { $epj = [IO.File]::ReadAllText($ep) | ConvertFrom-Json } catch {}
+    Check '6b4 the explicit session owns the plan, not this chat' ($null -ne $epj -and "$($epj.sessionId)" -eq 'explicit-1') $ep
+    # Without $env:AGENTQ_CHAT_ID the default must be CONFIRMED, never guessed: the machine-wide
+    # .last.json names whichever chat of the window spoke last, and keying a plan to a SIBLING chat is
+    # the very defect this change fixes (that chat's "continue" would resume THIS chat's work). The
+    # module reuses the fair-share confirmation (Get-ShareChatId over my session's leases); with no such
+    # machinery in scope -- a bare dot-source, which is how this suite loads it -- NOTHING is added.
+    Remove-Item Env:AGENTQ_CHAT_ID -ErrorAction SilentlyContinue
+    WriteText (Join-Path $coord 'chats\.last.json') (@{ chatId = 'chat-SIBLING'; at = [DateTimeOffset]::UtcNow.ToString('o') } | ConvertTo-Json -Compress)
+    $m = ModuleRun 'plan' @('set', '--goal', 'must not be written')
+    Check '6b5 an unconfirmed hint adds no session and the CLI refuses' ($m.Code -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $coord 'chats\chat-SIBLING.plan.json'))) "exit=$($m.Code) text=$($m.Text)"
+    # With the confirmation machinery in scope (as it is under agentq.ps1) the confirmed id IS used...
+    function Read-Leases { param([string]$repoName) return @() }
+    function Get-ShareChatId { param($leases) return 'chat-LL' }
+    $m = ModuleRun 'plan' @('set', '--goal', 'from the confirmed chat')
+    Check '6b6 a CONFIRMED chat supplies the default' ((Test-Path -LiteralPath (Join-Path $coord 'chats\chat-LL.plan.json'))) "exit=$($m.Code) text=$($m.Text)"
+    # ...and an empty confirmation adds nothing either.
+    function Get-ShareChatId { param($leases) return $null }
+    $m = ModuleRun 'plan' @('set', '--goal', 'still must not be written')
+    Check '6b7 an empty confirmation adds no session' ($m.Code -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $coord 'chats\chat-EMPTY.plan.json'))) "exit=$($m.Code) text=$($m.Text)"
+    Remove-Item (Join-Path $coord 'chats\.last.json') -Force -ErrorAction SilentlyContinue
+
     # ---- 7. MUTATION CONTROL 1: drop the forwarded arguments ----------------------------------------
     # A copy of the module with the pass-through removed must produce DIFFERENT output than the CLI for
     # `trackers --json` - proving the byte-identical assertions depend on the pass-through really working.

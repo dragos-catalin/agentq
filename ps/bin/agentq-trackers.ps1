@@ -15,10 +15,18 @@
 #   Invoke-AgentqTrackerVerb  -> the one-line dispatcher: -Verb trackers|plan|task
 #   Invoke-AgentqTrackersPush -> `trackers push`: POST the local index to <Hub>/trackers/ingest
 #
-# ONE exception to the pass-through rule: `agentq trackers push` is NOT `node tools/track.mjs ...`. The
-# upload needs a machine key (DPAPI) and an HTTP POST to the Codwen gateway, so it lives here; the Node
-# tool stays strictly offline and portable. push REIMPLEMENTS NOTHING of the store - it reads the very
-# file the `trackers` verb reads and sends it verbatim, so the hub holds exactly what a local reader sees.
+# TWO exceptions to the pass-through rule, both stated rather than hidden:
+#   1. `agentq trackers push` is NOT `node tools/track.mjs ...`. The upload needs a machine key (DPAPI)
+#      and an HTTP POST to the Codwen gateway, so it lives here; the Node tool stays strictly offline and
+#      portable. push REIMPLEMENTS NOTHING of the store - it reads the very file the `trackers` verb reads
+#      and sends it verbatim, so the hub holds exactly what a local reader sees.
+#   2. `plan set` without a usable `--session` gets the CURRENT CHAT's id, confirmed, never a guess
+#      (2026-12-17). The resume hook re-injects a plan only into the chat whose id its sessionId names,
+#      so a plan keyed by a window session (`term-<pid>`) or by nothing is attributable to no
+#      conversation and is silently lost on "continue" -- while a plan keyed to the WRONG chat is
+#      worse: that chat's "continue" would resume this one's work. The repair is additive: an explicit
+#      --session is forwarded untouched, an unconfirmable chat adds nothing, and every other sub-verb
+#      still goes to the CLI byte-for-byte (the suite pins both with equality checks).
 #
 # Each writes the tool's stdout/stderr through UNCHANGED and sets $script:AgentqTrackExit to the tool's
 # exit code (0 ok; 2 bad use / missing index / missing plan / claim held; 3 no ready task; n = drift
@@ -330,13 +338,63 @@ function Invoke-AgentqTrackers {
     Invoke-AgentqTrackCli -Sub 'status' -Arguments $Arguments
 }
 
+# The chat running THIS call, for `plan set`'s default --session (see the header). It must never be a
+# GUESS: <coord>\chats\.last.json is a machine-wide file ANY chat of ANY window rewrites on every tool
+# call, so on a busy fleet it usually names a SIBLING chat -- measured 2026-12-17, this very default
+# first keyed a plan to a sibling of the same window. Keying a plan to the wrong chat recreates the
+# defect this change is for (the sibling's "continue" would resume MY work), so an unconfirmed hint is
+# REFUSED and the caller adds nothing.
+#   1. $env:AGENTQ_CHAT_ID is taken as given (scripts and the suite state their identity that way);
+#   2. otherwise the hint is CONFIRMED by Get-ShareChatId -- the D6 key: accept it only when it names
+#      the ONE fresh chat among MY SESSION's leases. Available when the module runs under agentq.ps1
+#      (agentq-v2.ps1 is dot-sourced there); a bare dot-source (the suite) has no session to confirm
+#      against, so nothing is added.
+function Get-AgentqTrackChatId {
+    if ($env:AGENTQ_CHAT_ID) { return "$env:AGENTQ_CHAT_ID" }
+    try {
+        $canConfirm = (Get-Command -Name Get-ShareChatId -ErrorAction SilentlyContinue) -and
+                      (Get-Command -Name Read-Leases -ErrorAction SilentlyContinue)
+        if (-not $canConfirm) { return $null }
+        $leases = @(Read-Leases '')
+        $confirmed = "$(Get-ShareChatId $leases)"
+        if ($confirmed) { return $confirmed }
+        return $null
+    } catch { return $null }
+}
+
+# The `plan set` argument repair described in the header. Returns the array to forward: UNCHANGED for
+# every other sub-verb, and for a `set` whose --session already has a usable value. The one shape that
+# is repaired besides a missing flag is `--session --goal x` -- what an empty `$env:AGENTQ_SESSION`
+# expands to in the documented call form, where the CLI would read `--goal` as the session value: the
+# chat id is then INSERTED before the next flag instead of overwriting it, so the goal survives.
+function Add-AgentqTrackPlanSession {
+    param([string[]]$Arguments)
+    $a = @($Arguments)
+    if ($a.Count -lt 1 -or "$($a[0])".ToLowerInvariant() -ne 'set') { return $a }
+    $si = -1
+    for ($i = 1; $i -lt $a.Count; $i++) { if ("$($a[$i])".ToLowerInvariant() -eq '--session') { $si = $i; break } }
+    $val = ''
+    if ($si -ge 0 -and ($si + 1) -lt $a.Count) { $val = "$($a[$si + 1])" }
+    $usable = ($si -ge 0) -and ($val -ne '') -and (-not $val.StartsWith('-'))
+    if ($usable) { return $a }
+    $chat = Get-AgentqTrackChatId
+    if (-not $chat) { return $a }
+    if ($si -lt 0) { $a += @('--session', $chat) }
+    elseif ($si + 1 -ge $a.Count) { $a += @($chat) }
+    elseif ($val -eq '') { $a[$si + 1] = $chat }
+    else { $a = @($a[0..$si]) + @($chat) + @($a[($si + 1)..($a.Count - 1)]) }
+    [Console]::Error.WriteLine("agentq plan: --session defaults to this chat ($chat)")
+    return $a
+}
+
 # `agentq plan [-- <args>]` - the per-session plan record at <state>\chats\<session>.plan.json. The
 # sub-verb and its flags are passed through untouched: `plan -- set --session s --goal x`,
 # `plan -- show --session s [--json]`. A session with no plan file degrades cleanly - the tool prints
-# one line ("no plan for session ...") and exits 2; this module does not invent a writer for it.
+# one line ("no plan for session ...") and exits 2; this module does not invent a writer for it. The
+# ONE repair: `set` with no usable --session gets this chat's id (Add-AgentqTrackPlanSession above).
 function Invoke-AgentqTrackerPlan {
     param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
-    Invoke-AgentqTrackCli -Sub 'plan' -Arguments $Arguments
+    Invoke-AgentqTrackCli -Sub 'plan' -Arguments (Add-AgentqTrackPlanSession -Arguments $Arguments)
 }
 
 # `agentq task [-- <args>]` - a claimable unit at <state>\tasks\<id>.json. Sub-verbs pass through:
@@ -380,6 +438,6 @@ function Invoke-AgentqTrackerVerb {
 #   agentq task -- list [--json]
 # and the matching one-line help entry for $AqHelp:
 #   'trackers' = @{ g = 'Tracking'; u = 'trackers [push [-Hub <url>] [-KeyFile <path>] [-DryRun] [-Repo <name>] [-BatchBytes <n>]] [-- --json]'; d = 'tracker index: repo/item counts and drift (tools/track.mjs status); push uploads it to the Codwen hub, split under the gateway body cap'; e = 'agentq trackers -- --json  |  agentq trackers push -DryRun' }
-#   'plan'     = @{ g = 'Tracking'; u = 'plan -- set|show --session <id> [--goal s] [--json]'; d = 'the per-session plan record (goal/doneMeans/next/roster/jobs/todos)'; e = 'agentq plan -- show --session $env:AGENTQ_SESSION' }
+#   'plan'     = @{ g = 'Tracking'; u = 'plan -- set|show [--session <id>] [--goal s] [--json]'; d = 'the per-session plan record (goal/doneMeans/next/roster/jobs/todos); set without --session keys it to THIS chat when agentq can confirm it'; e = 'agentq plan -- set --goal "..."  |  agentq plan -- show --session <id>' }
 #   'task'     = @{ g = 'Tracking'; u = 'task -- add|claim|next|block|done|show|list [flags]'; d = 'a claimable task; claim is atomic across agents, next skips open dependencies'; e = 'agentq task -- list --json' }
 # ---------------------------------------------------------------------------------------------------
