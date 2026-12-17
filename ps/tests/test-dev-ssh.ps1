@@ -26,7 +26,17 @@
 [CmdletBinding()]
 param([string]$Tool)
 $ErrorActionPreference = 'Stop'
-if (-not $Tool) { $Tool = Join-Path (Split-Path -Parent $PSScriptRoot) 'devcloud\dev-ssh.ps1' }
+if (-not $Tool) {
+  # Two layouts, the same file: in the repository it is ps\devcloud\dev-ssh.ps1 (parent of tests\); in the
+  # installed tree the suite sits in bin\ beside a bin\dev-ssh.ps1. Resolve both, repo copy first (the gate
+  # must validate the shipped content), exactly like the tracker-lint suite resolves its tool.
+  $candidates = @(
+    (Join-Path (Split-Path -Parent $PSScriptRoot) 'devcloud\dev-ssh.ps1')
+    (Join-Path $PSScriptRoot 'dev-ssh.ps1')
+    (Join-Path (Split-Path -Parent $PSScriptRoot) 'dev-ssh.ps1')
+  )
+  $Tool = @($candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
+}
 if (-not (Test-Path -LiteralPath $Tool)) { Write-Output "FAIL dev-ssh tool not found at $Tool"; exit 2 }
 $Tool = (Resolve-Path -LiteralPath $Tool).Path
 $script:pass = 0; $script:fail = 0
