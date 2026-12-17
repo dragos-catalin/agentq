@@ -77,6 +77,13 @@ Check 'the journal names the verb it killed' ([bool](@($ev | Where-Object { $_ -
 # hung=False) - it measured the runner, not the code. The bound here is 60 s, so <55 s still proves the
 # verb was NOT killed by the belt-and-braces, and the check still fails if the bound itself is broken.
 git -C $repo remote set-url origin $bare
+# The INNER bound (gitNetTimeoutSec) is what kills a verb, and 5 s was reachable by a HEALTHY local fetch
+# on a loaded machine: measured 2026-12-17, a gate beside ~600 pwsh/python processes turned this suite red
+# in every land with 'timeout events grew from 1 to 2' - the healthy fetch was killed and journaled, so
+# the property under test held while the measurement was the runner's. Raise it for this half only (the
+# wedge half above already ran with 5 s); the assertion still fails if the belt-and-braces kills the verb
+# (a local fetch needs well under 55 s, and a kill would push the outer bound to 60 s).
+'{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"leaseDeadIdleMin":1,"leaseMaxIdleMin":5,"minFreeCommitGB":0,"gitNetTimeoutSec":60}' | Set-Content $cfg
 $r2 = AqBounded @('since', '-Hours', '1') 60000
 Check 'a healthy fetch completes within the bound (not killed)' (-not $r2.hung -and $r2.ms -lt 55000) "took $($r2.ms) ms hung=$($r2.hung)"
 $ev2 = @(JournalLines | Where-Object { $_ -match 'git-net-timeout' })
