@@ -79,7 +79,7 @@ Set-Content (Join-Path $qd '00000000-ghost001.json') $ghost
 Check 'dead-pid ticket reaped' ($LASTEXITCODE -eq 0) "got $LASTEXITCODE"
 
 # 5. -NoWait on a busy resource exits 3 without waiting.
-$holder = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'install', '-Purpose', 'hold', '--', 'pwsh', '-NoProfile', '-Command', 'Start-Sleep -Seconds 90') -WorkingDirectory $repo -PassThru -WindowStyle Hidden
+$holder = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'install', '-Purpose', 'hold', '--', 'pwsh', '-NoProfile', '-Command', 'Start-Sleep -Seconds 420') -WorkingDirectory $repo -PassThru -WindowStyle Hidden
 # Wait until the holder is GRANTED (held=true), not merely queued: under load the grant took
 # >15 s and the probe then found the resource free (2026-10-18, 1 of 3 runs).
 $w = 0; while ($w -lt 240) {
