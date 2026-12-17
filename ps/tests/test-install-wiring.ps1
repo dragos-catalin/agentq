@@ -151,15 +151,9 @@ function Get-UntrackedKeys([string[]]$MapKeys, $Tracked, [string[]]$Except = @()
 # an exception for them would be a STALE hole the guard reports on every run. Each is dropped in the same
 # commit that tracks the file it names - that commit is this one for the release-slot suite, whose feature
 # (`-Exclusive`/`-OwnerPid`) is now implemented and registered in run-all.ps1 + gateSuites.agentq.
-# 2026-12-17 (the merge that united the devcloud-lane line with main): install.ps1's map carries keys for
-# two suites whose FILES are still uncommitted - they exist only as untracked files in the shared clone -
-# while run-all.ps1 (and the map) already name them. Without an exception this guard is red in EVERY clean
-# checkout (the land gate's slot included), on main, over a file another agent owns. Excepted-and-printed
-# until their author commits both files, in the same slice that drops these two lines.
-$trackExcept = @{
-  'tests\test-jobs-since.ps1'        = 'in flight: the map key shipped (run-all.ps1 + install.ps1 name it) while the file is untracked in the shared clone - the author drops this line in the commit that tracks it'
-  'tests\test-land-revert-guard.ps1' = 'in flight: same slice as test-jobs-since.ps1 - the map key is committed, the file is untracked; dropped in the commit that tracks it'
-}
+# 2026-12-17: the two in-flight $trackExcept entries (test-jobs-since.ps1 and test-land-revert-guard.ps1)
+# were dropped in the same commit that tracked both files - the contract this file documents.
+$trackExcept = @{}
 
 # A WIRING exception: a file that is registered in run-all.ps1 while its install map key is still missing,
 # so checks 1, 4 and 11 skip it and NAME IT on every run (a deliberate hole must never be silent). The
