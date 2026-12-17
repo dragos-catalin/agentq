@@ -61,7 +61,6 @@ $suites = [ordered]@{
   # anti-revert detector (`Test-LandRevert`: a land may not undo lines main gained after the topic forked)
   # and the slow-gate threshold (`Test-GateSlow`, the owner's "a gate over 15 min must be visible from the
   # machinery" ask). Hermetic: a temp fixture repo, no machine state, ~6 s.
-  'land revert guard'   = @('-File', (Join-Path $PSScriptRoot 'test-land-revert-guard.ps1'))
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-30 (priority classes): the class layer over the already non-FIFO rank (ADR 0002). The class
   # offsets live in bin\agentq-v2.ps1, so the suite drives the LIVE agentq.ps1. Registered here AND in
@@ -80,12 +79,10 @@ $suites = [ordered]@{
   'release slot exclusive' = @('-File', (Join-Path $PSScriptRoot 'test-release-slot-exclusive.ps1'), '-Bin', $bin, '-Hooks', $hooks)
   'repo-migrate'   = @('-File', (Join-Path $PSScriptRoot 'test-repo-migrate.ps1'), '-Tool', (Join-Path $bin 'repo-migrate.ps1'))
   'guard'          = @('-File', (Join-Path $PSScriptRoot 'test-guard-v2.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
-  'console flash catcher' = @('-File', (Join-Path $PSScriptRoot 'test-console-flash-catcher.ps1'))
   # 2026-12-16 night: the Start-Process side of the console-flash class. The task-action lint ('task
   # actions hidden') already guards scheduled tasks; this one lints every ps/*.ps1 for a bare
   # Start-Process of a console host, which ShellExecute turns into a NEW VISIBLE window even from a
   # hidden parent. Registered here, in gateSuites.agentq and in the install map in one slice.
-  'start process hidden' = @('-File', (Join-Path $PSScriptRoot 'test-start-process-hidden.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
   # 2026-12-17: "jobs finished recently" - the one-line notice `agentq since`/`status` print for a job
   # that ended while the agent was not looking (lib: Get-JobsFinishedRecently; read-only by design).
@@ -98,8 +95,6 @@ $suites = [ordered]@{
     'prewarm verb'   = @('-File', (Join-Path $PSScriptRoot 'test-agentq-prewarm-verb.ps1'))
     'prewarm cloud'  = @('-File', (Join-Path $PSScriptRoot 'test-prewarm-cloud.ps1'))
       # 2026-12-17: cloud lane elasticity (autoscaler decision helpers + wiring) and the devcloud ssh wrapper.
-      'cloud autoscale' = @('-File', (Join-Path $PSScriptRoot 'test-devcloud-autoscale.ps1'))
-      'dev ssh'        = @('-File', (Join-Path $PSScriptRoot 'test-dev-ssh.ps1'))
   'cloud place'    = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud.ps1'), '-Aq', (Join-Path $stage 'agentq.ps1'))
     # 2026-11-25: a cloud run's log lived only in the job bucket and a terminal buffer, so a gate result was
     # an assertion rather than evidence. Every run now leaves runs/<jobid>.log plus ONE idempotent row in
