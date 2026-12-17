@@ -134,7 +134,57 @@ $w | Stop-Process -Force -ErrorAction SilentlyContinue
 $r = Run-Wait @('-Log', $l1b, '-Done', 'zzz', '-MaxMin', '60', '-MaxSec', '0.5')
 Check 'MaxSec override still capped; banner shows bound' ($r.code -eq 3 -and $r.out -match 'max 0\.01 min') "$($r.out)"
 $bannerOut = @(& pwsh -NoProfile -Command "& '$wait' -Log '$l2b' -Done 'DONE' -MaxMin 60 -EveryS 0.1" 2>&1 | ForEach-Object { "$_" }) -join "`n"
-Check '-MaxMin 60 is clamped to 10' ($bannerOut -match 'max 10 min') $bannerOut
+Check '-MaxMin 60 is clamped to 30' ($bannerOut -match 'max 30 min') $bannerOut
+
+# --- auto-bind + fan-out + the wake metric (2026-12-17) ----------------------------------------------
+# auto-bind: with no -JobId the tool must pick the CURRENT job (the newest running one whose cwd is the
+# caller's), never guess among several. Fan-out: one wait for a set returns at the FIRST terminal state
+# (the slow sibling must not hold it). Metric: every verdict appends a wake.jsonl line whose
+# wokeAfterMs is the latency from the job's own end - the number sat-report aggregates.
+$abCwd = Join-Path $tmp 'abwork'; New-Item -ItemType Directory -Force $abCwd | Out-Null
+$j1 = (& pwsh -NoProfile -File $start -Label 'ab slow' -Command '"ab"; Start-Sleep 25' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$j2 = (& pwsh -NoProfile -File $start -Label 'ab quick' -Command '"ab"; Start-Sleep 2; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+Start-Sleep -Milliseconds 700
+Push-Location $abCwd
+try { $r = Run-Wait @('-EveryS', '0.3', '-MaxSec', '30') } finally { Pop-Location }
+Check 'auto-bind: no -JobId binds the newest running job with this cwd' ($r.code -eq 0 -and $r.out -match ('\[auto\] bound to job ' + [regex]::Escape($j2.id))) "code=$($r.code) $($r.out)"
+# fan-out: two fresh jobs, one quick and one slow - the wait must come back with the quick one
+$j3 = (& pwsh -NoProfile -File $start -Label 'fan quick' -Command '"f"; Start-Sleep 2; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$j4 = (& pwsh -NoProfile -File $start -Label 'fan slow' -Command '"f"; Start-Sleep 30' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$t0 = [Diagnostics.Stopwatch]::StartNew()
+$r = Run-Wait @('-JobIds', ("$($j3.id),$($j4.id)"), '-EveryS', '0.3', '-MaxSec', '40')
+$fanSec = [math]::Round($t0.Elapsed.TotalSeconds, 1)
+Check 'fan-out: -JobIds returns when the FIRST finishes, not the slow sibling' ($r.code -eq 0 -and $fanSec -lt 15) "code=$($r.code) ${fanSec}s $($r.out)"
+Check 'fan-out: lists every member state' ($r.out -match [regex]::Escape($j3.id) -and $r.out -match [regex]::Escape($j4.id)) $r.out
+$j5 = (& pwsh -NoProfile -File $start -Label 'fan all a' -Command '"f"; Start-Sleep 2; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$j6 = (& pwsh -NoProfile -File $start -Label 'fan all b' -Command '"f"; Start-Sleep 6; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+$t0 = [Diagnostics.Stopwatch]::StartNew()
+$r = Run-Wait @('-JobIds', ("$($j5.id),$($j6.id)"), '-All', '-EveryS', '0.3', '-MaxSec', '40')
+$allSec = [math]::Round($t0.Elapsed.TotalSeconds, 1)
+Check 'fan-out -All waits for EVERY member (the 6 s one included)' ($r.code -eq 0 -and $allSec -ge 6 -and $r.out -match 'all 2 job') "code=$($r.code) ${allSec}s $($r.out)"
+$wakeFile = Join-Path $env:AGENTQ_HOME 'jobs\wake.jsonl'
+Check 'wake metric: one wake.jsonl line per verdict' (Test-Path $wakeFile) $wakeFile
+$wrows = @(if (Test-Path $wakeFile) { Get-Content $wakeFile | ForEach-Object { $_ | ConvertFrom-Json } })
+$mine = @($wrows | Where-Object { $_.id -in @($j1.id, $j2.id, $j3.id, $j4.id, $j5.id, $j6.id) })
+Check 'wake metric: the fan-out jobs left records' (@($mine | Where-Object { $_.id -eq $j3.id }).Count -ge 1) (($wrows | ConvertTo-Json -Compress))
+$late = @($mine | Where-Object { $null -ne $_.wokeAfterMs -and [int]$_.wokeAfterMs -gt 5000 })
+Check 'wake metric: the verdict landed close to the job end (< 5 s latency)' ($late.Count -eq 0) (($mine | ConvertTo-Json -Compress))
+& pwsh -NoProfile -File $jobs kill $j1.id, $j4.id | Out-Null
+
+# --- EARLY WAKE: the verdict lands on the job's own end, not on the next tick -------------------------
+# Measured on the real MCP path 2026-12-16: a job that ended at 21:57:21.77Z got its verdict 14.2 s
+# later (23:57:36 local) because the registry was only re-read on the next 15 s tick -- the bound was
+# burned after the work was over. Property pinned here: with -EveryS far larger than the fixture, a
+# DONE must land with the marker (~10 s in), NOT at the first tick after it (the old Start-Sleep loop
+# answered at the 60 s -MaxSec). The bound is calibrated against the same invocation shape ($base =
+# pwsh startup + bound), so a loaded machine reads as a load test, exactly like the check above.
+$l7 = Join-Path $tmp 'wake.log'
+Set-Content -LiteralPath $l7 -Value 'working'
+$w = Start-Writer $l7 "Start-Sleep -Seconds 10`nW 'DONE'`nStart-Sleep 30"
+$r = Run-Wait @('-Log', $l7, '-Done', 'DONE', '-Pid', "$($w.Id)", '-EveryS', '120', '-StallSec', '300', '-MaxSec', '60')
+Check 'early wake: DONE lands with the marker, not at the next -EveryS 120 tick' ($r.code -eq 0 -and $r.sec -lt ($base + 18)) "code=$($r.code) $([math]::Round($r.sec,1))s (10s marker + wake; the old loop answered at ~60s; baseline $([math]::Round($base,1))s)"
+Check 'early wake: the verdict is the marker, not a timeout' ($r.out -match "DONE: marker 'DONE' seen") $r.out
+$w | Stop-Process -Force -ErrorAction SilentlyContinue
 
 # --- pid mode: done when the process exits; nonzero exit -> FAILED ----------------------------------
 # A non-child process's exit code is readable only through a handle opened while it is still alive, so

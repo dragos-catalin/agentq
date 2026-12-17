@@ -62,7 +62,12 @@ export const mcpArgv = {
     // The directed agent-to-agent channel (agentq-msgs.ps1). `send` is the one write verb; `inbox` reads;
     // `watch` waits. The watch flags go through the parser's '--' channel, the only one that leaves an
     // untyped flag alone (agentq.ps1 refuses an unknown flag such as --watch before the verb runs).
-    msgSend: (a: { to: string; message: string; resource?: string | undefined; repo?: string | undefined }): string[] => [
+    msgSend: (a: {
+        to: string;
+        message: string;
+        resource?: string | undefined;
+        repo?: string | undefined;
+    }): string[] => [
         "ask",
         "-To",
         a.to,
@@ -208,9 +213,16 @@ export const mcpArgv = {
         ...(a.repo ? ["-Repo", a.repo] : []),
         ...(a.priority ? ["-Priority", a.priority] : []),
     ],
-    jobWait: (a: { jobId: string; maxMin?: number | undefined; stallMin?: number | undefined }): string[] => [
-        "-JobId",
-        a.jobId,
+    jobWait: (a: {
+        jobId?: string | undefined;
+        jobIds?: string[] | undefined;
+        all?: boolean | undefined;
+        maxMin?: number | undefined;
+        stallMin?: number | undefined;
+    }): string[] => [
+        ...(a.jobId ? ["-JobId", a.jobId] : []),
+        ...(a.jobIds && a.jobIds.length ? ["-JobIds", a.jobIds.join(",")] : []),
+        ...(a.all ? ["-All"] : []),
         ...(a.maxMin !== undefined ? ["-MaxMin", String(a.maxMin)] : []),
         ...(a.stallMin !== undefined ? ["-StallMin", String(a.stallMin)] : []),
     ],
@@ -759,14 +771,16 @@ export function buildMcpServer(ep: Endpoint, session: string): McpServer {
         "job_wait",
         {
             description:
-                "BOUNDED wait on a background job with stall detection (hard cap 10 min). Use only when every remaining task depends on the job. Exit 0 done, 1 failed, 2 stalled, 3 timed out while still progressing.",
+                "BOUNDED wait on a background job with stall detection (hard cap 30 min). Returns within ~0.25 s of the job ending (process exit, registry flip or log growth), so the rest of the bound is never burned after the work is over. With no jobId it auto-binds the CURRENT job (the newest running one whose cwd is this server's, or the single running one); pass jobIds for a fan-out (first to finish, or every one with all). Use only when every remaining task depends on the job. Exit 0 done, 1 failed, 2 stalled, 3 timed out while still progressing.",
             inputSchema: {
-                jobId: z.string(),
-                maxMin: z.number().min(0.05).default(10).describe("Hard cap is 10"),
+                jobId: z.string().optional().describe("Omit to auto-bind the current job"),
+                jobIds: z.array(z.string()).optional().describe("Fan-out: wait on this set instead"),
+                all: z.boolean().optional().describe("With jobIds: wait for every one, not just the first"),
+                maxMin: z.number().min(0.05).max(30).default(10).describe("Hard cap is 30"),
                 stallMin: z.number().min(0.05).default(5),
             },
         },
-        (a) => scripted(JOBS_EXIT, () => runPwsh("wait-job.ps1", mcpArgv.jobWait(a), { timeoutMs: 660_000 })),
+        (a) => scripted(JOBS_EXIT, () => runPwsh("wait-job.ps1", mcpArgv.jobWait(a), { timeoutMs: 1_920_000 })),
     );
     server.registerTool(
         "job_list",
