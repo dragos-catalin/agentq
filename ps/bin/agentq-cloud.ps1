@@ -560,18 +560,38 @@ function Get-Token {
 }
 $script:Http = [Net.Http.HttpClient]::new(); $script:Http.Timeout = [TimeSpan]::FromMinutes(30)
 $BucketName = "$CtlProject-devcloud-jobs"
-function Invoke-Api([string]$method, [string]$url, $content = $null) {
+# A HARD wall-clock bound per HTTP call, because HttpClient.Timeout alone did NOT hold: measured
+# 2026-12-17, a probe run parked 2 h 30 min on ONE established socket to Google (pid alive, 0 child
+# processes, 20 s CPU, not one object written, no error) while `GetAwaiter().GetResult()` waited and the
+# 30-min Timeout never fired - sync-over-async starves the timer that would fire it. Task.Wait(TimeSpan)
+# is CLR-side and cannot be starved, so every call is bounded HERE and a stall is an ERROR the catch
+# turns into exit 4, never a park. AGENTQ_HTTP_STALL_SEC overrides the bound (uploads get the larger one).
+$script:HttpStallSec = 120
+if ($env:AGENTQ_HTTP_STALL_SEC) { try { $n = [int]$env:AGENTQ_HTTP_STALL_SEC; if ($n -ge 10 -and $n -le 3600) { $script:HttpStallSec = $n } } catch {} }
+$script:HttpUploadStallSec = if ($script:HttpStallSec -gt 120) { $script:HttpStallSec } else { 300 }
+function Await-Http($task, [int]$Sec, [string]$what) {
+  if (-not $task.Wait([TimeSpan]::FromSeconds($Sec))) { throw "http stalled ${Sec}s: $what answered nothing (bounded on purpose: an unbounded wait here parked a run 2.5 h on a dead socket)" }
+  $task.Result
+}
+function Invoke-Api([string]$method, [string]$url, $content = $null, [int]$StallSec = 0) {
+  if ($StallSec -le 0) { $StallSec = if ($null -ne $content) { $script:HttpUploadStallSec } else { $script:HttpStallSec } }
   for ($try = 0; $try -lt 2; $try++) {
+    $cts = [System.Threading.CancellationTokenSource]::new()
     $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($method), $url)
-    $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', (Get-Token))
-    if ($null -ne $content) { $req.Content = $content }
-    $r = $script:Http.SendAsync($req).GetAwaiter().GetResult()
-    $body = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-    # 401 = cached token expired/revoked early: drop it and retry once (body-less requests only;
-    # an upload stream is already consumed).
-    if ([int]$r.StatusCode -eq 401 -and $try -eq 0 -and $null -eq $content) { $script:Tok = $null; Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue; continue }
-    if ([int]$r.StatusCode -eq 401) { Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue }
-    return [pscustomobject]@{ code = [int]$r.StatusCode; body = $body }
+    try {
+      $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', (Get-Token))
+      if ($null -ne $content) { $req.Content = $content }
+      $r = Await-Http ($script:Http.SendAsync($req, $cts.Token)) $StallSec "$method $url"
+      $body = Await-Http ($r.Content.ReadAsStringAsync()) $StallSec "the body of $method $url"
+      # 401 = cached token expired/revoked early: drop it and retry once (body-less requests only;
+      # an upload stream is already consumed).
+      if ([int]$r.StatusCode -eq 401 -and $try -eq 0 -and $null -eq $content) { $script:Tok = $null; Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue; continue }
+      if ([int]$r.StatusCode -eq 401) { Remove-Item -LiteralPath $TokFile -ErrorAction SilentlyContinue }
+      return [pscustomobject]@{ code = [int]$r.StatusCode; body = $body }
+    } catch {
+      try { $cts.Cancel() } catch {}
+      throw
+    } finally { $cts.Dispose(); $req.Dispose() }
   }
 }
 function Read-Obj([string]$name) {
@@ -579,12 +599,23 @@ function Read-Obj([string]$name) {
   if ($r.code -eq 200) { return $r.body }; if ($r.code -eq 404) { return $null }; throw "GCS GET $name -> $($r.code) $($r.body)"
 }
 function Write-Obj([string]$name, [string]$file, [string]$type = 'application/octet-stream') {
-  $fs = [IO.File]::OpenRead($file)
-  try {
-    $c = [Net.Http.StreamContent]::new($fs); $c.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::Parse($type)
-    $r = Invoke-Api POST "https://storage.googleapis.com/upload/storage/v1/b/$BucketName/o?uploadType=media&name=$([uri]::EscapeDataString($name))" $c
+  # A media upload is idempotent (same object name), so a stalled socket is retried ONCE with a FRESH
+  # stream: a consumed FileStream cannot be replayed, and this upload is what parked the run of
+  # 2026-12-17 (0 bytes written, no error). The bound itself lives in Invoke-Api.
+  $url = "https://storage.googleapis.com/upload/storage/v1/b/$BucketName/o?uploadType=media&name=$([uri]::EscapeDataString($name))"
+  for ($try = 0; $try -lt 2; $try++) {
+    $fs = [IO.File]::OpenRead($file)
+    try {
+      $c = [Net.Http.StreamContent]::new($fs); $c.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::Parse($type)
+      $r = Invoke-Api POST $url $c
+    } catch {
+      if ($try -ge 1) { throw }
+      Out-Line ("[agentq-cloud] upload of $name stalled, retrying once: $($_.Exception.Message)")
+      continue
+    } finally { $fs.Dispose() }
     if ($r.code -ne 200) { throw "GCS PUT $name -> $($r.code) $($r.body)" }
-  } finally { $fs.Dispose() }
+    return
+  }
 }
 $VmUrl = "https://compute.googleapis.com/compute/v1/projects/$Project/zones/$Zone/instances/$Vm"
 function Get-VmStatus { $r = Invoke-Api GET "$VmUrl`?fields=status"; if ($r.code -ne 200) { throw "compute GET $Vm -> $($r.code) $($r.body)" }; ($r.body | ConvertFrom-Json).status }
@@ -686,8 +717,22 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
   elseif ($vst -eq 'SUSPENDING') { $state = 'suspending' }
   elseif ($hbState -in @('idle', 'busy', 'suspending')) { $state = $hbState }
 
+  # Disk headroom (the runner publishes freeGB since 2026-12-17) and the group's nodes from the
+  # autoscaler's per-stem state file - both are free reads here, and they are what an operator (or the
+  # hub panel) needs to see a lane fill up BEFORE it fails.
+  $freeGB = $null
+  if ($hb -and $hb.PSObject.Properties['freeGB'] -and $null -ne $hb.freeGB) { $freeGB = [double]$hb.freeGB }
+  $groupNodes = @()
+  try {
+    $sf = Join-Path $Root ('autoscale/' + [regex]::Replace($ws, '-(?:b)?\d+$', '') + '.json')
+    if (Test-Path -LiteralPath $sf) {
+      $sd = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+      if ($sd.nodes) { $groupNodes = @($sd.nodes | ForEach-Object { [ordered]@{ name = $_.name; state = $_.state; busy = $_.busy; freeGB = $_.freeGB } }) }
+    }
+  } catch {}
   $row = [ordered]@{ ws = $ws; vm = $vm; project = $project; zone = $zone; state = $state; machineType = $vmt
-    heartbeatAt = $heartbeatAt; heartbeatAgeSec = $heartbeatAgeSec; idleSec = $idleSec; queueDepth = (Get-DevcloudQueueDepth $ws) }
+    heartbeatAt = $heartbeatAt; heartbeatAgeSec = $heartbeatAgeSec; idleSec = $idleSec; queueDepth = (Get-DevcloudQueueDepth $ws)
+    freeGB = $freeGB; groupNodes = $groupNodes }
   [pscustomobject]@{ row = $row; why = @($why) }
 }
 function Get-DevcloudStatusDoc {
@@ -946,6 +991,22 @@ try {
   Write-Journal @{ event = 'cloud-queued'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; command = $cmd; sha = $head; submitSec = $submitSec }
   Out-Line "[agentq-cloud] queued $id on $Vm ($Project/$Zone) in ${submitSec}s: $cmd"
 
+  # ---- elastic lanes (2026-12-17): keep capacity >= demand, WITHOUT blocking this caller ------------
+  # The job is QUEUED. A runner on another node of the same group (ws-<stem>-<n>) can claim it only if
+  # such a node exists, so ask the autoscaler - DETACHED, cooldown-guarded inside the tool - to wake or
+  # create one. It also refreshes the loadmap placement reads, so the NEXT submit lands on the least
+  # loaded node instead of hashing onto this one. Silent by design: capacity is best-effort, the queued
+  # job is not.
+  try {
+    $az = Join-Path $PSScriptRoot 'devcloud-autoscale.ps1'
+    $cfgAz = Get-Variable -Name cfgObj -ValueOnly -ErrorAction SilentlyContinue
+    $azOn = $true
+    if ($cfgAz -and $cfgAz.PSObject.Properties['cloudAutoscale'] -and $cfgAz.cloudAutoscale.PSObject.Properties['enabled']) { $azOn = [bool]$cfgAz.cloudAutoscale.enabled }
+    if ($azOn -and (Test-Path -LiteralPath $az)) {
+      Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', ('"{0}"' -f $az), '-Ws', $Ws, '-Demand', '-Apply', '-Quiet') -WindowStyle Hidden | Out-Null
+    }
+  } catch {}
+
   # 5. a SUSPENDING vm cannot be resumed until it is SUSPENDED
   if ($st -eq 'SUSPENDING') {
     $until = [DateTime]::UtcNow.AddMinutes(5)
@@ -1144,10 +1205,17 @@ try {
   }
   if (-not $submitted) {
     try {
-      New-Item -ItemType Directory -Force $DownDir | Out-Null
-      $dm = if ($reason -match '-> 404|was not found') { [math]::Max($DownMin, 120) } else { $DownMin }
-      $d = [ordered]@{ ws = $Ws; since = [DateTime]::UtcNow.ToString('o'); until = [DateTime]::UtcNow.AddMinutes($dm).ToString('o'); reason = $reason }
-      [IO.File]::WriteAllText("$DownFile.tmp", ($d | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false)); Move-Item -Force "$DownFile.tmp" $DownFile
+      # A CLIENT-side transport stall never reached the workspace, so the workspace is healthy and must
+      # not be marked down - that would send the next run of this repo local for no reason (measured
+      # 2026-12-17: the socket hung locally while ws-codai-2 was answering nothing because nothing asked).
+      $dm = if ($reason -match '^http stalled \d+s') { 0 }
+        elseif ($reason -match '-> 404|was not found') { [math]::Max($DownMin, 120) }
+        else { $DownMin }
+      if ($dm -gt 0) {
+        New-Item -ItemType Directory -Force $DownDir | Out-Null
+        $d = [ordered]@{ ws = $Ws; since = [DateTime]::UtcNow.ToString('o'); until = [DateTime]::UtcNow.AddMinutes($dm).ToString('o'); reason = $reason }
+        [IO.File]::WriteAllText("$DownFile.tmp", ($d | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false)); Move-Item -Force "$DownFile.tmp" $DownFile
+      }
     } catch {}
     exit 4
   }

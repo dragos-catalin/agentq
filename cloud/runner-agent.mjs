@@ -171,6 +171,19 @@ function killTree(p) {
     }
 }
 
+// Free disk on the work volume, GB, or null when unreadable (never 0: "not measured" and "full" are
+// different facts - the autoscaler treats null as unknown, the disk alarm needs a real number).
+// Published in every heartbeat (2026-12-17) after an ENOSPC on ws-codai failed land gates with only
+// the tool's out-of-space error to explain them.
+function freeGB() {
+    try {
+        const st = fs.statfsSync(cfg.work);
+        return Math.round(((st.bavail * st.bsize) / 1e9) * 10) / 10;
+    } catch {
+        return null;
+    }
+}
+
 // Both child streams are piped (stdio: ["ignore", "pipe", "pipe"]) and appended to the SAME
 // jobs/<id>/log, so a suite's stderr used to be indistinguishable from its stdout - a failure whose
 // only evidence was on stderr read as "the process printed nothing". Tag every stderr LINE with a
@@ -198,6 +211,28 @@ async function publishKnown(repo, dir, sha) {
     });
     const doc = JSON.stringify({ repo, shas, at: new Date().toISOString(), host: cfg.name });
     fs.writeFileSync(f, doc);
+    // Keep the checkout's incoming refs bounded (2026-12-17): every job fetches to
+    // refs/devcloud/in/<jobId> and nothing ever deleted them - MEASURED on ws-codai: 5,513 packs /
+    // 13 GB of .git, with gc.auto=0 so nothing collapses them. The known list keeps 30 shas, so the
+    // 30 newest refs are all that can ever resolve; older refs only force every gc to scan objects no
+    // reader can ask for. Deleting them is safe by this function's own contract: a sha dropped from
+    // both the refs and the known list is simply re-sent by the client's next thin bundle.
+    try {
+        const refs = sh("git", [
+            "-C",
+            dir,
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname)",
+            "refs/devcloud/in",
+        ])
+            .trim()
+            .split("\n")
+            .filter(Boolean);
+        for (const r of refs.slice(30)) sh("git", ["-C", dir, "update-ref", "-d", r]);
+    } catch (e) {
+        log("ref prune", e.message);
+    }
     await gs
         .put(cfg.bucket, `ws/${cfg.ws}/repos/${repo}.json`, doc, "application/json")
         .catch((e) => log("known", e.message));
@@ -401,6 +436,11 @@ async function runJob(spec) {
     // matters, measured: `jobs.ps1 kill` stopped only the LOCAL waiter, and the abandoned run held the
     // workspace for another 25 min while the next land queued behind it on a one-runner VM. The marker is
     // polled (not pushed) because the runner has no inbound channel; 5 s is far below any suite's cost.
+    // Disk truth in the job's own log (2026-12-17): the land that failed on ENOSPC showed only the
+    // tool's cryptic error. One line naming the free GB makes the cause obvious to whoever reads the
+    // log; the hygiene cron and the autoscaler's disk alarm own the fix.
+    const startFree = freeGB();
+    if (startFree !== null) append(`\n[devcloud] free disk on this workspace: ${startFree} GB\n`);
     let cancelled = false;
     const cancelTimer = setInterval(async () => {
         if (cancelled) return;
@@ -604,6 +644,20 @@ async function main() {
     await healKnownClaims().catch((e) => log("heal", e.message));
     // Same reason, for the busy marker: a process that starts clean must not leave a peer looking busy.
     await clearStaleBusyOnStart();
+    // Stale scratch sweep (2026-12-17): /tmp/job-* dirs from killed jobs accumulate (one mkdtemp per
+    // job, removed only on the happy path), and a kill mid-fetch leaves pack tempfiles behind. Remove
+    // our own tmp dirs older than 6 h - nothing else in the system temp is ever touched.
+    try {
+        const tdp = os.tmpdir();
+        for (const d of fs.readdirSync(tdp)) {
+            if (!/^job-/.test(d)) continue;
+            const full = path.join(tdp, d);
+            const st = fs.statSync(full, { throwIfNoEntry: false });
+            if (st && Date.now() - st.mtimeMs > 6 * 3600_000) fs.rmSync(full, { recursive: true, force: true });
+        }
+    } catch (e) {
+        log("tmp sweep", e.message);
+    }
     log(
         "agent up",
         JSON.stringify({
@@ -634,19 +688,20 @@ async function main() {
         }
     }, 30_000).unref();
     const hb = (state) =>
-        gs
-            .put(
-                cfg.bucket,
-                `ws/${cfg.ws}/heartbeat`,
-                JSON.stringify({
-                    at: new Date().toISOString(),
-                    host: cfg.name,
-                    state,
-                    idleSec: Math.round((Date.now() - lastWork) / 1000),
-                }),
-                "application/json",
-            )
-            .catch(() => {});
+        (async () => {
+            const body = JSON.stringify({
+                at: new Date().toISOString(),
+                host: cfg.name,
+                state,
+                idleSec: Math.round((Date.now() - lastWork) / 1000),
+                freeGB: freeGB(),
+            });
+            await gs.put(cfg.bucket, `ws/${cfg.ws}/heartbeat`, body, "application/json").catch(() => {});
+            // Per-NODE heartbeat (2026-12-17): the shared key above is last-writer-wins, so with several
+            // nodes of one repo the autoscaler cannot tell WHICH node is idle - one small object per node
+            // lets scale-down and the disk alarm read each node honestly.
+            await gs.put(cfg.bucket, `ws/${cfg.ws}/nodes/${cfg.name}.json`, body, "application/json").catch(() => {});
+        })();
     for (;;) {
         loopAt = Date.now();
         // a jump in wall time = we were suspended; restart the idle clock and refresh the token

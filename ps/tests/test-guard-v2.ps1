@@ -72,6 +72,20 @@ $cases = [ordered]@{
   'schtasks query allowed'             = @{ cmd = 'schtasks /query /tn x /v /fo list'; block = $false; rule = '' }
   'new-scheduledtaskaction pwsh blocked' = @{ cmd = 'New-ScheduledTaskAction -Execute ''pwsh.exe'' -Argument ''-NoProfile -File a.ps1'''; block = $true; rule = 'taskaction-hide' }
   'new-scheduledtaskaction wscript allowed' = @{ cmd = 'New-ScheduledTaskAction -Execute ''wscript.exe'' -Argument ''C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait pwsh -File a.ps1'''; block = $false; rule = '' }
+  # round 4 (2026-12-16): CIM/WMI process creation, a Start-Process nested in another shell's
+  # -Command, and its -EncodedCommand twin - the remaining side doors to the same visible flash.
+  'cim create pwsh blocked'            = @{ cmd = "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='pwsh -NoProfile -Command exit'}"; block = $true; rule = 'cim-hide' }
+  'cim read allowed'                   = @{ cmd = 'Get-CimInstance Win32_Process | Select-Object -First 1 ProcessId'; block = $false; rule = '' }
+  'cim hidden-run allowed'             = @{ cmd = "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='wscript.exe C:\Users\vladu\.copilot\bin\hidden-run.vbs --wait pwsh -NoProfile -File x.ps1'}"; block = $false; rule = '' }
+  'cim variable commandline allowed'   = @{ cmd = 'Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$cl}'; block = $false; rule = '' }
+  'wmic call create cmd blocked'       = @{ cmd = 'wmic process call create "cmd /c exit"'; block = $true; rule = 'wmic-hide' }
+  'wmic query allowed'                 = @{ cmd = 'wmic process list brief'; block = $false; rule = '' }
+  'nested -Command start-process blocked' = @{ cmd = 'pwsh -NoProfile -Command "Start-Process pwsh -ArgumentList ''-Command'',''exit''"'; block = $true; rule = 'nested-hide' }
+  'nested -Command hidden allowed'     = @{ cmd = 'pwsh -NoProfile -Command "Start-Process pwsh x -WindowStyle Hidden"'; block = $false; rule = '' }
+  'nested -Command read allowed'       = @{ cmd = 'pwsh -NoProfile -Command "Get-Process pwsh"'; block = $false; rule = '' }
+  'encoded command spawn blocked'      = @{ cmd = ('pwsh -NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Process pwsh -Command exit'))); block = $true; rule = 'nested-hide' }
+  'encoded command hidden allowed'     = @{ cmd = ('pwsh -NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Process pwsh x -WindowStyle Hidden'))); block = $false; rule = '' }
+  'encoded command bad base64 allowed' = @{ cmd = 'pwsh -NoProfile -EncodedCommand not-base64-at-all'; block = $false; rule = '' }
 }
 foreach ($k in $cases.Keys) {
   $c = $cases[$k]
@@ -97,11 +111,14 @@ $mutations = [ordered]@{
   'raw-add'      = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+add\b' -and `$cmd -notmatch '(?i)(worktree|agentq|deploy-clean)\.ps1') {", 'if ($false) {')
   'raw-remove'   = @("if (`$cmd -match '\bgit\b[^;|&]*\bworktree\s+(remove|move)\b' -and", 'if ($false -and')
   'node-delete'  = @("'\bgcloud\s+compute\s+instances\s+delete\b[^\r\n]*(--filter|\bbulk\b|codai1-(?!(stock-?probe|bake|sandbox|test|selftest|probe)\b))'", "'zzNEVERMATCHzz'")
-  'startproc-hide' = @('if ($spM.Success) {', 'if ($false) {')
+  'startproc-hide' = @('if (Test-VisibleConsoleSpawn $spText $spNames) {', 'if ($false) {')
   'cmdstart-hide'  = @('cmd(\.exe)?\b[^\r\n;|&]{0,80}?\s/c\s+', 'zzNEVERMATCHzz')
   'pyw-hide'       = @("if (`$pyProg -like 'pythonw*') {", 'if ($false) {')
   'schtask-hide'   = @('if ($schPos.Success) {', 'if ($false) {')
   'taskaction-hide' = @('if ($regPos.Success) {', 'if ($false) {')
+  'cim-hide'       = @('if ($cimM.Success) {', 'if ($false) {')
+  'wmic-hide'      = @('if ($wmicM.Success) {', 'if ($false) {')
+  'nested-hide'    = @('if ($ncM.Success) {', 'if ($false) {')
 }
 foreach ($m in $mutations.Keys) {
   $from, $to = $mutations[$m]

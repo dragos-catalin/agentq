@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   PreToolUse guard: destructive shell commands AND clobbering whole-file writes.
 
@@ -176,6 +176,47 @@ function Signal-Blocked([string]$Why) {
   (@{ _m = 'POST'; event = 'blocked'; text = $Why.Substring(0, [Math]::Min(120, $Why.Length)); session = $sid; source = 'guard' } | ConvertTo-Json -Compress) | Set-Content $tmp
   $worker = Join-Path $PSScriptRoot 'lib\copilot-signal-send.ps1'
   Start-Process -WindowStyle Hidden -FilePath pwsh -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker, '-Queue', $tmp, '-EnvFile', $envFile -ErrorAction SilentlyContinue | Out-Null
+}
+
+# One judge for "this text starts a console program in a new window", shared by the top-level rule
+# and the nested round-4 rule (a Start-Process hidden inside another shell's -Command argument).
+# Returns $true only when a console executable is the LAUNCHED program (first token or -FilePath) and
+# no suppression (-WindowStyle Hidden / -NoNewWindow) appears in the same text. Variables are never
+# guessed. Extracted 2026-12-16; the top-level messages stay where they were.
+function Test-VisibleConsoleSpawn {
+  param([string]$text, [string[]]$names)
+  if (-not $text) { return $false }
+  if ($text -match "(?i)\bWindowStyle\b\s*[:=]?\s*['`"]?Hidden") { return $false }
+  if ($text -match '(?i)\bNoNewWindow\b') { return $false }
+  $m = [regex]::Match($text, '(?i)(^|[;&|({]\s*)(start-process|saps|start)\s+([^;|&]{1,300})')
+  if (-not $m.Success) { return $false }
+  $toks = @($m.Groups[3].Value.Trim() -split '\s+')
+  $merged = @()
+  for ($i = 0; $i -lt $toks.Count; $i++) {
+    $tok = $toks[$i]
+    if ($tok.Length -ge 1 -and $tok[0] -eq '"' -and $tok.IndexOf('"', 1) -lt 0) {
+      $j = $i + 1
+      while ($j -lt $toks.Count -and $toks[$j].IndexOf('"') -lt 0) { $tok += ' ' + $toks[$j]; $j++ }
+      if ($j -lt $toks.Count) { $tok += ' ' + $toks[$j]; $i = $j }
+    }
+    $merged += $tok
+  }
+  $cand = @()
+  if ($merged.Count -ge 1 -and $merged[0] -notmatch '^-') { $cand += $merged[0] }
+  for ($i = 0; $i -lt $merged.Count - 1; $i++) {
+    if ($merged[$i] -match '^-FilePath$') { $cand += $merged[$i + 1] }
+  }
+  foreach ($t in $cand) {
+    if (-not $t) { continue }
+    $leaf = $t.Trim([char]39, [char]34)
+    if (-not $leaf -or $leaf[0] -eq '$' -or $leaf[0] -eq '%') { continue }
+    $leaf = ($leaf -replace '[\\/]+$', '')
+    $seg = @($leaf -split '[\\/]')
+    $leaf = $seg[$seg.Count - 1]
+    $leaf = $leaf -replace '(?i)\.(exe|cmd)$', ''
+    if ($names -contains $leaf.ToLowerInvariant()) { return $true }
+  }
+  return $false
 }
 
 # ---------------------------------------------------------------- commands --
@@ -793,39 +834,9 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
   if (-not $spHidden) {
     # `start` is Start-Process's own alias in PowerShell; `cmd /c start ...` is cmd's builtin - both
     # open a NEW WINDOW for a console program (unlike `start /b`, which is suppressed below).
-    $spM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(start-process|saps|start)\s+([^;|&]{1,300})')
-    if ($spM.Success) {
-      # Candidate executable tokens ONLY: the first token, plus the token after -FilePath. A console name
-      # appearing later (an -ArgumentList value, a path inside a string) is not what Start-Process launches.
-      $spToks = @($spM.Groups[3].Value.Trim() -split '\s+')
-      # Merge a quoted path WITH SPACES back into one token: '"C:\Program' + 'Files\...\pwsh.exe"'.
-      $spMerged = @()
-      for ($si = 0; $si -lt $spToks.Count; $si++) {
-        $tok = $spToks[$si]
-        if ($tok.Length -ge 1 -and $tok[0] -eq '"' -and $tok.IndexOf('"', 1) -lt 0) {
-          $sj = $si + 1
-          while ($sj -lt $spToks.Count -and $spToks[$sj].IndexOf('"') -lt 0) { $tok += ' ' + $spToks[$sj]; $sj++ }
-          if ($sj -lt $spToks.Count) { $tok += ' ' + $spToks[$sj]; $si = $sj }
-        }
-        $spMerged += $tok
-      }
-      $spCand = @()
-      if ($spMerged.Count -ge 1 -and $spMerged[0] -notmatch '^-') { $spCand += $spMerged[0] }
-      for ($si = 0; $si -lt $spMerged.Count - 1; $si++) {
-        if ($spMerged[$si] -match '^-FilePath$') { $spCand += $spMerged[$si + 1] }
-      }
-      $spHit = $false
-      foreach ($spT in $spCand) {
-        if (-not $spT) { continue }
-        $spLeaf = $spT.Trim([char]39, [char]34)
-        if (-not $spLeaf -or $spLeaf[0] -eq '$' -or $spLeaf[0] -eq '%') { continue }   # unresolved variable: never guessed
-        $spLeaf = ($spLeaf -replace '[\\/]+$', '')
-        $spSeg = @($spLeaf -split '[\\/]')
-        $spLeaf = $spSeg[$spSeg.Count - 1]
-        $spLeaf = $spLeaf -replace '(?i)\.(exe|cmd)$', ''
-        if ($spNames -contains $spLeaf.ToLowerInvariant()) { $spHit = $true; break }
-      }
-      if ($spHit) {
+    # Candidate extraction and suppression live in Test-VisibleConsoleSpawn (shared with the nested
+    # round-4 rule below); the messages stay byte-identical to the measured round-1 ones.
+    if (Test-VisibleConsoleSpawn $spText $spNames) {
         [Console]::Error.WriteLine('BLOCKED by guard-command hook: Start-Process launches a console program, and from an agent terminal (which owns no console) Windows gives the child a NEW VISIBLE console window that pops over every application and steals focus.')
         [Console]::Error.WriteLine('Hide it:  Start-Process <exe> -WindowStyle Hidden ...   (or -NoNewWindow, or call it directly: & <exe> ...)')
         [Console]::Error.WriteLine('-RedirectStandardOutput/-Error does NOT hide the window (measured 2026-12-16). For background work use job-start.ps1 (own hidden console + a log):')
@@ -833,7 +844,6 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
         [Console]::Error.WriteLine('A deliberate visible console (rare): prefix the command with CONSOLE_WINDOW_ALLOW=1 - only when the user asked for it.')
         Signal-Blocked 'visible console spawn'
         Deny-Exit -HardBlock -HardBlockNote 'a console window flashing over every app - add -WindowStyle Hidden/-NoNewWindow or use job-start.ps1'
-      }
     }
     # cmd's builtin `start`: `cmd /c start pwsh ...` opens a new window unless `start /b` is used.
     $csM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)cmd(\.exe)?\b[^\r\n;|&]{0,80}?\s/c\s+([^;|&]{1,300})')
@@ -919,6 +929,85 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
         Signal-Blocked 'visible console via task action'
         Deny-Exit -HardBlock -HardBlockNote 'register through hidden-run.vbs (or S4U) so every fire stays windowless'
       }
+    }
+  }
+
+  # ---- round 4 (2026-12-16): the remaining side doors to the same measured flash -------------------
+  # A/B. CIM and WMI process creation (`Invoke-CimMethod ... Win32_Process ... Create`, `wmic process
+  # call create`): like the Task Scheduler, these APIs own no console, so a console program started
+  # this way gets a NEW VISIBLE window. Judge the FIRST executable token of the CommandLine (a console
+  # name later in the line is an ARGUMENT - e.g. hidden-run.vbs is passed a pwsh path); fall back to
+  # "any console name in the window" only when no CommandLine parses, exempting wscript/hidden-run.
+  $cimM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)(invoke-cimmethod|icim|invoke-wmimethod|iwmi)\b[^;|&]{0,300}?\bwin32_process\b[^;|&]{0,300}?\bcreate\b[^;|&]{0,500}')
+  if ($cimM.Success) {
+    $cimCl = [regex]::Match($cimM.Value, "(?i)commandline\s*[=:]\s*(['""]([^'""]{1,600})['""]|(\S{1,600}))")
+    $cimBad = $false
+    if ($cimCl.Success) {
+      $cimVal = "$($cimCl.Groups[2].Value)$($cimCl.Groups[3].Value)"
+      $cimTok = ($cimVal.Trim() -split '\s+' | Where-Object { $_ } | Select-Object -First 1)
+      if ($cimTok) {
+        $cimLeaf = $cimTok.Trim([char]39, [char]34)
+        if ($cimLeaf -and $cimLeaf[0] -ne '$' -and $cimLeaf[0] -ne '%') {
+          $cimLeaf = ($cimLeaf -replace '[\\/]+$', '')
+          $cseg = @($cimLeaf -split '[\\/]')
+          $cimLeaf = $cseg[$cseg.Count - 1] -replace '(?i)\.(exe|cmd)$', ''
+          if ($spNames -contains $cimLeaf.ToLowerInvariant()) { $cimBad = $true }
+        }
+      }
+    } elseif ($cimM.Value -notmatch '(?i)wscript|hidden-run' -and $cimM.Value -match '(?i)(^|[\s''"\[({,=;|&])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python3?|py|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|[\s\]),};|&]|$)') {
+      $cimBad = $true
+    }
+    if ($cimBad) {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: CIM/WMI process creation starts a program with NO console of its own, so a console executable gets a NEW VISIBLE window (the same class as the scheduled-task flash).')
+      [Console]::Error.WriteLine('Start it through the hidden runner (wscript + hidden-run.vbs) or call the program directly instead.')
+      Signal-Blocked 'visible console via CIM/WMI create'
+      Deny-Exit -HardBlock -HardBlockNote 'WMI/CIM create of a console program flashes a new console window - use the hidden runner'
+    }
+  }
+  $wmicM = [regex]::Match($spText, '(?i)(^|[;&|({]\s*)wmic(\.exe)?\b[^;|&]{0,200}?\bprocess\b[^;|&]{0,200}?\bcall\s+create\b[^;|&]{0,500}')
+  if ($wmicM.Success) {
+    $wmicArg = [regex]::Match($wmicM.Value, "(?i)call\s+create\s+(['""]([^'""]{1,600})['""]|(\S{1,600}))")
+    $wmicBad = $false
+    if ($wmicArg.Success) {
+      $wVal = "$($wmicArg.Groups[2].Value)$($wmicArg.Groups[3].Value)"
+      $wTok = ($wVal.Trim() -split '\s+' | Where-Object { $_ } | Select-Object -First 1)
+      if ($wTok) {
+        $wLeaf = $wTok.Trim([char]39, [char]34)
+        if ($wLeaf -and $wLeaf[0] -ne '$' -and $wLeaf[0] -ne '%') {
+          $wLeaf = ($wLeaf -replace '[\\/]+$', '')
+          $wseg = @($wLeaf -split '[\\/]')
+          $wLeaf = $wseg[$wseg.Count - 1] -replace '(?i)\.(exe|cmd)$', ''
+          if ($spNames -contains $wLeaf.ToLowerInvariant()) { $wmicBad = $true }
+        }
+      }
+    } elseif ($wmicM.Value -notmatch '(?i)wscript|hidden-run' -and $wmicM.Value -match '(?i)(^|[\s''"\[({,=;|&])("?[^"''\s]*[\\/])?(pwsh|powershell|cmd|node|python3?|py|git|wsl|bash|npm|npx|pnpm|yarn|gcloud|gsutil)(\.exe|\.cmd)?(''|"|[\s\]),};|&]|$)') {
+      $wmicBad = $true
+    }
+    if ($wmicBad) {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: `wmic process call create` starts a program with NO console of its own - a console executable gets a NEW VISIBLE window.')
+      [Console]::Error.WriteLine('Use the hidden runner (wscript + hidden-run.vbs) or a direct call instead.')
+      Signal-Blocked 'visible console via wmic create'
+      Deny-Exit -HardBlock -HardBlockNote 'wmic process call create of a console program flashes a new console window'
+    }
+  }
+  # C/D. A Start-Process hidden INSIDE another shell's -Command argument (measured gap: rule 1 anchors
+  # on a statement start, so quoted inner text slipped through) and its -EncodedCommand twin. The
+  # inner text is judged by the SAME helper, so -WindowStyle Hidden inside the inner string counts as
+  # suppressed. An -EncodedCommand that does not decode is left alone (never guessed).
+  $ncM = [regex]::Match($spText, "(?i)(^|[;&|({]\s*)(""?[^""\s]*[\\/])?(pwsh|powershell)(\.exe)?\b[^;|&]{0,200}?-(c|command|e|encodedcommand)\s+((\""([^\""]{1,1200})\"")|('([^']{1,1200})')|(\S{1,1200}))")
+  if ($ncM.Success) {
+    $ncFlag = $ncM.Groups[5].Value.ToLowerInvariant()
+    $ncArg = "$($ncM.Groups[8].Value)$($ncM.Groups[10].Value)$($ncM.Groups[11].Value)"
+    $ncInner = $ncArg
+    if ($ncFlag -in 'e', 'encodedcommand') {
+      $ncInner = ''
+      try { $ncInner = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ncArg.Trim())) } catch { $ncInner = '' }
+    }
+    if ($ncInner -and (Test-VisibleConsoleSpawn $ncInner $spNames)) {
+      [Console]::Error.WriteLine('BLOCKED by guard-command hook: the -Command argument of this shell invocation contains a Start-Process of a console program with no -WindowStyle Hidden/-NoNewWindow. Hiding the OUTER shell does not hide the INNER one - the inner process opens its own new console window.')
+      [Console]::Error.WriteLine('Add -WindowStyle Hidden (or -NoNewWindow) to the inner Start-Process, or call the program directly inside the -Command string.')
+      Signal-Blocked 'visible console spawn (nested -Command)'
+      Deny-Exit -HardBlock -HardBlockNote 'an inner Start-Process inside -Command flashes its own console window - hide it inside the string'
     }
   }
 }

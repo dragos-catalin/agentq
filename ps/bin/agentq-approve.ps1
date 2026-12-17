@@ -186,7 +186,12 @@ if (-not (Test-Path -LiteralPath $GuiScript)) {
 }
 
 # -STA: WPF needs a single-threaded apartment, and pwsh 7's default is not one.
-$gui = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-STA', '-File', $GuiScript, '-Request', $reqPath, '-TicketScript', $TicketScript) -PassThru
+# -NoNewWindow: Start-Process defaults to ShellExecute, which does NOT inherit the caller's console -
+# a console child gets a NEW VISIBLE window even when the caller's console is hidden. Measured
+# 2026-12-16: the gate suite's fake GUI flashed 12 real WindowsTerminal windows in 18 s from the land
+# pre-gate this way. The WPF approval window shows on its own; hiding the console changes nothing for
+# the owner (and the GUI's inner ticket-mint step still spawns its deliberate interactive console).
+$gui = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-STA', '-File', $GuiScript, '-Request', $reqPath, '-TicketScript', $TicketScript) -NoNewWindow -PassThru
 $v = Wait-AqVerdict $verPath $MaxMin
 
 if (-not $v) {
