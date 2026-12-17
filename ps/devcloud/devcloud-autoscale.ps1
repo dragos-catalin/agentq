@@ -161,38 +161,64 @@ function Get-AutoPolicy([string]$ws) {
 }
 # Append a member to every repo list that names $stem (so placement sees the new node), and register its
 # project/zone. Written atomically onto the LIVE config; install.ps1 merges (never replaces) this file.
+# Serialised read-modify-write for the LIVE config (MEASURED 2026-12-17: several autoscaler processes
+# plus manual edits clobbered each other - a lost update dropped codai-2..6 from cloudWorkspaces and
+# reverted a policy key. Every writer takes a lock file and re-reads immediately before writing; a
+# verify-after-write retries when another writer won the race.
+function Update-Config([scriptblock]$mutate, [string]$what) {
+  for ($attempt = 1; $attempt -le 4; $attempt++) {
+    $fs = $null
+    $t = "$ConfigPath.tmp-$PID"
+    try {
+      $lockPath = "$ConfigPath.lock"
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      while ($null -eq $fs) {
+        try { $fs = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+        catch { if ($sw.Elapsed.TotalSeconds -gt 10) { throw "config lock held too long by another writer" }; Start-Sleep -Milliseconds 250 }
+      }
+      $o = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+      & $mutate $o | Out-Null
+      [IO.File]::WriteAllText($t, ($o | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+      [IO.File]::Move($t, $ConfigPath, $true)
+      if ($fs) { $fs.Dispose(); $fs = $null }
+      return $true
+    } catch {
+      if ($fs) { $fs.Dispose(); $fs = $null }
+      Warn "autoscale: config update ($what) attempt $attempt failed: $($_.Exception.Message)"
+      Start-Sleep -Milliseconds 400
+    }
+  }
+  return $false
+}
+
 function Add-ConfigMember([string]$stem, [string]$node, [string]$zone = '') {
-  try {
-    $o = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+  $proj0 = $registry[$stem].project
+  $z0 = $(if ($zone) { $zone } else { $registry[$stem].zone })
+  $ok = Update-Config {
+    param($o)
     if (-not $o.cloudRegistry.PSObject.Properties[$node]) {
-      $proj = $registry[$stem].project
-      $z = $(if ($zone) { $zone } else { $registry[$stem].zone })
-      $o.cloudRegistry | Add-Member -NotePropertyName $node -NotePropertyValue ([pscustomobject]@{ project = $proj; zone = $z }) -Force
+      $o.cloudRegistry | Add-Member -NotePropertyName $node -NotePropertyValue ([pscustomobject]@{ project = $proj0; zone = $z0 }) -Force
     }
     foreach ($kp in @($o.cloudWorkspaces.PSObject.Properties)) {
       $vals = @($kp.Value | ForEach-Object { "$_" })
       $hasStem = $vals | Where-Object { (Get-WsStem $_) -eq $stem }
       if ($hasStem -and ($vals -notcontains $node)) { $kp.Value = @($vals + $node) }
     }
-    $t = "$ConfigPath.tmp"
-    [IO.File]::WriteAllText($t, ($o | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
-    [IO.File]::Move($t, $ConfigPath, $true)
-    return $true
-  } catch { Warn "autoscale: could not register $node in $ConfigPath ($($_.Exception.Message))"; return $false }
+  } "register $node"
+  if (-not $ok) { Warn "autoscale: could not register $node in $ConfigPath" }
+  $ok
 }
 function Remove-ConfigMember([string]$node) {
-  try {
-    $o = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+  $ok = Update-Config {
+    param($o)
     @($o.cloudRegistry.PSObject.Properties | Where-Object Name -eq $node) | ForEach-Object { $o.cloudRegistry.PSObject.Properties.Remove($_.Name) }
     foreach ($kp in @($o.cloudWorkspaces.PSObject.Properties)) {
       $vals = @($kp.Value | ForEach-Object { "$_" } | Where-Object { $_ -ne $node })
       $kp.Value = $(if ($vals.Count -eq 1) { $vals[0] } else { @($vals) })
     }
-    $t = "$ConfigPath.tmp"
-    [IO.File]::WriteAllText($t, ($o | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
-    [IO.File]::Move($t, $ConfigPath, $true)
-    $true
-  } catch { Warn "autoscale: could not deregister $node ($($_.Exception.Message))"; $false }
+  } "deregister $node"
+  if (-not $ok) { Warn "autoscale: could not deregister $node" }
+  $ok
 }
 
 # --- gcloud reads (tolerant: a failed read is $null = not measured, NEVER 0) ------------------------
