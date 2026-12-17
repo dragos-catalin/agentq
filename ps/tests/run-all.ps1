@@ -63,6 +63,13 @@ $suites = [ordered]@{
   'agentq priority' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-priority.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land changelog' = @('-File', (Join-Path $PSScriptRoot 'test-land-changelog.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'worktree v2'    = @('-File', (Join-Path $PSScriptRoot 'test-worktree-v2.ps1'), '-Bin', $bin, '-Hooks', $hooks)
+  # 2026-12-17 (ADR 0016, waves B1+C1): 'spawn broker' proves a hidden-console broker spawns
+  # WINDOWLESS children and forwards exit codes; 'suite host' proves the runspace host's env/cwd
+  # restore, per-suite timeout and fail-closed refusal on fixtures. Registered here and in the
+  # install map in this slice - deliberately NOT in gateSuites.agentq: both are timing-sensitive
+  # runtime tests (they spawn processes and poll window titles) and must not gate the land queue.
+  'spawn broker'   = @('-File', (Join-Path $PSScriptRoot 'test-spawn-broker.ps1'))
+  'suite host'     = @('-File', (Join-Path $PSScriptRoot 'test-suite-host.ps1'))
   # 2026-11-29: the release slot is ONE worktree shared by every deploy TARGET of a repo (their
   # deploy:<repo>:<target> tickets do not exclude each other), so lease -Role release -Exclusive is what
   # keeps a second deploy from reusing (and resetting) the slot its sibling is running in.
