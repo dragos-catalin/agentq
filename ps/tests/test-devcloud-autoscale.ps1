@@ -25,10 +25,10 @@ $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($tool, [ref]$null, [ref]$errs)
 Check 'tool parses' (@($errs).Count -eq 0) (@($errs | ForEach-Object { $_.Message }) -join '; ')
 
-$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName'
+$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion'
 $fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true))
-Check 'all four pure functions present' ($fns.Count -eq 4) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
-if ($fns.Count -ne 4) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
+Check 'all six pure functions present' ($fns.Count -eq 6) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
+if ($fns.Count -ne 6) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
 
 # eval ONLY the extracted function texts (no bleed from the rest of the file)
 $sb = [scriptblock]::Create(("Set-StrictMode -Version 3`n" + (($fns | ForEach-Object { $_.Extent.Text }) -join "`n")))
@@ -67,6 +67,19 @@ Check "next(codai, {codai,codai-2}) = codai-b1" ((Get-NextNodeName 'codai' @('co
 Check "next(codai, {codai,codai-b1}) = codai-b2" ((Get-NextNodeName 'codai' @('codai', 'codai-b1')) -eq 'codai-b2')
 Check "next(codai, {codai-b1,codai-b3}) = codai-b4" ((Get-NextNodeName 'codai' @('codai-b1', 'codai-b3')) -eq 'codai-b4')
 
+# --- Get-MachineQuotaKey / Get-ZoneRegion (region quota pre-check, 2026-12-17) ----------------------
+$k = Get-MachineQuotaKey 'n2-standard-32'
+Check "quota key n2-standard-32 = N2_CPUS/32" ($k -and $k.metric -eq 'N2_CPUS' -and $k.vcpus -eq 32)
+$k2 = Get-MachineQuotaKey 'c2d-standard-32'
+Check "quota key c2d-standard-32 = C2D_CPUS/32" ($k2 -and $k2.metric -eq 'C2D_CPUS' -and $k2.vcpus -eq 32)
+$k3 = Get-MachineQuotaKey 'c4d-highcpu-64'
+Check "quota key c4d-highcpu-64 = C4D_CPUS/64" ($k3 -and $k3.metric -eq 'C4D_CPUS' -and $k3.vcpus -eq 64)
+Check 'quota key of empty string = null' ($null -eq (Get-MachineQuotaKey ''))
+Check 'quota key of a custom name = null' ($null -eq (Get-MachineQuotaKey 'custom-8'))
+Check "region('europe-west6-a') = europe-west6" ((Get-ZoneRegion 'europe-west6-a') -eq 'europe-west6')
+Check "region('us-east4-c') = us-east4" ((Get-ZoneRegion 'us-east4-c') -eq 'us-east4')
+Check 'region of empty = empty' ((Get-ZoneRegion '') -eq '')
+
 # --- wiring guards (string contracts other components read) ----------------------------------------
 $txt = Get-Content -LiteralPath $tool -Raw
 foreach ($ev in 'node-created', 'node-deleted', 'node-resumed', 'node-reset', 'disk-low', 'autoscale') {
@@ -77,6 +90,9 @@ Check "loadmap read by this tool (read-modify-write, not blind overwrite)" ($txt
 Check "demand mode scale-up only" ($txt.Contains('$demandOnly'))
 Check "config registration edit present" ($txt.Contains('Add-ConfigMember'))
 Check "spawn passes the burst label" ($txt.Contains("'-ExtraLabels', `"devcloud-burst="))
+Check 'spawn unions the python-uv toolchain' ($txt.Contains("'-ExtraToolchains', 'python-uv'"))
+Check 'spawn pre-checks the region family quota' ($txt.Contains('$freeCpu = Get-RegionFreeCpus'))
+Check 'quota-skip is named in the all-zones-failed warn' ($txt.Contains('family quota full - another stem holds it'))
 # the consumer side: agentq-cloud.ps1 launches this tool DETACHED on every submit; agentq.ps1 reads
 # the loadmap for placement. Both are the wiring this suite can check without running the fleet.
 $cloud = Join-Path $PSScriptRoot 'agentq-cloud.ps1'

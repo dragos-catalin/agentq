@@ -133,6 +133,26 @@ function Get-NextNodeName([string]$stem, [string[]]$members) {
   "$stem-b$n"
 }
 
+# Quota key for a machine type: 'n2-standard-32' -> @{ metric = 'N2_CPUS'; vcpus = 32 }; $null when the
+# shape is unexpected (the caller then skips the pre-check and tries the zone as before). Pure.
+# WHY (measured 2026-12-17): burst zones are SHARED between stems (ws-agentq-lx-b2 took west6's whole
+# 32-vCPU N2 grant while ws-codai-b3 was parked there), and a region's family quota is what a resume or
+# create actually fails on ("Quota 'N2_CPUS' exceeded. Limit: 32.0 in region europe-west6").
+function Get-MachineQuotaKey([string]$machineType) {
+  if (-not $machineType) { return $null }
+  $parts = @($machineType -split '-' | Where-Object { $_ })
+  if ($parts.Count -lt 3) { return $null }
+  $vcpus = 0
+  try { $vcpus = [int]$parts[-1] } catch { return $null }
+  if ($vcpus -le 0) { return $null }
+  @{ metric = ("$($parts[0].ToUpper())" + '_CPUS'); vcpus = $vcpus }
+}
+# 'europe-west6-a' -> 'europe-west6'. Pure.
+function Get-ZoneRegion([string]$zone) {
+  if (-not $zone) { return '' }
+  $zone -replace '-[a-z]$', ''
+}
+
 # --- config ---------------------------------------------------------------------------------------
 $cfg = @{}
 try { if (Test-Path -LiteralPath $ConfigPath) { $o = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json; foreach ($p in $o.PSObject.Properties) { $cfg[$p.Name] = $p.Value } } } catch { Warn "devcloud-autoscale: config unreadable ($($_.Exception.Message)); defaults only" }
@@ -262,6 +282,20 @@ function Invoke-VmAction([string]$project, [string]$zone, [string]$vm, [string]$
   if (-not $r) { return @{ ok = $false; why = 'gcloud timed out' } }
   if ($r.exit -ne 0) { return @{ ok = $false; why = ($r.err -split "`n" | Select-Object -First 1) } }
   @{ ok = $true; why = '' }
+}
+# Free vCPUs of a machine family in a zone's region: limit - usage, or $null when unreadable (the
+# caller treats $null as "not measured" and tries the zone, exactly as before this check existed).
+function Get-RegionFreeCpus([string]$project, [string]$zone, $zk) {
+  if (-not $zone -or -not $zk) { return $null }
+  $region = Get-ZoneRegion $zone
+  if (-not $region) { return $null }
+  $r = Gcloud @('compute', 'regions', 'describe', $region, '--project', $project, '--format', 'json') 60
+  if (-not $r -or $r.exit -ne 0) { return $null }
+  try {
+    $o = $r.out | ConvertFrom-Json
+    foreach ($q in @($o.quotas)) { if ("$($q.metric)" -eq "$($zk.metric)") { return ([int]$q.limit - [int]$q.usage) } }
+  } catch {}
+  $null
 }
 # ONE pass over the whole fleet (2026-12-17): a per-member gcloud probe cost ~5 calls x 21 groups and
 # the first real -All tick took >17 min for THREE groups under the credential-lock contention this
@@ -417,8 +451,13 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
           # own zone, so a machine with no burstZones behaves exactly as before.
           $zoneTry = @(@($pol.burstZones) + @('') | ForEach-Object { "$_" })
           $spawnedZone = $null
+          $quotaSkipped = 0
           foreach ($z in $zoneTry) {
-            $pargs = @('-NoProfile', '-File', "`"$prov`"", '-Source', $stem, '-Name', $a.node, '-ExtraLabels', "devcloud-burst=$stem", '-Apply')
+            # Toolchains are UNIONed into the clone's copied list. python-uv is non-optional for a build
+            # node: gate:chain runs gate:codai1-pool-suite, whose runner prefers `uv` and otherwise falls
+            # back to a bare python3 that lacks fakeredis/aiohttp (measured 2026-12-17: 26 import errors
+            # and a red land gate on a node whose copied list held only android-jdk21).
+            $pargs = @('-NoProfile', '-File', "`"$prov`"", '-Source', $stem, '-Name', $a.node, '-ExtraLabels', "devcloud-burst=$stem", '-ExtraToolchains', 'python-uv', '-Apply')
             if ($z) { $pargs += @('-TargetZone', $z) }
             if ([bool]$pol.standard) { $pargs += '-Standard' }
             # Per-zone machine type (2026-12-17): c2d-standard-32 exists only in SOME zones (west1/west3),
@@ -427,6 +466,20 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
             # burstZones list hold both kinds of region.
             $mt = "$($pol.machineType)"
             if ($z -and $pol.zoneMachineTypes -and $pol.zoneMachineTypes.PSObject.Properties[$z]) { $mt = "$($pol.zoneMachineTypes.PSObject.Properties[$z].Value)" }
+            # REGION QUOTA PRE-CHECK (2026-12-17): burst zones are shared between stems (measured: a
+            # sibling stem's ws-agentq-lx-b2 took west6's whole 32-vCPU N2 grant), so a create/resume here
+            # dies with "Quota 'N2_CPUS' exceeded" a ~30 s round trip later. Ask first and move on; a
+            # failed read is $null = not measured, so the zone is still tried (fail-open).
+            $zk = Get-MachineQuotaKey $mt
+            $zoneName = $(if ($z) { $z } else { $registry[$stem].zone })
+            if ($zk) {
+              $freeCpu = Get-RegionFreeCpus $registry[$stem].project $zoneName $zk
+              if ($null -ne $freeCpu -and $freeCpu -lt [int]$zk.vcpus) {
+                Warn "autoscale: spawn $($a.node): $zoneName has $freeCpu free $($zk.metric -replace '_CPUS$', '') vCPUs, need $($zk.vcpus) - trying the next zone"
+                $quotaSkipped++
+                continue
+              }
+            }
             if ($mt) { $pargs += @('-MachineType', $mt) }
             if ("$($pol.bootDiskType)") { $pargs += @('-BootDiskType', "$($pol.bootDiskType)") }
             if ("$($pol.bootImage)") { $pargs += @('-BootImage', "$($pol.bootImage)", '-BootImageProject', 'ubuntu-os-cloud') }
@@ -438,7 +491,12 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
             $script:registry[$a.node] = @{ project = $registry[$stem].project; zone = $spawnedZone }
             $applied += $a; $upDone++
             Write-Journal @{ event = 'node-created'; stem = $stem; node = $a.node; role = 'burst'; zone = $spawnedZone; why = $a.why }
-          } else { $script:Fail = 1; Warn "autoscale: spawn $($a.node) failed in every zone; see $StateDir\$stem.spawn.err" }
+          } else {
+            $script:Fail = 1
+            $why = "autoscale: spawn $($a.node) failed in every zone"
+            if ($quotaSkipped) { $why += " ($quotaSkipped zone(s) skipped: family quota full - another stem holds it)" }
+            Warn "$why; see $StateDir\$stem.spawn.err"
+          }
           continue
         }
       }

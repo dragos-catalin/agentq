@@ -31,6 +31,10 @@ param(
   # Extra labels merged onto the clone's copied ones. The autoscaler passes `devcloud-burst=<ws>` here so
   # a burst node is discoverable by ONE `instances list --filter labels.devcloud-burst=<ws>` (2026-12-17).
   [string]$ExtraLabels = '',
+  # Toolchains to UNION into the clone's copied `devcloud-toolchains` list (comma list, e.g. `python-uv`).
+  # A clone otherwise inherits the source's list verbatim, and a missing toolchain fails silently at
+  # gate time (measured 2026-12-17: no `uv` -> gate:codai1-pool-suite dies on `No module named 'fakeredis'`).
+  [string]$ExtraToolchains = '',
   # -Standard creates an on-demand VM instead of the SPOT default. Used for the parked RESERVE nodes of
   # the cloud autoscaler: a preemption on a reserve would trade a queue for a run that dies mid-gate.
   [switch]$Standard,
@@ -164,6 +168,18 @@ $items = @($vm.metadata.items | Where-Object { $_.key -and ($_.key -notin $skipM
 foreach ($k in $metaOverride.Keys) { if (-not (@($items | ForEach-Object key) -contains $k)) { $items += [pscustomobject]@{ key = $k; Value = '' } } }
 foreach ($it in $items) {
     $val = if ($it.key -eq 'devcloud-ws') { $Name } elseif ($metaOverride.ContainsKey($it.key)) { $metaOverride[$it.key] } else { "$($it.Value)" }
+    # TOOLCHAIN UNION (2026-12-17): the toolchain list is COPIED from the source VM, so a node cloned from a
+    # workspace whose list predates a toolchain silently lacks it - measured: ws-codai-6 carried
+    # `devcloud-toolchains=android-jdk21` only, and every land gate on it failed gate:codai1-pool-suite with
+    # `ModuleNotFoundError: No module named 'fakeredis'` (the gate prefers `uv`, a python-uv toolchain
+    # install). Union the caller's extras in instead of trusting the source.
+    if ($it.key -eq 'devcloud-toolchains' -and $ExtraToolchains) {
+      $have = @("$val" -split ',' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })
+      foreach ($tc in @($ExtraToolchains -split ',' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })) {
+        if ($have -notcontains $tc) { $have += $tc }
+      }
+      $val = ($have -join ',')
+    }
     if ("$val".Length -gt 1024) {
       $f = Join-Path ([IO.Path]::GetTempPath()) ("vmmeta-$($it.key)-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.txt')
       [IO.File]::WriteAllText($f, "$val")
@@ -171,6 +187,9 @@ foreach ($it in $items) {
     } else {
       $inline += "$($it.key)=$val"
     }
+  }
+  if ($ExtraToolchains -and -not (@($items | ForEach-Object key) -contains 'devcloud-toolchains')) {
+    $inline += "devcloud-toolchains=$((@($ExtraToolchains -split ',' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })) -join ',')"
   }
   $mi = @($inline)
   if ($mi) { $argv += "--metadata=$($mi -join ',')" }
