@@ -1,0 +1,103 @@
+# Suite: ps/devcloud/devcloud-autoscale.ps1 (2026-12-17) — the PURE decision helpers, extracted from
+# the tool by AST (the tool itself cannot be dot-sourced: it has top-level param/exec code). Fail-closed
+# on a missing or renamed function, so the suite can never pass vacuously. A second block asserts the
+# tool's WIRING (journal event names + the detached demand form) so a rename of those strings is caught.
+#
+# Run:  pwsh -NoProfile -File ps/tests/test-devcloud-autoscale.ps1
+# Non-vacuity proven 2026-12-17 by mutation: Get-WsStem's regex suffix group `(?:b)?\d+` -> `\d+`
+# fails the 'codai-b1' case (see the MUTATION NOTE at the end).
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3
+$pass = 0; $fail = 0
+function Check([string]$name, [bool]$ok, [string]$detail = '') {
+  if ($ok) { $script:pass++; Write-Output ("PASS  " + $name) }
+  else { $script:fail++; Write-Output ("FAIL  " + $name + $(if ($detail) { '  -- ' + $detail } else { '' })) }
+}
+# Both layouts: the repo keeps ps\tests + ps\devcloud + ps\bin; the installed tree flattens the files
+# into bin\ beside the suite (install.ps1 maps tests\X -> bin\X).
+$psDir = Split-Path -Parent $PSScriptRoot
+$tool = Join-Path $PSScriptRoot 'devcloud-autoscale.ps1'
+if (-not (Test-Path -LiteralPath $tool)) { $tool = Join-Path $psDir 'devcloud\devcloud-autoscale.ps1' }
+Check 'tool exists' (Test-Path -LiteralPath $tool) $tool
+if (-not (Test-Path -LiteralPath $tool)) { exit 1 }
+
+$errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($tool, [ref]$null, [ref]$errs)
+Check 'tool parses' (@($errs).Count -eq 0) (@($errs | ForEach-Object { $_.Message }) -join '; ')
+
+$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName'
+$fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true))
+Check 'all four pure functions present' ($fns.Count -eq 4) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
+if ($fns.Count -ne 4) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
+
+# eval ONLY the extracted function texts (no bleed from the rest of the file)
+$sb = [scriptblock]::Create(("Set-StrictMode -Version 3`n" + (($fns | ForEach-Object { $_.Extent.Text }) -join "`n")))
+. $sb
+
+# --- Get-WsStem -----------------------------------------------------------------------------------
+Check "stem('codai') = codai" ((Get-WsStem 'codai') -eq 'codai')
+Check "stem('codai-4') = codai" ((Get-WsStem 'codai-4') -eq 'codai')
+Check "stem('codai-b1') = codai" ((Get-WsStem 'codai-b1') -eq 'codai')
+Check "stem('codai-b12') = codai" ((Get-WsStem 'codai-b12') -eq 'codai')
+Check "stem('watch-faces') = watch-faces (a word suffix is part of the name)" ((Get-WsStem 'watch-faces') -eq 'watch-faces')
+Check "stem('watch-faces-2') = watch-faces" ((Get-WsStem 'watch-faces-2') -eq 'watch-faces')
+Check "stem('vitals-win-2') = vitals-win" ((Get-WsStem 'vitals-win-2') -eq 'vitals-win')
+Check "stem('agentq-lx') = agentq-lx" ((Get-WsStem 'agentq-lx') -eq 'agentq-lx')
+
+# --- Get-GroupMembers ------------------------------------------------------------------------------
+$names = @('codai', 'codai-2', 'codai-3', 'codai-4', 'codai-5', 'watch-faces', 'brivio', 'agentq-lx')
+$g = @(Get-GroupMembers $names 'codai')
+Check 'group(codai) = 5 members, primary first' ($g.Count -eq 5 -and $g[0] -eq 'codai') ($g -join ',')
+Check 'group(codai) sorted after the primary' ((@($g | Select-Object -Skip 1) -join ',') -eq 'codai-2,codai-3,codai-4,codai-5')
+$g2 = @(Get-GroupMembers $names 'watch-faces')
+Check 'group(watch-faces) = just itself' ($g2.Count -eq 1 -and $g2[0] -eq 'watch-faces') ($g2 -join ',')
+$g3 = @(Get-GroupMembers $names 'nosuch')
+Check 'unknown stem = empty' ($g3.Count -eq 0)
+
+# --- Get-WantNodes ---------------------------------------------------------------------------------
+Check 'want(0,0,6)=0' ((Get-WantNodes -depth 0 -busy 0 -cap 6) -eq 0)
+Check 'want(13,2,6)=6 clamped' ((Get-WantNodes -depth 13 -busy 2 -cap 6) -eq 6)
+Check 'want(2,1,6)=3' ((Get-WantNodes -depth 2 -busy 1 -cap 6) -eq 3)
+Check 'want(3,1,4)=4 clamped' ((Get-WantNodes -depth 3 -busy 1 -cap 4) -eq 4)
+Check 'want(-1,-1,6)=0 floor' ((Get-WantNodes -depth -1 -busy -1 -cap 6) -eq 0)
+Check 'want(1,0,6)=1' ((Get-WantNodes -depth 1 -busy 0 -cap 6) -eq 1)
+
+# --- Get-NextNodeName ------------------------------------------------------------------------------
+Check "next(codai, {codai,codai-2}) = codai-b1" ((Get-NextNodeName 'codai' @('codai', 'codai-2')) -eq 'codai-b1')
+Check "next(codai, {codai,codai-b1}) = codai-b2" ((Get-NextNodeName 'codai' @('codai', 'codai-b1')) -eq 'codai-b2')
+Check "next(codai, {codai-b1,codai-b3}) = codai-b4" ((Get-NextNodeName 'codai' @('codai-b1', 'codai-b3')) -eq 'codai-b4')
+
+# --- wiring guards (string contracts other components read) ----------------------------------------
+$txt = Get-Content -LiteralPath $tool -Raw
+foreach ($ev in 'node-created', 'node-deleted', 'node-resumed', 'node-reset', 'disk-low', 'autoscale') {
+  Check ("journal event '" + $ev + "' present") ($txt.Contains("event = '$ev'"))
+}
+Check "loadmap written" ($txt.Contains("Write-LoadMap"))
+Check "loadmap read by this tool (read-modify-write, not blind overwrite)" ($txt.Contains('Read-LoadMap'))
+Check "demand mode scale-up only" ($txt.Contains('$demandOnly'))
+Check "config registration edit present" ($txt.Contains('Add-ConfigMember'))
+Check "spawn passes the burst label" ($txt.Contains("'-ExtraLabels', `"devcloud-burst="))
+# the consumer side: agentq-cloud.ps1 launches this tool DETACHED on every submit; agentq.ps1 reads
+# the loadmap for placement. Both are the wiring this suite can check without running the fleet.
+$cloud = Join-Path $PSScriptRoot 'agentq-cloud.ps1'
+if (-not (Test-Path -LiteralPath $cloud)) { $cloud = Join-Path $psDir 'bin\agentq-cloud.ps1' }
+if (Test-Path -LiteralPath $cloud) {
+  $ctxt = Get-Content -LiteralPath $cloud -Raw
+  Check 'agentq-cloud fires the demand tick detached' ($ctxt.Contains("-Demand', '-Apply', '-Quiet'"))
+  Check 'agentq-cloud status exposes freeGB' ($ctxt.Contains('freeGB = $freeGB'))
+} else { Check 'agentq-cloud.ps1 found (repo layout)' $false $cloud }
+$aq = Join-Path $PSScriptRoot 'agentq.ps1'
+if (-not (Test-Path -LiteralPath $aq)) { $aq = Join-Path $psDir 'bin\agentq.ps1' }
+if (Test-Path -LiteralPath $aq) {
+  $atxt = Get-Content -LiteralPath $aq -Raw
+  Check 'agentq.ps1 placement reads the loadmap' ($atxt.Contains("autoscale\loadmap.json"))
+  Check 'agentq.ps1 has the cloud verb' ($atxt.Contains("-eq 'cloud'"))
+  Check 'agentq.ps1 exempts cloud gates from the load hold' ($atxt.Contains('Test-CloudGateWrapper'))
+} else { Check 'agentq.ps1 found (repo layout)' $false $aq }
+
+Write-Output ("pass=$pass fail=$fail")
+# MUTATION NOTE (proven 2026-12-17, not run here): changing `(?:b)?\d+` to `\d+` in Get-WsStem fails
+# the "stem('codai-b1') = codai" case; changing Get-WantNodes' floor branch to `return $w` breaks the
+# negative-input case. Both mutants die on a single case each, and both files are restored byte-exact.
+if ($fail) { exit 1 }
+exit 0

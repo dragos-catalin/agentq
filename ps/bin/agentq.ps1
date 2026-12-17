@@ -190,6 +190,12 @@ $FbKind = $null; $EvalSample = $false
 # Invoke-ReleaseEnd). `phase` is not an attribution of failure, so the code can never be stored on it.
 $Code = $null; $Phase = $null; $Unsafe = $false; $Target = $null; $Sha = $null; $Ref = $null; $Follow = $null
 $RunId = $null; $OwnerPid = 0; $LeaseId = $null; $Also = @(); $Base = $null; $DoLand = $false; $Force = $false
+# -ForceLive (2026-12-16): the SECOND, deliberate key for `unlease`, used only to steal a lease whose owner
+# PROCESS is still alive. `-Force` alone is for a holder that is gone (the scheduled dead-lease reaper's
+# proof is pid + procStart), and it used to be enough to end a live-but-idle session's lease - which is how
+# a force-release handed a slot (with its uncommitted work) to the next lease, and the owner then read the
+# reset tree as "a step reverted my files". Two keys because the two situations have different costs.
+$ForceLive = $false
 # recover (2026-11-21): -To = target worktree for a restore (dry run unless -Apply is also given).
 $To = $null; $Apply = $false
 # v3 (devcloud F1): lanes, priority, overrides, watchdog, metrics.
@@ -335,6 +341,7 @@ while ($i -lt $argv.Count) {
     'base' { $Base = & $next }
     'land' { $DoLand = $true }
     'force' { $Force = $true }
+    'forcelive' { $ForceLive = $true }
     'to' { $To = & $next }
     'apply' { $Apply = $true }
     'ws' { $Ws = & $next }
@@ -398,8 +405,17 @@ while ($i -lt $argv.Count) {
     }
     'slow' { $Slow = $true }
     'trend' { $Trend = $true }
-    'refreshbaseline' { $RefreshBaseline = $true }
-    'failonregression' { $FailOnRegression = $true }
+    # baselines: verb-aware ON PURPOSE, for the same reason `-Top` above is. BOTH `agentq perf` and
+    # `agentq timings` own a baseline and both modules take `-RefreshBaseline`/`-FailOnRegression`, but
+    # matching them as plain cases set ONLY the perf flags - so `agentq timings -FailOnRegression`
+    # silently never reached agentq-timings.ps1 and reported nothing (measured 2026-12-16). Neither
+    # flag takes a value, so the timings arm just forwards the token.
+    'refreshbaseline' {
+      if ("$Verb".ToLowerInvariant() -eq 'timings') { $TimingsExtra += $a } else { $RefreshBaseline = $true }
+    }
+    'failonregression' {
+      if ("$Verb".ToLowerInvariant() -eq 'timings') { $TimingsExtra += $a } else { $FailOnRegression = $true }
+    }
     # `agentq <verb> -h|-help|--help|-?` is THE habit an agent has ("how do I call this verb?"); it must
     # print that verb's usage + example and exit 0, not the bad-flag error. Owner 2026-12-02: an agent
     # tried `-help`/`--help` on a verb and it did not exist. `-h`/`--help`/`-?` as the FIRST token are
@@ -416,6 +432,14 @@ while ($i -lt $argv.Count) {
       # '--')" (measured 2026-11-28). Deliberately scoped to that one word, so a mistyped flag
       # (`agentq trackers -jsn`) is still refused here with the fix instead of at the Node tool.
       if ($Verb -and $Verb.ToLowerInvariant() -eq 'trackers' -and "$a".ToLowerInvariant() -eq 'push') {
+        $Rest = @($argv[$i..($argv.Count - 1)]) + @($Rest)
+        $i = $argv.Count
+        break
+      }
+      # `agentq cloud autoscale|status [...]` (2026-12-17) forwards the tail VERBATIM, like trackers
+      # push: the tool owns its flags (-Ws/-All/-Demand/-Apply/-Json/-Quiet) and none is declared here,
+      # so the documented spelling must not die in the parser with "unknown argument".
+      if ($Verb -and $Verb.ToLowerInvariant() -eq 'cloud') {
         $Rest = @($argv[$i..($argv.Count - 1)]) + @($Rest)
         $i = $argv.Count
         break
@@ -1415,6 +1439,31 @@ function Test-AdmissionOverride([string]$res, [string]$purpose, $load) {
   $false
 }
 function Get-LoadWaitSec { if ($script:LoadHoldSince) { [int][math]::Round(((Now) - $script:LoadHoldSince).TotalSeconds) } else { 0 } }
+# A CLOUD gate must not wait on the machine-wide load hold (2026-12-17): the hold keeps THIS box
+# responsive while heavy LOCAL runs fork ~90 processes - and a gate that SUBMITS to a cloud workspace
+# forks nothing here, it uploads and polls. Measured 2026-12-17: pre-gates sat in `waiting -
+# gate:machine [gate] machine saturated` while their real work ran on ws-codai (212 s cloud vs 2117 s
+# local), so the hold was serialising work the local machine never did. Identified by PURPOSE (only a
+# land produces `land pregate`/`land gate`) AND a cmd line naming a configured landGate wrapper, so a
+# genuinely local gate keeps its hold. The config strings are cached per process; an unmatched ticket
+# simply keeps today's behaviour.
+$script:CloudGateStrs = $null
+$script:CloudGateExemptNoted = $false
+function Test-CloudGateWrapper($t) {
+  $purpose = "$(P $t 'purpose' '')"
+  if ($purpose -notmatch '^land (pre)?gate') { return $false }
+  if ($null -eq $script:CloudGateStrs) {
+    $strs = @()
+    try {
+      $c = Get-Config
+      if ($c.ContainsKey('landGate') -and $c['landGate']) { foreach ($p in $c['landGate'].PSObject.Properties) { if ("$($p.Value)".Length -gt 10) { $strs += "$($p.Value)" } } }
+    } catch {}
+    $script:CloudGateStrs = $strs
+  }
+  $cmd = "$(P $t 'cmd' '')"
+  foreach ($s in $script:CloudGateStrs) { if ($cmd.Contains($s)) { return $true } }
+  $false
+}
 
 # ---- agent limit by owner presence and schedule (ADR 0009 stage 0, OQ-005) ----------------------
 # taskSlotsMachine is one number for every hour of the day. `agentLimit` lets the machine-wide limit on
@@ -1527,7 +1576,12 @@ function Test-Admissible($t, [scriptblock]$gate) {
   if ($ok -and $t.resource -in 'build:machine', 'gate:machine' -and $lane -notin 'interactive', 'quick' -and ($held.Count -ge 1 -or $rank -ge 1)) {
     # -NoSample: this runs under the scheduler mutex; Wait-All refreshes the sample before taking it.
     $ld = Get-AdmissionLoad -NoSample
-    if ($ld.saturated -and -not (Test-AdmissionOverride $t.resource "$(P $t 'purpose' '')" $ld)) {
+    if ($ld.saturated -and (Test-CloudGateWrapper $t)) {
+      if (-not $script:CloudGateExemptNoted) {
+        $script:CloudGateExemptNoted = $true
+        Write-Journal @{ event = 'admission-exempt'; resource = $t.resource; ticket = $t.id; purpose = "$(P $t 'purpose' '')"; reason = 'cloud gate wrapper: the work runs on a workspace, not on this machine' }
+      }
+    } elseif ($ld.saturated -and -not (Test-AdmissionOverride $t.resource "$(P $t 'purpose' '')" $ld)) {
       return @{ ok = $false; why = 'load'; load = $ld; live = $live; held = $held; cap = $cap; rank = $rank }
     }
   }
@@ -2155,6 +2209,13 @@ function Resolve-WorkspaceForLane($cfg, [string]$repoName, $value, [string]$cmdL
   $known = @($list | Where-Object { $reg.ContainsKey("$_") })
   if ($known.Count) { $list = $known }
   if ($list.Count -eq 1) { return $list[0] }
+  # 2026-12-15: drop candidates the cloud-down breaker has parked BEFORE choosing. Without this the hash can
+  # land on the down workspace and Resolve-Placement then falls back to LOCAL - so a repo that HAS a live
+  # fallback lane (cloudWorkspaces "<repo>": ["<own>", "codai"]) silently runs its gate on this laptop while
+  # the healthy workspace sits idle. Get-CloudDown reads a LOCAL file, so this costs nothing.
+  $up = @($list | Where-Object { -not (Get-CloudDown "$_") })
+  if ($up.Count) { $list = $up }
+  if ($list.Count -eq 1) { return $list[0] }
   $lane = $null
   if ($cmdLine -and $cmdLine -match '(?:^|\s)-Lane\s+([A-Za-z0-9._-]+)') { $lane = $Matches[1].ToLowerInvariant() }
   if ($lane -and $cfg.ContainsKey('cloudLaneWorkspaces') -and $cfg['cloudLaneWorkspaces']) {
@@ -2164,6 +2225,32 @@ function Resolve-WorkspaceForLane($cfg, [string]$repoName, $value, [string]$cmdL
       if ($pin -and $pin.ContainsKey($lane) -and $pin[$lane]) { return $pin[$lane] }
     }
   }
+  # LOAD-AWARE pick (2026-12-17, cloud autoscaler): the autoscaler publishes per-node load at
+  # ~/.codai/coord/autoscale/loadmap.json on every tick (5-min cadence + on every cloud submit). When
+  # the map is fresh it wins over the hash: the least-loaded candidate takes the job, so a node that
+  # just woke takes work instead of it queueing behind a saturated sibling. A stale/absent map, or a
+  # candidate the map never measured, falls back to the exact previous behaviour - nothing depends on
+  # the autoscaler being alive.
+  try {
+    $lmPath = Join-Path $Root 'autoscale\loadmap.json'
+    if (Test-Path -LiteralPath $lmPath) {
+      $lm = Get-Content -LiteralPath $lmPath -Raw | ConvertFrom-Json
+      $ageMin = if ($lm.updatedAt) { ((Now) - ([DateTime]$lm.updatedAt).ToUniversalTime()).TotalMinutes } else { [double]::MaxValue }
+      $maxAge = if ($cfg.ContainsKey('cloudLoadMapMaxAgeMin')) { [double]$cfg['cloudLoadMapMaxAgeMin'] } else { 15.0 }
+      if ($ageMin -le $maxAge) {
+        $scored = @()
+        foreach ($w in $list) {
+          $e = $lm.ws.PSObject.Properties[$w]
+          if (-not $e) { continue }
+          $load = [int]$e.Value.depth
+          if ($e.Value.busy) { $load++ }
+          if ("$($e.Value.state)" -in 'SUSPENDED', 'TERMINATED') { $load += 2 }   # a wake costs ~75 s: prefer a live node
+          $scored += [pscustomobject]@{ ws = $w; load = $load }
+        }
+        if ($scored.Count) { return @($scored | Sort-Object load, ws)[0].ws }
+      }
+    }
+  } catch {}
   # Round-robin by session + lane. Stated as a hash rather than a counter because the two lanes
   # are separate processes: a shared counter would need a lock to be correct and a hash costs
   # nothing. Two lanes of one session differ because the lane name is in the key.
@@ -2962,6 +3049,12 @@ function Show-Status {
   foreach ($b in $bursts) { Write-Output ("== BURST {0} +{1} until {2} by {3}: {4}" -f $b.resource, $b.by, $b.until, $b.session, $b.reason) }
   # (b) 2026-11-28: a skipped resource is a fact about the fleet, not noise. One line, only when it happened.
   if ($churn.Count) { Write-Output ("== QUEUE CHURN {0} resource(s) skipped: a sample vanished mid-read (re-picked up to 3x): {1}" -f $churn.Count, ($churn -join ', ')) }
+  # "jobs finished since your last check" (2026-12-17): a background job that ended while the agent was
+  # not looking is reported at the next read the agent makes anyway. `since` inherits it (it calls
+  # Show-Status at its tail). LAZY on purpose - agentq.ps1 does not load the jobs lib for every verb -
+  # and silent when nothing finished; never under -Json (that path returned above).
+  $jobsLib = Join-Path $PSScriptRoot 'agentq-jobs-lib.ps1'
+  if (Test-Path -LiteralPath $jobsLib) { . $jobsLib; Write-JobsSinceNotice -Session $Session }
   # Discoverability (2026-11-20): an agent that only ever reads `status` must still learn where the rest
   # of the tool is. One line, always last, never in -Json (that path returned above, parsers).
   if ($script:JrnlBad) { Write-Output ("== NOTE {0} journal line(s) carry a malformed ``ts`` and were skipped (see: agentq journal-fsck)" -f $script:JrnlBad) }
@@ -3531,6 +3624,8 @@ $script:AqHelp = [ordered]@{
   'since' = @{ g = 'Queue & run'; u = 'since [-Hours 12] [-Json]'; d = 'what changed in this repo: journal + git log'; e = 'agentq since -Hours 4' }
   'journal-fsck' = @{ g = 'Queue & run'; u = 'journal-fsck [-Json]'; d = 'scan the whole coord journal for a line with a malformed `ts` (the 2026-11-29 crash class): groups the offenders by event/tool and prints the repair rule. Read-only; exits 1 when any line is malformed (a cron/gate can watch it)'; e = 'agentq journal-fsck -Json' }
   'prewarm' = @{ g = 'Queue & run'; u = 'prewarm [-Ws <ws>] [-Repo <r>] [-All] [-ActivityMin n] [-MaxResumesPerDay n] [-MaxTickSec n] [-Report] [-ReportDays n] [-Off] [-Quiet]'; d = 'resume a suspended warm workspace BEFORE the job that needs it, so the ~41 s resume is not paid by the first cloud gate; only SUSPENDED acts, only while this repo is working, capped per workspace per day; -All ticks every workspace (one describe each, newest activity first), -MaxTickSec stops a tick that is over budget, -Report reads the journal and says what the wakes bought'; e = 'agentq prewarm -All   |   agentq prewarm -Report' }
+    'cloud' = @{ g = 'Queue & run'; u = 'cloud autoscale [-Ws <ws>] [-All] [-Demand] [-Apply] [-Json] [-Quiet]  |  cloud status [-Ws <ws>] [-Json]'; d = 'autoscale: keep the devcloud fleet elastic - wake or create a same-group node when a queue forms, delete parked nodes past the reserve, refresh the loadmap placement reads, raise disk-low; status: the read-only workspace document (freeGB + group nodes)'; e = 'agentq cloud autoscale -Ws codai -Json   |   agentq cloud status -Ws codai' }
+    'dev-ssh' = @{ g = 'Queue & run'; u = 'dev-ssh -Ws <ws> [-TimeoutMin n] [-Json] -- <remote cmd...>'; d = 'run ONE remote command on workspace VM ws-<ws> through the bounded wrapper (bin\dev-ssh.ps1): IAP tunnel, backend-correct non-interactive flags, output captured and printed; exit 124 on timeout (only its own child killed), else the remote exit code'; e = 'agentq dev-ssh -Ws codai -- uname -a' }
   'note' = @{ g = 'Queue & run'; u = 'note -Message "..." [-Repo <r>]'; d = 'free-form journal entry: handoff, "do not touch X"'; e = 'agentq note -Message "handoff: do not touch apps/x until the migration lands"' }
   'lesson' = @{ g = 'Queue & run'; u = 'lesson -Message "..." [-Repo <r>] [-Kind <class>]'; d = 'record a durable, reusable lesson (symptom -> what you believed -> what proved it -> the fix) so future agents in this repo do not relearn it'; e = 'agentq lesson -Message "vertex 400s on lone surrogates after JSON.stringify: strip them post-stringify"' }
   'lessons' = @{ g = 'Queue & run'; u = 'lessons [-Repo <r>] [-Limit 30] [-Json]'; d = 'list recorded lessons, newest first (read-only)'; e = 'agentq lessons -Repo codai -Limit 10' }
@@ -3550,7 +3645,7 @@ $script:AqHelp = [ordered]@{
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
   'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
   'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)'; e = 'agentq claim -LeaseId 489096df -Claims "ps/bin/**,ps/tests/**"' }
-  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
+  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."] [-ForceLive -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force; -Force is refused while the owner PROCESS is still alive - stealing a live one needs -ForceLive -Reason (journalled as lease-forcelive)'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)'; e = 'agentq renew -LeaseId 489096df' }
   'recover' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'recover [-Repo r] [-Slot s] [-Ref <ref|sha|slot/stamp>] [-To <my slot path>] [-Apply]'; d = 'list the backups taken before a slot was reset / restore one; a take-over also notifies the previous holder'; e = 'agentq recover -Repo codai -Slot task-3' }
   'sweep' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'sweep [-WhatIf] [-Json]'; d = 'reap dead/stale tickets and leases, rotate the journal, prune state'; e = 'agentq sweep -WhatIf' }
@@ -3836,6 +3931,40 @@ switch ($Verb.ToLowerInvariant()) {
     else { Write-Output ("start probe {0} ms; median of last {1}: {2} ms; limit {3} ms; {4}; input idle {5}" -f $v.last, $v.n, $v.median, $v.thresholdMs, $(if ($v.saturated) { 'SATURATED' } else { 'ok' }), $(if ($null -ne $idle) { "$idle s" } else { 'unknown' })) }
   }
   'prewarm' { Invoke-Prewarm }
+    'cloud' {
+      # The devcloud lane surface (2026-12-17). Sub-verbs: `autoscale` (elasticity tick) and `status`
+      # (read-only). The parser forwards everything after the verb VERBATIM (see the default branch of
+      # the flag loop), so the tool's own flags arrive untouched.
+      $sub = if ($Rest.Count) { "$($Rest[0])" } else { 'status' }
+      $rest2 = @($Rest | Select-Object -Skip 1)
+      if ($sub -eq 'autoscale') {
+        $az = Join-Path $PSScriptRoot 'devcloud-autoscale.ps1'
+        if (-not (Test-Path -LiteralPath $az)) { $az = Join-Path (Split-Path -Parent $PSScriptRoot) 'devcloud\devcloud-autoscale.ps1' }
+        if (-not (Test-Path -LiteralPath $az)) { throw 'agentq cloud: devcloud-autoscale.ps1 not found (bin\devcloud-autoscale.ps1 installed; ps\devcloud\ in the repo)' }
+        & pwsh -NoProfile -File $az @rest2
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      } elseif ($sub -eq 'status') {
+        $tool = Join-Path $PSScriptRoot 'agentq-cloud.ps1'
+        if (-not (Test-Path -LiteralPath $tool)) { throw 'agentq cloud: agentq-cloud.ps1 not found' }
+        & pwsh -NoProfile -File $tool @rest2 '-Status'
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      } else {
+        [Console]::Error.WriteLine("agentq cloud: unknown sub-verb '$sub' (autoscale | status)")
+        exit 2
+      }
+    }
+    'dev-ssh' {
+      $d = Join-Path $PSScriptRoot 'dev-ssh.ps1'
+      if (-not (Test-Path -LiteralPath $d)) { $d = Join-Path (Split-Path -Parent $PSScriptRoot) 'devcloud\dev-ssh.ps1' }
+      if (-not (Test-Path -LiteralPath $d)) { throw 'agentq dev-ssh: dev-ssh.ps1 not found (bin\dev-ssh.ps1 installed; ps\devcloud\dev-ssh.ps1 in the repo)' }
+      $argv = @('-NoProfile', '-File', $d)
+      if ($Ws) { $argv += @('-Ws', "$Ws") }
+      if ($Json) { $argv += '-Json' }
+      if ($TimeoutGiven -and $TimeoutMin -gt 0) { $argv += @('-TimeoutSec', "$([int]$TimeoutMin * 60)") }
+      if ($Rest.Count) { $argv += @('-Command', ($Rest -join ' ')) }
+      & pwsh @argv
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    }
   'lease' { Invoke-Lease }
   'claim' { Invoke-Claim }
   'unlease' { Invoke-Unlease }

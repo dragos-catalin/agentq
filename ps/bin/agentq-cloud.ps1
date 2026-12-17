@@ -568,7 +568,7 @@ $BucketName = "$CtlProject-devcloud-jobs"
 # turns into exit 4, never a park. AGENTQ_HTTP_STALL_SEC overrides the bound (uploads get the larger one).
 $script:HttpStallSec = 120
 if ($env:AGENTQ_HTTP_STALL_SEC) { try { $n = [int]$env:AGENTQ_HTTP_STALL_SEC; if ($n -ge 10 -and $n -le 3600) { $script:HttpStallSec = $n } } catch {} }
-$script:HttpUploadStallSec = if ($script:HttpStallSec -gt 120) { $script:HttpStallSec } else { 900 }
+$script:HttpUploadStallSec = if ($script:HttpStallSec -gt 120) { $script:HttpStallSec } else { 300 }
 function Await-Http($task, [int]$Sec, [string]$what) {
   if (-not $task.Wait([TimeSpan]::FromSeconds($Sec))) { throw "http stalled ${Sec}s: $what answered nothing (bounded on purpose: an unbounded wait here parked a run 2.5 h on a dead socket)" }
   $task.Result
@@ -717,8 +717,22 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
   elseif ($vst -eq 'SUSPENDING') { $state = 'suspending' }
   elseif ($hbState -in @('idle', 'busy', 'suspending')) { $state = $hbState }
 
+  # Disk headroom (the runner publishes freeGB since 2026-12-17) and the group's nodes from the
+  # autoscaler's per-stem state file - both are free reads here, and they are what an operator (or the
+  # hub panel) needs to see a lane fill up BEFORE it fails.
+  $freeGB = $null
+  if ($hb -and $hb.PSObject.Properties['freeGB'] -and $null -ne $hb.freeGB) { $freeGB = [double]$hb.freeGB }
+  $groupNodes = @()
+  try {
+    $sf = Join-Path $Root ('autoscale/' + [regex]::Replace($ws, '-(?:b)?\d+$', '') + '.json')
+    if (Test-Path -LiteralPath $sf) {
+      $sd = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+      if ($sd.nodes) { $groupNodes = @($sd.nodes | ForEach-Object { [ordered]@{ name = $_.name; state = $_.state; busy = $_.busy; freeGB = $_.freeGB } }) }
+    }
+  } catch {}
   $row = [ordered]@{ ws = $ws; vm = $vm; project = $project; zone = $zone; state = $state; machineType = $vmt
-    heartbeatAt = $heartbeatAt; heartbeatAgeSec = $heartbeatAgeSec; idleSec = $idleSec; queueDepth = (Get-DevcloudQueueDepth $ws) }
+    heartbeatAt = $heartbeatAt; heartbeatAgeSec = $heartbeatAgeSec; idleSec = $idleSec; queueDepth = (Get-DevcloudQueueDepth $ws)
+    freeGB = $freeGB; groupNodes = $groupNodes }
   [pscustomobject]@{ row = $row; why = @($why) }
 }
 function Get-DevcloudStatusDoc {
@@ -976,6 +990,22 @@ try {
   $submitSec = [math]::Round(([DateTime]::UtcNow - $t0).TotalSeconds, 1)
   Write-Journal @{ event = 'cloud-queued'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; command = $cmd; sha = $head; submitSec = $submitSec }
   Out-Line "[agentq-cloud] queued $id on $Vm ($Project/$Zone) in ${submitSec}s: $cmd"
+
+  # ---- elastic lanes (2026-12-17): keep capacity >= demand, WITHOUT blocking this caller ------------
+  # The job is QUEUED. A runner on another node of the same group (ws-<stem>-<n>) can claim it only if
+  # such a node exists, so ask the autoscaler - DETACHED, cooldown-guarded inside the tool - to wake or
+  # create one. It also refreshes the loadmap placement reads, so the NEXT submit lands on the least
+  # loaded node instead of hashing onto this one. Silent by design: capacity is best-effort, the queued
+  # job is not.
+  try {
+    $az = Join-Path $PSScriptRoot 'devcloud-autoscale.ps1'
+    $cfgAz = Get-Variable -Name cfgObj -ValueOnly -ErrorAction SilentlyContinue
+    $azOn = $true
+    if ($cfgAz -and $cfgAz.PSObject.Properties['cloudAutoscale'] -and $cfgAz.cloudAutoscale.PSObject.Properties['enabled']) { $azOn = [bool]$cfgAz.cloudAutoscale.enabled }
+    if ($azOn -and (Test-Path -LiteralPath $az)) {
+      Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', ('"{0}"' -f $az), '-Ws', $Ws, '-Demand', '-Apply', '-Quiet') -WindowStyle Hidden | Out-Null
+    }
+  } catch {}
 
   # 5. a SUSPENDING vm cannot be resumed until it is SUSPENDED
   if ($st -eq 'SUSPENDING') {

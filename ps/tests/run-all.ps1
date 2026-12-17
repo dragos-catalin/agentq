@@ -87,11 +87,19 @@ $suites = [ordered]@{
   # hidden parent. Registered here, in gateSuites.agentq and in the install map in one slice.
   'start process hidden' = @('-File', (Join-Path $PSScriptRoot 'test-start-process-hidden.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
+  # 2026-12-17: "jobs finished since your last check" - the one-line notice `agentq since`/`status`
+  # prints for a job that ended while the agent was not looking (lib: Get-JobsFinishedSince). Hermetic
+  # (temp AGENTQ_HOME, no machine state); registered here AND in the install map in the same slice
+  # because 'install wiring' pins the two lists together.
+  'jobs since'     = @('-File', (Join-Path $PSScriptRoot 'test-jobs-since.ps1'))
     # 2026-11-25: both prewarm suites were runnable by hand and by NOTHING else - they were in neither this
     # table nor the install map, so no gate ever executed them and a regression in the wake path would have
     # shipped green. Registered here and in install.ps1 in the same slice (the wiring guard pins the two).
     'prewarm verb'   = @('-File', (Join-Path $PSScriptRoot 'test-agentq-prewarm-verb.ps1'))
     'prewarm cloud'  = @('-File', (Join-Path $PSScriptRoot 'test-prewarm-cloud.ps1'))
+      # 2026-12-17: cloud lane elasticity (autoscaler decision helpers + wiring) and the devcloud ssh wrapper.
+      'cloud autoscale' = @('-File', (Join-Path $PSScriptRoot 'test-devcloud-autoscale.ps1'))
+      'dev ssh'        = @('-File', (Join-Path $PSScriptRoot 'test-dev-ssh.ps1'))
   'cloud place'    = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud.ps1'), '-Aq', (Join-Path $stage 'agentq.ps1'))
     # 2026-11-25: a cloud run's log lived only in the job bucket and a terminal buffer, so a gate result was
     # an assertion rather than evidence. Every run now leaves runs/<jobid>.log plus ONE idempotent row in
@@ -578,7 +586,7 @@ function Start-Suite([string]$Name, [string[]]$Argv, [string]$Log) {
   # OVERLAP is visible: a suite whose [t0,t1] stands alone is its own cost, and one that shares its window
   # with three others is contention. That is what makes a parallel run usable as a per-suite profile
   # without paying for a serial re-run.
-  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); T0 = (Get-Date).ToString('HH:mm:ss'); TimeoutSec = ($TimeoutMin * 60); TimedOut = $false
+  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); T0 = (Get-Date).ToString('HH:mm:ss'); TimeoutSec = (Get-SuiteTimeoutSec $Name); TimedOut = $false
     Proc = (Start-Logged $pwshExe $Argv $Log) }
 }
 function Complete-Suite($Job) {
@@ -683,6 +691,16 @@ function Get-SuiteArgv($a) {
   if ($a[0] -eq '-Command') { @('-NoProfile', '-OutputFormat', 'Text', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(($a[1..($a.Count - 1)] -join ' ')))) } else { @('-NoProfile') + $a }
 }
 function Get-SuiteLog([string]$k) { Join-Path $logRoot (($k -replace '[^A-Za-z0-9._-]+', '-') + '.log') }
+# PER-SUITE CAP (2026-12-16). `-TimeoutMin` exists to bound a WEDGED suite, not a heavy one, and one suite
+# legitimately runs OTHER gates: `land pregate` drives real pre-gate/land fixtures (its own cost when alone is
+# ~300 s, measured green at 45/0). Under a 72-suite pooled gate it took 1802 s and the 25-min cap marked the
+# WHOLE run red (measured in aq33: TOTAL sec=3718, failed=1, `FAILED: land pregate`, TIMEOUT after 25 min,
+# pass=57 fail=0 - not one assertion had failed). A cap that kills a suite that is merely slow turns the box's
+# load into a verdict about the topic, so this one gets double; everything else keeps the default.
+function Get-SuiteTimeoutSec([string]$k) {
+  if ($k -eq 'land pregate') { return ([int]$TimeoutMin * 60) * 2 }
+  return ([int]$TimeoutMin * 60)
+}
 # finish one pooled suite: wait (or kill on timeout), print, and answer whether it failed
 function Finish-Suite($j) {
   $expired = $j.TimeoutSec -gt 0 -and $j.Sw.Elapsed.TotalSeconds -gt $j.TimeoutSec
@@ -734,7 +752,7 @@ foreach ($k in $selected) {
   if ($useProc) {
     $log = Get-SuiteLog $k
     try {
-      $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log ($TimeoutMin * 60)
+      $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log (Get-SuiteTimeoutSec $k)
       $code = $r.Code; $timedOut = $r.TimedOut; $out = @(Read-LogLines $log)
     } catch { $code = 1; $out = @("FAIL run-all could not start the suite: $($_.Exception.Message)") }
   } else {
@@ -762,7 +780,7 @@ if ($running.Count) { Drain-Pool }
     Write-Host "RETRY $k (its process failed to initialise: $($initFailSig[$k]); the pool is drained now)"
     $sw = [Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToString('HH:mm:ss'); $code = 1; $timedOut = $false; $out = @()
     if ($useProc) {
-      try { $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log ($TimeoutMin * 60); $code = $r.Code; $timedOut = $r.TimedOut; $out = @(Read-LogLines $log) }
+      try { $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log (Get-SuiteTimeoutSec $k); $code = $r.Code; $timedOut = $r.TimedOut; $out = @(Read-LogLines $log) }
       catch { $code = 1; $out = @("FAIL run-all could not start the suite (retry): $($_.Exception.Message)") }
     } else {
       $out = @(& pwsh -NoProfile @a 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE
