@@ -1,6 +1,7 @@
 <#
 job-start — launch a long command as a REGISTERED background job, isolated from the calling terminal,
-then keep working. Wait only when blocked, with wait-job.ps1 (bounded, stall detection).
+then keep working: a running job is not a pause. Check progress with jobs.ps1 list (instant, never
+blocks); wait-job.ps1 is the LAST resort, only when nothing else is left (bounded, stall detection).
 
   job-start.ps1 -Label 'web typecheck' -Command 'pnpm --filter web typecheck' [-Cwd <dir>] [-ExpectedMin 8] [-Repo <name>]
   job-start.ps1 -Label gate -File .copilot-tmp\gate.ps1 [-Cwd <dir>] [-ExpectedMin 20] [script args...]
@@ -76,6 +77,6 @@ if ($Json) { [ordered]@{ id = $id; pid = $p.Id; log = $log } | ConvertTo-Json -C
 "job   $id  ($Label)"
 "pid   $($p.Id)"
 "log   $log"
-"wait  pwsh -NoProfile -File `"$wait`" -JobId $id      # bounded (<=10 min); only when blocked"
+"wait  pwsh -NoProfile -File `"$wait`" -JobId $id      # LAST resort (<=30 min, default 10)"
 "list  pwsh -NoProfile -File `"$jobs`" list"
-'Keep working on independent items now; wait only when everything left depends on this job.'
+'Keep working on independent items now - a running job is not a pause. Check progress with: jobs.ps1 list (instant). wait-job.ps1 is the LAST resort: only when nothing else is left.'

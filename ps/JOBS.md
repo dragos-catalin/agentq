@@ -5,8 +5,29 @@ in a shared terminal, a `run-build` child hung at `Terminate batch job (Y/N)?` a
 a waiter regex (`^RB_EXIT`) that never matched. These tools replace all of that.
 
 Rule: launch long work as a registered job, **keep working on independent items**, and wait only when
-everything left depends on the job: one bounded `wait-job` (≤ 10 min, stall detection). Past 2× the
-estimate or 5 min of silent log, the job is SUSPECT: investigate, do not wait longer.
+everything left depends on the job: one bounded `wait-job` (default bound 10 min, hard cap 30, stall
+detection). Past 2× the estimate or 5 min of silent log, the job is SUSPECT: investigate, do not wait
+longer.
+
+## Waiting is the LAST resort (2026-12-17)
+
+The habit worth fixing, measured: an agent calls `wait-job` while it still has work it could do, and
+burns minutes of wall-clock idling on a job that needs none of its attention. The order of operations:
+
+1. `job-start` → note the id/log, then KEEP WORKING. Never wait right after starting; the job runs
+   hidden, in its own console, whether or not anybody is looking at it.
+2. While ANY independent item exists (open todo, ripple surface, docs, tests, reviewing your diff),
+   do it. A running job is not a reason to idle.
+3. Progress checks, cheapest first: `jobs.ps1 list` (instant, read-only) → `agentq status` (which
+   lists the jobs that FINISHED since your last check) → only then `wait-job`.
+4. `wait-job` is legitimate only when (a) nothing else is left to do this turn, (b) the verdict
+   blocks the next step, and (c) you can name the job. If (a) or (b) fails, do not call it.
+5. A SHORT bound is a check (`-MaxMin 2`); exit 3 ("still running") or exit 2 ("STALLED", with
+   diagnostics) means GO DO SOMETHING ELSE, not "call again now". Raise the bound only when the wait
+   is genuinely all that is left.
+
+The MCP `job_wait` tool applies the same rule: its `maxMin` defaults to 2 minutes, and `job_list` is
+the check to call while you still have work.
 
 ## Usage
 
@@ -19,6 +40,8 @@ pwsh -NoProfile -File "$b\job-start.ps1" -Label gate -File .copilot-tmp\gate.ps1
 
 # bounded wait (exit 0 DONE, 1 FAILED, 2 STALLED + diagnostics, 3 TIMEOUT = still running)
 pwsh -NoProfile -File "$b\wait-job.ps1" -JobId <id>
+pwsh -NoProfile -File "$b\wait-job.ps1"                     # no id: auto-binds the CURRENT job
+pwsh -NoProfile -File "$b\wait-job.ps1" -JobIds a,b [-All]  # a fan-out: the FIRST finished (or every one)
 pwsh -NoProfile -File "$b\wait-job.ps1" -Log <path> -Placement 'cloud:<ws>'   # a cloud-placed run: silence is not a stall
 pwsh -NoProfile -File "$b\wait-job.ps1" -Log <path> -Done 'RB_EXIT=|DONE|EXIT=' -Fail 'Traceback|BUILD FAILED' [-Pid <n>] [-MaxMin 10] [-StallMin 5] [-EveryS 15]
 pwsh -NoProfile -File "$b\wait-job.ps1" -Pid <n>
@@ -33,12 +56,25 @@ pwsh -NoProfile -File "$b\jobs.ps1" orphans [-Kill]
 
 - `-Done` / `-Fail` are pipe-separated **literal** substrings (ordinal). `^RB_EXIT` matches the text
   `^RB_EXIT`; it is not a regex. A line `EXIT=<n>` / `RB_EXIT=<n>` with n ≠ 0 means FAILED.
+- `wait-job` is **event-driven** (2026-12-16): it returns within ~0.25 s of the job ending — the
+  runner process exiting, its registry row being rewritten, or the log growing — instead of on the
+  next `-EveryS` tick, so the remaining bound is never burned after the work is over. `-EveryS`
+  (default 15 s) stays the fallback cadence and the floor for the progress line, which is throttled
+  to it (a chatty job cannot flood the wait's output).
 - **A cloud-placed run is never STALLED.** When the placement is `cloud:<ws>` (an explicit `-Placement`,
   or the job record's own `placement`), the run's real work is on a VM and its LOCAL log is silent by
   construction, so silence is not a stall. `wait-job` says so explicitly (`cloud — NOT local: …`,
   with the workspace heartbeat `state` from `agentq-cloud.ps1 -Status -Json`) and keeps waiting to the
   bound. A local run's silence is unchanged (still STALLED/exit 2).
-- `-MaxMin` is capped at 10. STALLED prints the last 30 log lines, the pid's process tree with CPU
+- **No `-JobId` auto-binds the CURRENT job**: the newest running job whose `cwd` is the caller's, or the
+  single running one; with several candidates and no cwd match it prints the list and exits 2 (it never
+  guesses). The notice line `[auto] bound to job <id> …` says which one it took.
+- `-JobIds a,b [-All]` is one wait for a fan-out: it returns when the FIRST of them reaches a terminal
+  state, or when every one has with `-All`; no per-job stall probe in this mode.
+- **Every verdict appends a line to `<coord>/jobs/wake.jsonl`** (`wokeAfterMs` = how long after the
+  job's own end the verdict landed) — `sat-report.ps1` aggregates it, so a regression cannot return
+  unnoticed.
+- `-MaxMin` is capped at 30. STALLED prints the last 30 log lines, the pid's process tree with CPU
   seconds and working set, flags `Terminate batch job (Y/N)`, and shows `agentq status -All` when the
   log mentions a queue.
 - `jobs list` states: `running`, `suspect` (runtime > 2× expected, or log silent > 5 min), `done`,

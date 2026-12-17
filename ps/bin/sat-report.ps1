@@ -33,6 +33,11 @@
 
   4. AGENTQ QUEUE/LEASE SNAPSHOT. `agentq status`, first 25 lines, not parsed any further.
 
+    5. JOB WAIT WAKE LATENCY. Source: <CoordDir>\jobs\wake.jsonl, one line per wait-job verdict
+      (written by wait-job.ps1 since 2026-12-17): `wokeAfterMs` is how long after the job's own end
+      the verdict landed. The wait is event-driven, so this should sit in the hundreds of ms; a
+      creeping p90 is the regression signal for the polling bug it replaced (measured 14.2 s once).
+
   NUMBERS are printed as RAW INTEGERS (and dotted decimals) built with InvariantCulture. NEVER
   {0:N0}: in this ro-RO locale it renders 1044 as "1,044" and has already caused mis-reads.
 
@@ -235,6 +240,32 @@ if (Test-Path -LiteralPath $Aq) {
   if ($statusOut.Count -gt 25) { Emit ('... (' + (S ($statusOut.Count - 25)) + ' more lines truncated)') }
 } else {
   Emit ('(agentq.ps1 not found at ' + $Aq + ')')
+}
+
+# --- 5. wait-job wake latency -------------------------------------------------------------------
+Emit ''
+Emit '== JOB WAIT (wake latency, jobs/wake.jsonl)'
+$wakeFile = Join-Path (Join-Path $CoordDir 'jobs') 'wake.jsonl'
+Emit ("source: " + $wakeFile)
+if (Test-Path -LiteralPath $wakeFile) {
+  $lat = New-Object 'System.Collections.Generic.List[double]'
+  $nw = 0; $doneN = 0; $otherN = 0; $waited = 0.0
+  foreach ($line in [System.IO.File]::ReadLines($wakeFile)) {
+    if (-not $line.Trim()) { continue }
+    $nw++
+    if ($line -match '"verdict":"done"') { $doneN++ } elseif ($line -match '"verdict":"') { $otherN++ }
+    if ($line -match '"wokeAfterMs":\s*(\d+)') { [void]$lat.Add([double]$Matches[1]) }
+    if ($line -match '"waitedMs":\s*(\d+)') { $waited += [double]$Matches[1] / 1000.0 }
+  }
+  Emit ('verdicts=' + (S $nw) + ' done=' + (S $doneN) + ' other=' + (S $otherN) + ' waited-total-s=' + $waited.ToString('0.0', $inv))
+  if ($lat.Count -gt 0) {
+    $sl = @($lat | Sort-Object)
+    $slow = @($sl | Where-Object { $_ -gt 5000 }).Count
+    Emit ('wokeAfterMs p50=' + (F (Percentile $sl 50)) + ' p90=' + (F (Percentile $sl 90)) + ' max=' + (F $sl[-1]) + '  (job end -> verdict)')
+    Emit ('slow wakes (>5000 ms): ' + (S $slow))
+  } else { Emit '(no line carries wokeAfterMs yet)' }
+} else {
+  Emit '(no wake ledger yet - wait-job writes it on the next verdict)'
 }
 
 # --- optional markdown copy --------------------------------------------------------------------
