@@ -40,7 +40,9 @@ reports it on every run, so the hole is never silent. Drop the exception in the 
   detail continues on the following lines (a command's multi-line output pasted into the detail) is reported as
   ONE line - the continuation is glued onto it - because a `-RepoSuites` run deletes the per-suite logs and the
   report is then the only evidence that survives (2026-12-17: the ` blob=... expect=...` tail of a failing
-  check was unrecoverable).
+  check was unrecoverable). A suite's own TALLY line (`fail=0` and the like) is not a check result: the counts
+  require the token to be followed by whitespace, so a tally is neither counted in `pass=`/`fail=` nor reported
+  as a FAIL line.
 - `TIMEOUT after n min` under a suite that was stopped.
 - `SKIP <name> (<reason>)`. The reason is `-Skip`, `AGENTQ_TEST_SKIP` or `missing <file>`.
 - `TOTAL sec=<n> suites=<n> failed=<n> skipped=<n>`.

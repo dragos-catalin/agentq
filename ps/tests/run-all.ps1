@@ -610,12 +610,19 @@ function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [st
   # the failing values were unrecoverable. Glue the continuation onto the FAIL line: a check's detail can
   # only end at the next check result line (PASS/FAIL/ok), so nothing else can be swallowed and a `grep FAIL`
   # over the gate log now carries the values.
+  # 2026-12-17 (same day, second round): a check-result TOKEN must be followed by whitespace or end of
+  # line - the lookahead below excludes `=` and a word char. Without it the match was case-insensitive on
+  # the bare TOKEN, so a suite's own TALLY line (`fail=0`, the last line of several fixtures) was counted
+  # as a FAIL line: its summary read `fail=N+1` and the report printed a bogus `   fail=0` - and the glue
+  # above then carried every line after it. Same exclusion for the PASS count, so `pass=`/`fail=` are
+  # exact. A suite that prints ONLY a tally and no FAIL line still shows its tail (the `-not $fails.Count`
+  # branch below) and its exit code is untouched.
   $fails = @()
   for ($i = 0; $i -lt $Lines.Count; $i++) {
-    if ("$($Lines[$i])" -notmatch '^\s*(FAIL)\b') { continue }
+    if ("$($Lines[$i])" -notmatch '^\s*FAIL(?![\w=])') { continue }
     $block = "$($Lines[$i])".TrimEnd()
     for ($j = $i + 1; $j -lt $Lines.Count; $j++) {
-      if ("$($Lines[$j])" -match '^\s*(PASS|FAIL|ok)\b') { break }
+      if ("$($Lines[$j])" -match '^\s*(?:PASS|FAIL|ok)(?![\w=])') { break }
       if ("$($Lines[$j])".Trim()) { $block += ' | ' + "$($Lines[$j])".Trim() }
     }
     $fails += $block
@@ -643,7 +650,7 @@ function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [st
   # t0/t1 go AFTER every field scripts and humans parse, like the pool note: a window that stands alone in
   # the run is that suite's own cost even under -Parallel (see Start-Suite).
   $span = if ($T0 -and $T1) { " t0=$T0 t1=$T1" } else { '' }
-  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $span, $costNote)
+  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(?:PASS|ok)(?![\w=])' }).Count, $fails.Count, $Sec, $span, $costNote)
   $fails | ForEach-Object { Write-Host "   $_" }
   if ($TimedOut) { Write-Host "   TIMEOUT after $TimeoutMin min" }
   $failed = [bool]($Code -or $TimedOut)

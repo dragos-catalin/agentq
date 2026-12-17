@@ -20,6 +20,15 @@ Public repository: no secrets, no private repo names, no machine-specific paths 
    installed copy already has keep their local value, so a local override is legitimate, not drift. It
    **skips** the suite only when `ps/` is byte-identical to the tree that passed a full green run, and it
    prints both hashes: nothing is skipped silently.
+   **Shared clone with a sibling mid-edit?** A full install copies the WORKING TREE, so another agent's
+   uncommitted `ps/**` edits would ride into the live copy. To install YOUR change alone, copy the LANDED
+   bytes of exactly the files the map carries (`tests\<f>.ps1` → `bin\<f>.ps1`; the runner `run-all.ps1`
+   is never installed, and `~/.copilot/bin` is not a trust surface):
+   `cmd /c "git -C <clone> show origin/main:ps/tests/<f>.ps1 > %USERPROFILE%\.copilot\bin\<f>.ps1"`,
+   then verify each with `git -C <clone> hash-object -- %USERPROFILE%\.copilot\bin\<f>.ps1` against
+   `git -C <clone> rev-parse origin/main:ps/tests/<f>.ps1` (equal blob hashes) and run the suites from
+   `~/.copilot/bin` once — they exercise the installed engine. A full install still belongs to whoever
+   first has a clean tree; `install.ps1 -Check` names the remaining drift.
 3. **Tests:** `pwsh -NoProfile -File ps\tests\run-all.ps1 [-Only name] [-Skip name:reason] [-Parallel n]
 [-List] [-LastGreen]`. A full green run writes `.copilot-tmp\last-green.json` (the hash of every file
    under `ps/`). **A `ps/**` write while a run is in flight voids the record** — the run prints

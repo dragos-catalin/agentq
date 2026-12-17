@@ -193,6 +193,26 @@ $block += ' | ' + "$($Lines[$j])".Trim()
     $mfail = @($mout | Where-Object { $_ -match '^\s*FAIL 5\b' })
     Check 'MUTATION: without the glue the values are GONE (so the check above is not vacuous)' ($mfail.Count -eq 1 -and $mfail[0] -notmatch 'blob=3c1f9e2a') "$($mfail -join ' // ')"
   }
+  # A suite's own TALLY line is not a check result (2026-12-17, second round): `fail=7` below is what a
+  # fixture prints as its last line, and the case-insensitive token filter used to count it - a green suite
+  # reported `fail=1` and the report displayed a bogus `   fail=0` line, which the glue above then extended
+  # with whatever followed. One fixture pins the exact counts (2 PASS, 1 FAIL) and the exclusion; the
+  # mutation re-widens the pattern to the bare `\b` and both counts must inflate.
+  $fx2 = @('PASS 1 x', 'PASS 2 z', 'FAIL 3 y - detail', 'fail=7', 'pass=9', 'note: tail')
+  $out2 = Invoke-ReportFn $fnText $fx2
+  $sum2 = @($out2 | Where-Object { $_ -match '^publish\s+exit=' })
+  $fl2 = @($out2 | Where-Object { $_ -match '^\s*FAIL' })
+  Check 'a tally line is NOT counted: the summary reads pass=2 fail=1' ($sum2.Count -eq 1 -and $sum2[0] -match 'pass=2\b' -and $sum2[0] -match 'fail=1\b') "$($sum2 -join ' // ')"
+  Check '...and no FAIL line is displayed for it (only the real one)' ($fl2.Count -eq 1 -and $fl2[0] -match '^\s*FAIL 3 y') "$($fl2 -join ' // ')"
+  $mutText2 = $fnText.Replace('(?![\w=])', '\b')
+  $applied2 = $mutText2 -cne $fnText
+  Check 'the token guard under mutation is present in the delivered Report-Suite' $applied2 'guard (?![\w=]) not found - update this probe'
+  if ($applied2) {
+    $mout2 = Invoke-ReportFn $mutText2 $fx2
+    $msum2 = @($mout2 | Where-Object { $_ -match '^publish\s+exit=' })
+    $mfl2 = @($mout2 | Where-Object { $_ -match '^\s*FAIL' })
+    Check 'MUTATION: without the guard the tally inflates the counts (fail=2, a second FAIL line)' ($msum2.Count -eq 1 -and $msum2[0] -match 'fail=2\b' -and $mfl2.Count -eq 2) "$($msum2 -join ' // ') :: $($mfl2 -join ' // ')"
+  }
 }
 
 Write-Host "fail=$fail"
