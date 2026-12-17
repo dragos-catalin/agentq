@@ -56,6 +56,12 @@ $suites = [ordered]@{
   # (or improved) shape is NOT. It deliberately asserts that `depth` alone is never a finding, because a
   # depth-based gate would fail on the land it just queued itself.
   'profiler regression' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-profile.ps1'))
+  # 2026-12-16: the two land guards that shipped today must run IN THE GATE, not only when someone remembers
+  # to start them by hand - an unpinned guard is one refactor away from being decorative. Covers the
+  # anti-revert detector (`Test-LandRevert`: a land may not undo lines main gained after the topic forked)
+  # and the slow-gate threshold (`Test-GateSlow`, the owner's "a gate over 15 min must be visible from the
+  # machinery" ask). Hermetic: a temp fixture repo, no machine state, ~6 s.
+  'land revert guard'   = @('-File', (Join-Path $PSScriptRoot 'test-land-revert-guard.ps1'))
   'agentq v2'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-v2.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-30 (priority classes): the class layer over the already non-FIFO rank (ADR 0002). The class
   # offsets live in bin\agentq-v2.ps1, so the suite drives the LIVE agentq.ps1. Registered here AND in
@@ -74,12 +80,26 @@ $suites = [ordered]@{
   'release slot exclusive' = @('-File', (Join-Path $PSScriptRoot 'test-release-slot-exclusive.ps1'), '-Bin', $bin, '-Hooks', $hooks)
   'repo-migrate'   = @('-File', (Join-Path $PSScriptRoot 'test-repo-migrate.ps1'), '-Tool', (Join-Path $bin 'repo-migrate.ps1'))
   'guard'          = @('-File', (Join-Path $PSScriptRoot 'test-guard-v2.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'console flash catcher' = @('-File', (Join-Path $PSScriptRoot 'test-console-flash-catcher.ps1'))
+  # 2026-12-16 night: the Start-Process side of the console-flash class. The task-action lint ('task
+  # actions hidden') already guards scheduled tasks; this one lints every ps/*.ps1 for a bare
+  # Start-Process of a console host, which ShellExecute turns into a NEW VISIBLE window even from a
+  # hidden parent. Registered here, in gateSuites.agentq and in the install map in one slice.
+  'start process hidden' = @('-File', (Join-Path $PSScriptRoot 'test-start-process-hidden.ps1'))
   'jobs'           = @('-File', (Join-Path $PSScriptRoot 'test-jobs.ps1'), '-Bin', $bin, '-Hooks', $hooks)
+  # 2026-12-17: "jobs finished recently" - the one-line notice `agentq since`/`status` print for a job
+  # that ended while the agent was not looking (lib: Get-JobsFinishedRecently; read-only by design).
+  # (temp AGENTQ_HOME, no machine state); registered here AND in the install map in the same slice
+  # because 'install wiring' pins the two lists together.
+  'jobs since'     = @('-File', (Join-Path $PSScriptRoot 'test-jobs-since.ps1'))
     # 2026-11-25: both prewarm suites were runnable by hand and by NOTHING else - they were in neither this
     # table nor the install map, so no gate ever executed them and a regression in the wake path would have
     # shipped green. Registered here and in install.ps1 in the same slice (the wiring guard pins the two).
     'prewarm verb'   = @('-File', (Join-Path $PSScriptRoot 'test-agentq-prewarm-verb.ps1'))
     'prewarm cloud'  = @('-File', (Join-Path $PSScriptRoot 'test-prewarm-cloud.ps1'))
+      # 2026-12-17: cloud lane elasticity (autoscaler decision helpers + wiring) and the devcloud ssh wrapper.
+      'cloud autoscale' = @('-File', (Join-Path $PSScriptRoot 'test-devcloud-autoscale.ps1'))
+      'dev ssh'        = @('-File', (Join-Path $PSScriptRoot 'test-dev-ssh.ps1'))
   'cloud place'    = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud.ps1'), '-Aq', (Join-Path $stage 'agentq.ps1'))
     # 2026-11-25: a cloud run's log lived only in the job bucket and a terminal buffer, so a gate result was
     # an assertion rather than evidence. Every run now leaves runs/<jobid>.log plus ONE idempotent row in
@@ -559,26 +579,53 @@ function Invoke-Logged([string]$Exe, [string[]]$Argv, [string]$Log, [int]$Timeou
 }
 # start a suite without waiting for it (the -Parallel pool) and finish/report it later
 function Start-Suite([string]$Name, [string[]]$Argv, [string]$Log) {
-  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); TimeoutSec = ($TimeoutMin * 60); TimedOut = $false
+  # T0/T1 are ABSOLUTE clock stamps (HH:mm:ss), added 2026-12-16 because `sec=` alone cannot be trusted
+  # under -Parallel: every suite in a wave starts together, so three of them can print the same wall-clock
+  # number (measured: `install drift`, `shared janitor` and `gate suites exist` all printed sec=334 in one
+  # run) and a reader then attributes the pool's drain time to each of them. With the two stamps the
+  # OVERLAP is visible: a suite whose [t0,t1] stands alone is its own cost, and one that shares its window
+  # with three others is contention. That is what makes a parallel run usable as a per-suite profile
+  # without paying for a serial re-run.
+  [pscustomobject]@{ Name = $Name; Log = $Log; Sw = [Diagnostics.Stopwatch]::StartNew(); T0 = (Get-Date).ToString('HH:mm:ss'); TimeoutSec = (Get-SuiteTimeoutSec $Name); TimedOut = $false
     Proc = (Start-Logged $pwshExe $Argv $Log) }
 }
 function Complete-Suite($Job) {
   $r = Wait-Logged $Job.Proc $Job.TimeoutSec
   [pscustomobject]@{ Name = $Job.Name; Log = $Job.Log; Sec = [int][math]::Round($Job.Sw.Elapsed.TotalSeconds)
+    T0 = "$($Job.T0)"; T1 = (Get-Date).ToString('HH:mm:ss')
     Code = $r.Code; TimedOut = ($r.TimedOut -or $Job.TimedOut) }
 }
 # one result line per suite (+ FAIL lines, + the tail of the log when a suite died without a FAIL line)
-function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath) {
+function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath, [string]$T0 = '', [string]$T1 = '') {
+  # A process that never INITIALISED is not a verdict about the code (see the RETRY block at the end of the
+  # run): 0xC0000142 STATUS_DLL_INIT_FAILED / 0xC0000140 is what the box returns when it cannot create the
+  # process at all. Remember the name so the suite can be re-run serially after the pool drains.
+  if ($Code -in @(-1073741502, 3221225794, -1073741504, 3221225792)) { $script:initFailSig[$Name] = $Code }
   $fails = @($Lines | Where-Object { $_ -match '^\s*(FAIL)\b' })
+  # A WORKER that died is not a verdict either. A suite may shard itself into worker processes (guard format
+  # runs one worker per group) and then reports `FAIL group <name> exited non-zero` with no output from the
+  # worker at all - measured 2026-12-17: 4 checks of the `post` group red in the pooled gate while the same
+  # suite is 61/61 checks green alone, and the orchestrator's own retry had already crashed once. Record it
+  # like the init-fail signature: one serial re-run after the pool drains, and only a GREEN retry replaces
+  # the verdict.
+  if (@($fails | Where-Object { $_ -match 'FAIL group \S* ?exited non-zero' }).Count) { $script:initFailSig[$Name] = 'group-crash' }
+  # A suite KILLED at its per-suite cap is not a verdict either. Measured 2026-12-17 in one land gate
+  # beside ~620 processes: SEVEN suites hit `TIMEOUT after 25 min` at once (publish 1794 s, post-land hook
+  # 1585 s, …) while the same suites pass alone in seconds to minutes - the cap was measuring the box. The
+  # retry block below re-runs it ONCE, serially, with a larger cap; a genuinely wedged suite stays red.
+  if ($TimedOut) { $script:initFailSig[$Name] = 'cap-killed' }
   # Under -Parallel > 1 this `sec` is WALL-CLOCK under contention, not this suite's cost: every suite
   # competes for the box, so the number is shared with the suites running beside it. Say it on the line
   # so nobody reads a pooled number as a per-suite cost again (2026-11-27: a pooled sec=47 printed on
   # three unrelated suites - identical, because it was the run total - was read as each suite's own 47 s
-  # and a 30 s delay was attributed to the wrong code). The suffix is appended AFTER the fields scripts
+  # and a 30 s delay was attributed to the wrong code). Both suffixes are appended AFTER the fields scripts
   # and humans parse (`exit=`, `pass=`, `fail=`, `sec=`) so the format stays parseable; a solo run
-  # (-Parallel 1) leaves $usePool false and prints the bare line exactly as before.
+  # (-Parallel 1) leaves $usePool false, so it only gains the t0/t1 window and drops this note.
   $costNote = if ($usePool) { " (pooled: wall-clock under contention; -Only '$Name' for its own cost)" } else { '' }
-  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $costNote)
+  # t0/t1 go AFTER every field scripts and humans parse, like the pool note: a window that stands alone in
+  # the run is that suite's own cost even under -Parallel (see Start-Suite).
+  $span = if ($T0 -and $T1) { " t0=$T0 t1=$T1" } else { '' }
+  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $span, $costNote)
   $fails | ForEach-Object { Write-Host "   $_" }
   if ($TimedOut) { Write-Host "   TIMEOUT after $TimeoutMin min" }
   $failed = [bool]($Code -or $TimedOut)
@@ -613,7 +660,7 @@ if ($useProc) {
 $prevNoAdmission = $env:AGENTQ_NO_ADMISSION
 $env:AGENTQ_NO_ADMISSION = '1'
 
-$bad = @(); $ran = 0; $skipped = 0
+$bad = @(); $ran = 0; $skipped = 0; $initFailSig = @{}; $retried = 0
 $total = [Diagnostics.Stopwatch]::StartNew()
 # Hash BEFORE the suites: a run that is edited mid-flight must not record the tree it did not test
 # (2026-11-20: a 35-min full run was edited while it ran; without this the record would have claimed
@@ -656,6 +703,21 @@ function Get-SuiteArgv($a) {
   if ($a[0] -eq '-Command') { @('-NoProfile', '-OutputFormat', 'Text', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(($a[1..($a.Count - 1)] -join ' ')))) } else { @('-NoProfile') + $a }
 }
 function Get-SuiteLog([string]$k) { Join-Path $logRoot (($k -replace '[^A-Za-z0-9._-]+', '-') + '.log') }
+# PER-SUITE CAP (2026-12-16). `-TimeoutMin` exists to bound a WEDGED suite, not a heavy one, and one suite
+# legitimately runs OTHER gates: `land pregate` drives real pre-gate/land fixtures (its own cost when alone is
+# ~300 s, measured green at 45/0). Under a 72-suite pooled gate it took 1802 s and the 25-min cap marked the
+# WHOLE run red (measured in aq33: TOTAL sec=3718, failed=1, `FAILED: land pregate`, TIMEOUT after 25 min,
+# pass=57 fail=0 - not one assertion had failed). A cap that kills a suite that is merely slow turns the box's
+# load into a verdict about the topic, so this one gets double; everything else keeps the default.
+function Get-SuiteTimeoutSec([string]$k) {
+  # 3x, not 2x (2026-12-17): the doubled cap was still short. Measured alone on a saturated box (this
+  # session's own 6 lands + 4 pools beside ~600 processes): sec=3640 against a 3000 s cap at -TimeoutMin
+  # 25, reported as `exit=1 pass=47 fail=0` - killed, never judged, and a killed suite is marked FAILED,
+  # which then reads as a red topic. The cost is the BOX (its own cost alone on a quiet machine is ~300 s),
+  # so the cap has to be generous enough that only a genuine wedge hits it.
+  if ($k -eq 'land pregate') { return ([int]$TimeoutMin * 60) * 3 }
+  return ([int]$TimeoutMin * 60)
+}
 # finish one pooled suite: wait (or kill on timeout), print, and answer whether it failed
 function Finish-Suite($j) {
   $expired = $j.TimeoutSec -gt 0 -and $j.Sw.Elapsed.TotalSeconds -gt $j.TimeoutSec
@@ -666,7 +728,7 @@ function Finish-Suite($j) {
   }
   $r = Complete-Suite $j
   $script:ran++
-  [bool](Report-Suite $r.Name $r.Code $r.TimedOut $r.Sec @(Read-LogLines $r.Log) $r.Log)
+  [bool](Report-Suite $r.Name $r.Code $r.TimedOut $r.Sec @(Read-LogLines $r.Log) $r.Log $r.T0 $r.T1)
 }
 function Drain-Pool {
   foreach ($j in @($running)) {
@@ -703,11 +765,11 @@ foreach ($k in $selected) {
   # barrier was misread as a `-Parallel 8` hang). A solo run (-Parallel 1) sets $barrier false and is unchanged.
   $barrier = $usePool -and ($serialOnly -contains $k)
   if ($barrier) { Write-Host "BARRIER $k (serial-only: no suite starts until it finishes)" }
-  $sw = [Diagnostics.Stopwatch]::StartNew(); $code = 0; $timedOut = $false; $log = $null
+  $sw = [Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToString('HH:mm:ss'); $code = 0; $timedOut = $false; $log = $null
   if ($useProc) {
     $log = Get-SuiteLog $k
     try {
-      $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log ($TimeoutMin * 60)
+      $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log (Get-SuiteTimeoutSec $k)
       $code = $r.Code; $timedOut = $r.TimedOut; $out = @(Read-LogLines $log)
     } catch { $code = 1; $out = @("FAIL run-all could not start the suite: $($_.Exception.Message)") }
   } else {
@@ -715,14 +777,46 @@ foreach ($k in $selected) {
     $code = $LASTEXITCODE
   }
   $ran++
-  if (Report-Suite $k $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log) { $bad += $k }
+  if (Report-Suite $k $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log $t0 (Get-Date).ToString('HH:mm:ss')) { $bad += $k }
   if ($barrier) { Write-Host "BARRIER $k done (pool resumes)" }
 }
 if ($running.Count) { Drain-Pool }
+  # RETRY (2026-12-16) - one bounded, serial re-run for suites whose PROCESS never initialised.
+  # MEASURED in a real land gate (aq28): with the box at 48/48 task slots, 31 of 71 suites exited
+  # -1073741502 (0xC0000142, STATUS_DLL_INIT_FAILED) at the SAME second, and the gate log carried
+  # `The Win32 internal error "No process is on the other end of the pipe." 0xE9 occurred while setting the
+  # console window title` - a resource storm, not a code failure. The run charged every one of those suites
+  # to the topic, the gate went red with `failed=31`, and the land died with it. A suite that could not START
+  # says nothing about what it tests, so each such suite is re-run ONCE, here, where the pool has drained and
+  # nothing else competes; a green retry REPLACES the red. Only this exact signature retries: a suite that
+  # really failed keeps its red, and a retry that fails again keeps it too (reported as `<name> (retry)`).
+  $initFails = @($bad | Where-Object { $initFailSig.ContainsKey($_) } | Select-Object -Unique)
+  foreach ($k in $initFails) {
+    $a = $suites[$k]
+    $log = Get-SuiteLog $k
+    Write-Host "RETRY $k (infra signature: $($initFailSig[$k]); the pool is drained now - a crashed process/worker is not a verdict)"
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $t0 = (Get-Date).ToString('HH:mm:ss'); $code = 1; $timedOut = $false; $out = @()
+    if ($useProc) {
+      # A cap-killed suite gets 3x on the retry: re-running it under the same cap would merely kill it again
+      # (the box is the variable, and the pool is drained by now, so 3x is a ceiling it cannot reach).
+      $retryCap = if ("$($initFailSig[$k])" -eq 'cap-killed') { (Get-SuiteTimeoutSec $k) * 3 } else { Get-SuiteTimeoutSec $k }
+      try { $r = Invoke-Logged $pwshExe (Get-SuiteArgv $a) $log $retryCap; $code = $r.Code; $timedOut = $r.TimedOut; $out = @(Read-LogLines $log) }
+      catch { $code = 1; $out = @("FAIL run-all could not start the suite (retry): $($_.Exception.Message)") }
+    } else {
+      $out = @(& pwsh -NoProfile @a 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE
+    }
+    $retried++
+    $stillBad = Report-Suite "$k (retry)" $code $timedOut ([int][math]::Round($sw.Elapsed.TotalSeconds)) $out $log $t0 (Get-Date).ToString('HH:mm:ss')
+    if (-not $stillBad) { $bad = @($bad | Where-Object { $_ -ne $k }); Write-Host "   recovered: $k started on the retry - the first verdict was the box, not the code" }
+  }
   # Platform-aware: `cmd /c rmdir` is meaningless on Linux, where it also SPAMMED an error per run.
   Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue
 if ($null -ne $prevNoAdmission) { $env:AGENTQ_NO_ADMISSION = $prevNoAdmission } else { Remove-Item Env:AGENTQ_NO_ADMISSION -ErrorAction SilentlyContinue }
 Write-Host ("TOTAL sec={0} suites={1} failed={2} skipped={3}" -f [int][math]::Round($total.Elapsed.TotalSeconds), $ran, $bad.Count, $skipped)
+if ($retried) {
+  $recovered = @($initFails | Where-Object { $_ -notin $bad }).Count
+  Write-Host "RETRIED $retried suite(s) hit an infra signature (process init / crashed worker) and were re-run serially: $recovered recovered (the box, not the code), $($retried - $recovered) still red"
+}
 if ($bad) { Write-Host "FAILED: $($bad -join ', ')"; exit 1 }
 # -Only/-Skip (or missing files) can leave nothing to run: that is not a pass
 if (-not $ran) { Write-Host 'NO SUITES RAN'; exit 1 }
