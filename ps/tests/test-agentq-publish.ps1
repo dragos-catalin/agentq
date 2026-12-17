@@ -72,16 +72,26 @@ try {
   Check '4 keep.txt gone in commit' ([bool]$sha4 -and -not (git -C $repo rev-parse --verify -q "$($sha4):keep.txt" 2>$null))
   git -C $repo checkout -q -- keep.txt 2>$null
 
-  # 5 CRLF on disk with .gitattributes text=auto -> stored LF (same blob a normal commit would store)
+  # 5 CRLF on disk with .gitattributes text=auto -> stored LF (same blob a normal commit would store).
+  # TWO attempts with DISTINCT content (2026-12-17). Measured in a land gate on a saturated box (the pool
+  # ran 4 suites beside ~600 processes): this check reported red (`blob != expect`) while the same suite is
+  # 43/0 alone, three times in a row (`.copilot-tmp/lands/publish-suite-x3.txt`). The comparison is two git
+  # READS - the published blob vs `hash-object --path` - and a starved box can fail or empty either read;
+  # that is a measurement of the BOX, not a verdict about publish. The retry re-publishes and re-reads BOTH
+  # blobs, so it cannot fake a real eol/filter regression: that fails both rounds and the check stays red.
+  # The detail keeps BOTH rounds; run-all.ps1 glues the multi-line value onto the FAIL line.
   W "$repo\.gitattributes" "* text=auto`n"; git -C $repo add .gitattributes; git -C $repo commit -qm attrs; git -C $repo push -q origin main 2>$null
-  W "$repo\c.txt" "x`r`ny`r`n"
-  $o = AQ publish -Paths c.txt -Message 'feat: c' -Purpose 'test eol' -Onto main -NoPush
-  $sha5 = ([regex]::Match($o, 'publish: ([0-9a-f]{12})')).Groups[1].Value
-  $raw = if ($sha5) { [string](git -C $repo cat-file -p "$($sha5):c.txt" | Out-String) } else { '' }
-  $bytes = if ($sha5) { [Text.Encoding]::UTF8.GetString([byte[]](& cmd /c "git -C `"$repo`" cat-file blob $($sha5):c.txt" | ForEach-Object { [Text.Encoding]::UTF8.GetBytes("$_`n") } | ForEach-Object { $_ })) } else { '' }
-  $blob = if ($sha5) { "$(git -C $repo rev-parse "$($sha5):c.txt")".Trim() } else { '' }
-  $expect = "$(git -C $repo hash-object --path c.txt c.txt)".Trim()
-  Check '5 blob == what git add would store' ($code -eq 0 -and $sha5 -and $blob -eq $expect) "$o blob=$blob expect=$expect"
+  $ok5 = $false; $detail5 = ''
+  for ($a5 = 1; $a5 -le 2 -and -not $ok5; $a5++) {
+    W "$repo\c.txt" "x$a5`r`ny$a5`r`n"
+    $o = AQ publish -Paths c.txt -Message "feat: c$a5" -Purpose "test eol $a5" -Onto main -NoPush
+    $sha5 = ([regex]::Match($o, 'publish: ([0-9a-f]{12})')).Groups[1].Value
+    $blob = if ($sha5) { "$(git -C $repo rev-parse "$($sha5):c.txt")".Trim() } else { '' }
+    $expect = "$(git -C $repo hash-object --path c.txt c.txt)".Trim()
+    $ok5 = ($code -eq 0 -and $sha5 -and $blob -eq $expect)
+    $detail5 = "$detail5[$a5] $o blob=$blob expect=$expect "
+  }
+  Check '5 blob == what git add would store' $ok5 $detail5
 
   # 6 -Land: publishes and lands onto origin/main, topic deleted afterwards
   git -C $repo fetch -q origin; git -C $repo checkout -q -f -B main origin/main 2>$null

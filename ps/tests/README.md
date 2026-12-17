@@ -36,7 +36,11 @@ reports it on every run, so the hole is never silent. Drop the exception in the 
 
 ## Output
 
-- One line per suite: `<name> exit=<code> pass=<n> fail=<n> sec=<n>`, then its `FAIL` lines.
+- One line per suite: `<name> exit=<code> pass=<n> fail=<n> sec=<n>`, then its `FAIL` lines. A `FAIL` whose
+  detail continues on the following lines (a command's multi-line output pasted into the detail) is reported as
+  ONE line - the continuation is glued onto it - because a `-RepoSuites` run deletes the per-suite logs and the
+  report is then the only evidence that survives (2026-12-17: the ` blob=... expect=...` tail of a failing
+  check was unrecoverable).
 - `TIMEOUT after n min` under a suite that was stopped.
 - `SKIP <name> (<reason>)`. The reason is `-Skip`, `AGENTQ_TEST_SKIP` or `missing <file>`.
 - `TOTAL sec=<n> suites=<n> failed=<n> skipped=<n>`.
@@ -57,6 +61,9 @@ Exit code: 0 when every suite passed, 1 when a suite failed or no suite ran, 2 f
   file directly on a busy machine.
 - A suite waits for a state, not for a number of seconds. A helper process that must outlive a check runs until a
   stop file exists; a fixed sleep ends too early on a slow machine.
+- A TIMING assertion measures the box as much as the code, so one red sample is not a verdict: retry before
+  failing (re-run the measurement with distinct input, or take the best of a few samples spaced over time) and keep
+  the rounds and the values in the check's detail. A real regression fails every round; a stall clears.
 
 ## What the suites need
 

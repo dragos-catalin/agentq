@@ -6,6 +6,15 @@
   cannot run (2026-11-28: `test-git-net-timeout.ps1` sat in the table while the pool list drifted; the
   reverse drift, a list name with no file behind it, had no check at all before this suite).
 
+  Since 2026-12-17 it also guards the OTHER way the gate can lie about what it checked: the report. For a
+  `-RepoSuites` run the gate log is the only durable evidence (the per-suite logs live in a stage dir the
+  runner deletes), and a `FAIL <name> <detail>` whose detail itself contains newlines lost everything but
+  its first line - measured in a land gate: `FAIL 5 blob == what git add would store <sha> ... (1 file(s))`
+  was reported while the ` blob=... expect=...` tail that NAMES the mismatch was dropped, unrecoverably.
+  The section below drives the REAL Report-Suite (extracted from run-all.ps1 by text, fail-closed) on a
+  fixture, with a mutation arm that neutralises the glue and must LOSE the values - so the assertion
+  cannot be vacuous.
+
     test-gate-suites-exist.ps1                      # exit 1 on any dead name
     test-gate-suites-exist.ps1 -Config <path> -RunAll <path>
 
@@ -129,6 +138,62 @@ try {
   $mutDead = @($mut | Where-Object { -not $_.Ok })
   Check 'MUTATION: one bogus name in the list is DETECTED (exactly one finding)' ($mutDead.Count -eq 1 -and "$($mutDead[0].Name)" -eq '__bogus_dead_gate__') "findings=$($mutDead.Count): $(@($mutDead | ForEach-Object { $_.Name }) -join ', ')"
 } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+
+# --- the REPORT keeps a multi-line FAIL detail on ONE line (2026-12-17) ------------------------------
+# The runner's own report is evidence only if the VALUES survive it. A suite's `Check` prints
+# `FAIL <name> <detail>` with the detail built from a command's output (`"$o blob=$b expect=$e"`), so the
+# detail continues on the following lines; the old line filter kept the first line and dropped the rest,
+# and the stage-dir logs are deleted at the end of the run - so the two hashes a failing check compares
+# could not be recovered from anywhere. This drives the REAL Report-Suite (text-extracted, fail-closed)
+# and a mutation arm proves the assertion bites.
+function Get-ReportSuiteText([string]$RunAllPath) {
+  $text = Get-Content -LiteralPath $RunAllPath -Raw
+  $m = [regex]::Match($text, '(?ms)^function Report-Suite\(.*?(?=^function Read-LogLines)')
+  if (-not $m.Success) { return $null }
+  $m.Value
+}
+function Invoke-ReportFn([string]$FnText, [string[]]$Lines) {
+  # The extracted function reads a handful of runner globals; Write-Host goes to the information stream,
+  # so 6>&1 is what makes the report capturable.
+  $pre = @'
+$script:initFailSig = @{}
+$usePool = $false
+$useProc = $false
+$LogDir = $null
+$TimeoutMin = 0
+'@
+  $sb = [scriptblock]::Create($pre + "`n" + $FnText + "`nReport-Suite 'publish' 1 `$false 12 `$Lines '<log>' 't0' 't1'")
+  @(& $sb 6>&1 | ForEach-Object { "$_" })
+}
+$fnText = Get-ReportSuiteText $RunAll
+Check 'the Report-Suite function is extractable from run-all.ps1' ([bool]$fnText) 'function Report-Suite ... not found'
+if ($fnText) {
+  $fx = @(
+    'PASS 4 keep.txt gone in commit',
+    'FAIL 5 blob == what git add would store publish: fba4c505a7e0 on origin/main @ 7547a6e5d158 (1 file(s))',
+    ' blob=3c1f9e2a expect=9ab77c01',
+    'PASS 6 landed'
+  )
+  $out = Invoke-ReportFn $fnText $fx
+  $failLine = @($out | Where-Object { $_ -match '^\s*FAIL 5\b' })
+  $summary = @($out | Where-Object { $_ -match '^publish\s+exit=' })
+  Check 'the report prints exactly ONE line for the FAIL' ($failLine.Count -eq 1) "lines=$($failLine.Count)"
+  Check '...and that line carries the detail VALUES (blob= / expect=) from the continuation' ($failLine.Count -eq 1 -and $failLine[0] -match 'blob=3c1f9e2a' -and $failLine[0] -match 'expect=9ab77c01') "$($failLine -join ' // ')"
+  Check '...while the fail COUNT stays the number of FAIL lines (1), not of glued lines' ($summary.Count -eq 1 -and $summary[0] -match 'fail=1\b') "$($summary -join ' // ')"
+  # MUTATION: drop the glue (keep the loop) - the values must then be LOST, i.e. the checks above would
+  # go red. Fail closed if the glue line cannot be found, so a refactor forces this probe to be updated.
+  $needle = @'
+$block += ' | ' + "$($Lines[$j])".Trim()
+'@.Trim()
+  $mutText = $fnText.Replace($needle, '$null = "$($Lines[$j])"')
+  $applied = $mutText -cne $fnText
+  Check 'the glue line under mutation is present in the delivered Report-Suite' $applied 'glue not found - update this probe to the new shape'
+  if ($applied) {
+    $mout = Invoke-ReportFn $mutText $fx
+    $mfail = @($mout | Where-Object { $_ -match '^\s*FAIL 5\b' })
+    Check 'MUTATION: without the glue the values are GONE (so the check above is not vacuous)' ($mfail.Count -eq 1 -and $mfail[0] -notmatch 'blob=3c1f9e2a') "$($mfail -join ' // ')"
+  }
+}
 
 Write-Host "fail=$fail"
 if ($fail) { exit 1 }

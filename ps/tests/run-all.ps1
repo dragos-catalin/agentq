@@ -601,7 +601,25 @@ function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [st
   # run): 0xC0000142 STATUS_DLL_INIT_FAILED / 0xC0000140 is what the box returns when it cannot create the
   # process at all. Remember the name so the suite can be re-run serially after the pool drains.
   if ($Code -in @(-1073741502, 3221225794, -1073741504, 3221225792)) { $script:initFailSig[$Name] = $Code }
-  $fails = @($Lines | Where-Object { $_ -match '^\s*(FAIL)\b' })
+  # 2026-12-17: a `FAIL <name> <detail>` whose DETAIL contains newlines (the usual shape: a command's
+  # multi-line output pasted into the detail) continues on the FOLLOWING lines, and the plain line filter
+  # kept only the first one. Measured in a land gate: the report showed
+  # `FAIL 5 blob == what git add would store publish: fba4c505a7e0 ... (1 file(s))` and dropped the next
+  # line, which carried the ` blob=... expect=...` tail that NAMES the two hashes the check compares - and
+  # the per-suite log that still had it is deleted with the stage dir at the end of a `-RepoSuites` run, so
+  # the failing values were unrecoverable. Glue the continuation onto the FAIL line: a check's detail can
+  # only end at the next check result line (PASS/FAIL/ok), so nothing else can be swallowed and a `grep FAIL`
+  # over the gate log now carries the values.
+  $fails = @()
+  for ($i = 0; $i -lt $Lines.Count; $i++) {
+    if ("$($Lines[$i])" -notmatch '^\s*(FAIL)\b') { continue }
+    $block = "$($Lines[$i])".TrimEnd()
+    for ($j = $i + 1; $j -lt $Lines.Count; $j++) {
+      if ("$($Lines[$j])" -match '^\s*(PASS|FAIL|ok)\b') { break }
+      if ("$($Lines[$j])".Trim()) { $block += ' | ' + "$($Lines[$j])".Trim() }
+    }
+    $fails += $block
+  }
   # A WORKER that died is not a verdict either. A suite may shard itself into worker processes (guard format
   # runs one worker per group) and then reports `FAIL group <name> exited non-zero` with no output from the
   # worker at all - measured 2026-12-17: 4 checks of the `post` group red in the pooled gate while the same
