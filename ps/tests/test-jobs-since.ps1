@@ -70,6 +70,16 @@ function Get-Snap([string]$root) {
       $_.FullName.Substring($root.Length) + '|' + $bits + '|' + $_.LastWriteTimeUtc.Ticks
     })
 }
+# Content-only projection of the same tree: path|dir, or path|hash:size - NO timestamps. The mtime tick is
+# the one volatile component under a concurrent fleet (measured 2026-12-17: the printing arm below failed
+# 2 of ~6 pooled runs on timestamp-only drift while no content ever changed), and "the notice writes
+# nothing" is a claim about content, size and presence - a timestamp someone else touched is not a write.
+function Get-SnapHard([string]$root) {
+  @(Get-ChildItem -LiteralPath $root -Recurse -Force | Sort-Object FullName | ForEach-Object {
+      $bits = if ($_.PSIsContainer) { 'dir' } else { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash + ':' + $_.Length }
+      $_.FullName.Substring($root.Length) + '|' + $bits
+    })
+}
 # WARNING: never name a helper after a PowerShell ALIAS (`Diff` == `diff` == Compare-Object):
 # the alias wins and the helper is never called (measured 2026-12-17).
 # WARNING: a function that emits `@()` on an empty result hands the caller $NULL (the pipeline
@@ -146,12 +156,17 @@ Get-ChildItem -LiteralPath $jobsDir -Filter 'js-t*.json' | Remove-Item -Force
 # --- 5. READ-ONLY, measured on the PRINTING path: the whole coord root is byte-identical -------------
 # A no-write claim about a silent call is vacuous; with js-j2/js-j3/js-j6 fresh, the notice below
 # prints rows - and must still touch nothing.
+$beforeH = @(Get-SnapHard $coord)
 $before = @(Get-Snap $coord)
 $rowsOut = @(Write-JobsFinishedNotice 45 5)
 $null = @(Get-JobsFinishedRecently 45 5)
+$afterH = @(Get-SnapHard $coord)
 $after = @(Get-Snap $coord)
+$dH = @(Get-SnapDiff $beforeH $afterH)
 $d = @(Get-SnapDiff $before $after)
-Check 'the printed notice writes NOTHING: every file hash/size/mtime identical' ($rowsOut.Count -gt 0 -and $null -ne $d -and $d.Count -eq 0) "printed=$($rowsOut.Count) diff=$(($d | Select-Object -First 6) -join ' ; ')"
+$mtimeOnly = $d.Count - $dH.Count
+if ($mtimeOnly -gt 0) { Write-Host ("note: mtime-only drift on $mtimeOnly entr(ies) during the printing call - content identical (an external touch, not a write by the notice)") }
+Check 'the printed notice writes NOTHING: every file hash/size/path identical (mtime drift reported, not fatal)' ($rowsOut.Count -gt 0 -and $dH.Count -eq 0) "printed=$($rowsOut.Count) contentDiff=$(($dH | Select-Object -First 6 | ForEach-Object { $_.InputObject }) -join ' ; ') mtimeOnly=$mtimeOnly"
 
 # --- 6. a stray dot-leading file never parses as a job row -------------------------------------------
 @{ seenAt = ([DateTime]::UtcNow.ToString('o')) } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $jobsDir '.stray.json') -Encoding utf8
@@ -171,21 +186,26 @@ Write-JobRow 'js-intjob' 'done' $intEnded 'integration job' 0 ([datetime]::UtcNo
 $gitrepo = Join-Path $tmp 'gitrepo'
 $null = New-Item -ItemType Directory -Force -Path $gitrepo
 & git -C $gitrepo init -q -b main 2>&1 | Out-Null
-$beforeV = @(Get-Snap $coord)
+$beforeV = @(Get-SnapHard $coord)
 $rH2 = Invoke-Aq @('status')
 $rH3 = Invoke-Aq @('status', '-All')
 $oldCwd = (Get-Location).Path
 try { Set-Location $gitrepo; $rS = Invoke-Aq @('since', '-Hours', '1') } finally { Set-Location $oldCwd }
-$afterV = @(Get-Snap $coord)
+$afterV = @(Get-SnapHard $coord)
 $dV = @(Get-SnapDiff $beforeV $afterV)
 $hasMarker = $rH2.Out.Contains('finished in the last'); $hasJob = $rH2.Out.Contains('js-intjob')
 Check 'real agentq status reports the fresh job with the hint' ($rH2.Exit -eq 0 -and $hasMarker -and $hasJob -and $rH2.Out.Contains('done(0)') -and $rH2.Out.Contains('(job_wait js-intjob for the verdict)')) "exit=$($rH2.Exit) marker=$hasMarker job=$hasJob"
 # Measured 2026-12-17 (probe): ANY agentq verb bootstraps the coord layout, so it creates
 # leases/marks/queues/releases when absent - pre-existing, not this feature. The real contract is:
 # no FILE is written and no dir appears BESIDE that baseline (a cursor file, or the earlier `jobs` bug).
-$written = @($dV | Where-Object { "$_" -match '^F ' })
-$extraDirs = @($dV | Where-Object { "$_" -match '^D ' -and "$_" -notmatch '^D \\(leases|marks|queues|releases)$' })
-Check 'real read verbs write no file and create no dir beyond the coord baseline' ($hasMarker -and $written.Count -eq 0 -and $extraDirs.Count -eq 0) "marker=$hasMarker files=$($written -join ' ; ') extraDirs=$($extraDirs -join ' ; ')"
+# The filters read Compare-Object's OWN shape (SideIndicator / InputObject): the earlier `^F `/`^D `
+# string match could never fire on a diff object, so the arm silently reduced to the marker assertion -
+# fixed 2026-12-17, and a REMOVAL counts as a write too. Content-only snapshots: an mtime touch by a
+# concurrent process is not a write.
+$created = @($dV | Where-Object { "$($_.SideIndicator)" -eq '=>' -and "$($_.InputObject)" -notmatch '\|dir$' })
+$removed = @($dV | Where-Object { "$($_.SideIndicator)" -eq '<=' -and "$($_.InputObject)" -notmatch '\|dir$' })
+$extraDirs = @($dV | Where-Object { "$($_.SideIndicator)" -eq '=>' -and "$($_.InputObject)" -match '\|dir$' -and "$($_.InputObject)" -notmatch '\\(leases|marks|queues|releases)\|dir$' })
+Check 'real read verbs write no file and create no dir beyond the coord baseline' ($hasMarker -and $created.Count -eq 0 -and $removed.Count -eq 0 -and $extraDirs.Count -eq 0) "marker=$hasMarker created=$(($created | ForEach-Object { $_.InputObject }) -join ' ; ') removed=$(($removed | ForEach-Object { $_.InputObject }) -join ' ; ') extraDirs=$(($extraDirs | ForEach-Object { $_.InputObject }) -join ' ; ')"
 Check 'real agentq status repeats the notice while the job is inside the window (stateless)' ($rH3.Exit -eq 0 -and $rH3.Out.Contains('js-intjob')) "exit=$($rH3.Exit)"
 Check 'agentq since carries the notice too' ($rS.Exit -eq 0 -and $rS.Out.Contains('finished in the last') -and $rS.Out.Contains('js-intjob')) "exit=$($rS.Exit) marker=$($rS.Out.Contains('finished in the last')) job=$($rS.Out.Contains('js-intjob'))"
 # Half-revert guard: the cursor-era wording must be gone from every surface this suite can see.
