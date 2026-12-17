@@ -118,6 +118,8 @@ if (Test-Path -LiteralPath $aq) {
 # the pre-fix text (47d6faa^) fails the first of these checks.
 $rmFns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-ConfigMember' }, $true))
 Check 'Remove-ConfigMember extracted' ($rmFns.Count -eq 1)
+# Static arm (0c28748): the old `$vals[0]` collapse stays out of the source, whatever the fixture covers.
+if ($rmFns.Count -eq 1) { Check 'no scalar collapse in the source (no $vals[0])' (-not ($rmFns[0].Extent.Text -match '\$vals\s*\[\s*0\s*\]')) }
 if ($rmFns.Count -eq 1) {
   function Update-Config([scriptblock]$mutate, [string]$what = '') { & $mutate $script:cfgFixture | Out-Null; $true }
   $script:cfgFixture = [pscustomobject]@{
