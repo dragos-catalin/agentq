@@ -40,7 +40,9 @@ reports it on every run, so the hole is never silent. Drop the exception in the 
   detail continues on the following lines (a command's multi-line output pasted into the detail) is reported as
   ONE line - the continuation is glued onto it - because a `-RepoSuites` run deletes the per-suite logs and the
   report is then the only evidence that survives (2026-12-17: the ` blob=... expect=...` tail of a failing
-  check was unrecoverable).
+  check was unrecoverable). A suite's own TALLY line (`fail=0` and the like) is not a check result: check
+  results are matched CASE-SENSITIVELY (`PASS`/`FAIL` uppercase), so a lowercase summary line is neither
+  counted in `pass=`/`fail=` nor reported as a FAIL line.
 - `TIMEOUT after n min` under a suite that was stopped.
 - `SKIP <name> (<reason>)`. The reason is `-Skip`, `AGENTQ_TEST_SKIP` or `missing <file>`.
 - `TOTAL sec=<n> suites=<n> failed=<n> skipped=<n>`.
@@ -53,7 +55,9 @@ Exit code: 0 when every suite passed, 1 when a suite failed or no suite ran, 2 f
 - A run without arguments must stay as it is: every suite, one after another, in this process. The installer runs it
   that way and refuses to install when the exit code is not 0. Do not make the default run parallel.
 - New fields go at the end of a line. Other tools may match the start of the summary lines.
-- A new suite prints `PASS <text>` or `FAIL <text>` per check and exits non-zero when a check failed.
+- A new suite prints `PASS <text>` or `FAIL <text>` per check and exits non-zero when a check failed. Write
+  them UPPERCASE: the runner matches check results case-sensitively and treats a lowercase `pass=N`/`fail=N`
+  line as the suite's own tally, not as a check.
 - A suite keeps its state in a temporary folder. It must not read or change the real coordination store.
 - A suite must not depend on how busy the machine is. `run-all.ps1` sets `AGENTQ_NO_ADMISSION=1` for every suite,
   so a lease or a build in a suite is never held back by the real load probe. A suite that tests admission clears
