@@ -234,7 +234,13 @@ function Remove-ConfigMember([string]$node) {
     @($o.cloudRegistry.PSObject.Properties | Where-Object Name -eq $node) | ForEach-Object { $o.cloudRegistry.PSObject.Properties.Remove($_.Name) }
     foreach ($kp in @($o.cloudWorkspaces.PSObject.Properties)) {
       $vals = @($kp.Value | ForEach-Object { "$_" } | Where-Object { $_ -ne $node })
-      $kp.Value = $(if ($vals.Count -eq 1) { $vals[0] } else { @($vals) })
+      # ALWAYS a LIST, even with one member left. Collapsing the last element to a scalar silently
+      # disabled every consumer that WALKS the value: measured 2026-12-17, a scale-down left
+      # `cloudWorkspaces.codai = "codai"`, and cloud-land-gate.ps1's auto-pick - which iterates that
+      # list to find a live burst node and skips the primary by name - fell back to the parked primary,
+      # the exact queue-timeout class the pick was written to avoid (40 of 48 gate failures that day).
+      # Every reader tolerates a one-element array (JSON `["codai"]`); a scalar breaks the walkers.
+      $kp.Value = @($vals)
     }
   } "deregister $node"
   if (-not $ok) { Warn "autoscale: could not deregister $node" }
