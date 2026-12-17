@@ -141,13 +141,18 @@ if ($cfg['cloudRegistry']) { foreach ($p in $cfg['cloudRegistry'].PSObject.Prope
 if (-not $registry.ContainsKey('codai')) { $registry['codai'] = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
 $auto = $cfg['cloudAutoscale']
 function Get-AutoPolicy([string]$ws) {
-  $p = @{ enabled = $true; reserve = @{}; maxNodesPerWs = 6; cooldownMin = 6; idleDeleteHours = 72; diskFloorGB = 24; standard = $false }
+  $p = @{ enabled = $true; reserve = @{}; maxNodesPerWs = 6; cooldownMin = 6; idleDeleteHours = 72; diskFloorGB = 24; standard = $false; machineType = ''; bootDiskType = ''; bootImage = ''; preferSpawn = $false; burstZones = @() }
   if ($auto) {
-    foreach ($k in 'enabled', 'maxNodesPerWs', 'cooldownMin', 'idleDeleteHours', 'diskFloorGB', 'standard') {
+    foreach ($k in 'enabled', 'maxNodesPerWs', 'cooldownMin', 'idleDeleteHours', 'diskFloorGB', 'standard', 'machineType', 'bootDiskType', 'bootImage', 'preferSpawn') {
       $v = $auto.PSObject.Properties[$k]; if ($v -and $null -ne $v.Value) { $p[$k] = $v.Value }
     }
     $r = $auto.PSObject.Properties['reserve']
     if ($r -and $r.Value) { foreach ($q in $r.Value.PSObject.Properties) { $p.reserve[$q.Name] = [int]$q.Value } }
+    $bz = $auto.PSObject.Properties['burstZones']
+    if ($bz -and $bz.Value) { $p.burstZones = @($bz.Value | ForEach-Object { "$_" } | Where-Object { $_ }) }
+    # preferSpawn (2026-12-17): under the account-wide GCP clamp, parked 64-vCPU members can never be
+    # resumed (family quota C4D=8), so a scale-up must go straight to a SPAWN with the machine-type
+    # override + a burst zone - otherwise every tick burns its one action on a resume that cannot work.
   }
   if ($CooldownMin -ge 0) { $p.cooldownMin = $CooldownMin }
   if ($MaxNodes -gt 0) { $p.maxNodesPerWs = $MaxNodes }
@@ -156,12 +161,13 @@ function Get-AutoPolicy([string]$ws) {
 }
 # Append a member to every repo list that names $stem (so placement sees the new node), and register its
 # project/zone. Written atomically onto the LIVE config; install.ps1 merges (never replaces) this file.
-function Add-ConfigMember([string]$stem, [string]$node) {
+function Add-ConfigMember([string]$stem, [string]$node, [string]$zone = '') {
   try {
     $o = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
     if (-not $o.cloudRegistry.PSObject.Properties[$node]) {
-      $proj = $registry[$stem].project; $zone = $registry[$stem].zone
-      $o.cloudRegistry | Add-Member -NotePropertyName $node -NotePropertyValue ([pscustomobject]@{ project = $proj; zone = $zone }) -Force
+      $proj = $registry[$stem].project
+      $z = $(if ($zone) { $zone } else { $registry[$stem].zone })
+      $o.cloudRegistry | Add-Member -NotePropertyName $node -NotePropertyValue ([pscustomobject]@{ project = $proj; zone = $z }) -Force
     }
     foreach ($kp in @($o.cloudWorkspaces.PSObject.Properties)) {
       $vals = @($kp.Value | ForEach-Object { "$_" })
@@ -322,14 +328,15 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
   $parked = @($rows | Where-Object { $_.state -in 'SUSPENDED', 'TERMINATED' })
   $want = Get-WantNodes -depth $groupDepth -busy $busyN -cap ([int]$pol.maxNodesPerWs)
   $actions = @()
+  $liveN = @($rows | Where-Object { $_.state -notin 'SUSPENDED', 'TERMINATED' }).Count
   $reserveN = 0; if ($pol.reserve.ContainsKey($stem)) { $reserveN = [int]$pol.reserve[$stem] }
   if ($want -gt $running) {
     $cand = @($parked | Sort-Object { $_.name -eq $stem } | Sort-Object name | Select-Object -First 1)
-    if ($cand.Count) { $actions += [pscustomobject]@{ kind = $(if ($cand[0].state -eq 'SUSPENDED') { 'resume-member' } else { 'start-member' }); node = $cand[0].name; why = "want $want > running $running (depth $groupDepth, busy $busyN)" } }
-    elseif ($rows.Count -lt [int]$pol.maxNodesPerWs) { $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem @($rows | ForEach-Object name)); why = "want $want > running $running and no parked member" } }
+    if ($cand.Count -and -not [bool]$pol.preferSpawn) { $actions += [pscustomobject]@{ kind = $(if ($cand[0].state -eq 'SUSPENDED') { 'resume-member' } else { 'start-member' }); node = $cand[0].name; why = "want $want > running $running (depth $groupDepth, busy $busyN)" } }
+    elseif ($liveN -lt [int]$pol.maxNodesPerWs) { $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem @($rows | ForEach-Object name)); why = ('want ' + $want + ' > running ' + $running + '; live ' + $liveN + ' cap ' + [int]$pol.maxNodesPerWs + '; ' + $(if ($cand.Count) { 'preferSpawn on (' + @($parked).Count + ' parked not resumable under the clamp)' } else { 'no parked member' })) } }
   }
   # reserve kept available: a group below its reserve gets a parked member created once
-  if ($reserveN -gt $parked.Count -and $rows.Count -lt [int]$pol.maxNodesPerWs -and -not ($actions | Where-Object kind -like '*member*')) {
+  if ($reserveN -gt $parked.Count -and $liveN -lt [int]$pol.maxNodesPerWs -and -not ($actions | Where-Object kind -like '*member*')) {
     $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem @($rows | ForEach-Object name)); why = "reserve $reserveN not met (parked $(@($parked).Count))" }
   }
   # ---- scale-down / hygiene (janitor passes only)
@@ -377,14 +384,29 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
         if ($a.kind -eq 'spawn-member') {
           $prov = Join-Path $PSScriptRoot 'dev-vm-provision.ps1'
           if (-not (Test-Path -LiteralPath $prov)) { Warn "autoscale: $prov missing, cannot spawn $($a.node)"; $script:Fail = 1; continue }
-          $pargs = @('-NoProfile', '-File', "`"$prov`"", '-Source', $stem, '-Name', $a.node, '-ExtraLabels', "devcloud-burst=$stem", '-Apply')
-          if ([bool]$pol.standard) { $pargs += '-Standard' }
-          $pr = Start-Process -FilePath 'pwsh' -ArgumentList $pargs -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput (Join-Path $StateDir "$stem.spawn.log") -RedirectStandardError (Join-Path $StateDir "$stem.spawn.err")
-          if ($pr.ExitCode -eq 0 -and (Add-ConfigMember $stem $a.node)) {
-            $script:registry[$a.node] = @{ project = $registry[$stem].project; zone = $registry[$stem].zone }
+          # ZONE FALLBACK (2026-12-17): under the account-wide quota clamp the stem's home zone cannot
+          # take a node (INSTANCES 8/8, family C4D=8), while other regions have room (INSTANCES 0/8,
+          # C2D_CPUS=32). burstZones lists the fallbacks in order; each attempt is a real create, a
+          # failed one costs ~30 s and the next zone gets the next try. The empty entry keeps the stem's
+          # own zone, so a machine with no burstZones behaves exactly as before.
+          $zoneTry = @(@($pol.burstZones) + @('') | ForEach-Object { "$_" })
+          $spawnedZone = $null
+          foreach ($z in $zoneTry) {
+            $pargs = @('-NoProfile', '-File', "`"$prov`"", '-Source', $stem, '-Name', $a.node, '-ExtraLabels', "devcloud-burst=$stem", '-Apply')
+            if ($z) { $pargs += @('-TargetZone', $z) }
+            if ([bool]$pol.standard) { $pargs += '-Standard' }
+            if ("$($pol.machineType)") { $pargs += @('-MachineType', "$($pol.machineType)") }
+            if ("$($pol.bootDiskType)") { $pargs += @('-BootDiskType', "$($pol.bootDiskType)") }
+            if ("$($pol.bootImage)") { $pargs += @('-BootImage', "$($pol.bootImage)", '-BootImageProject', 'ubuntu-os-cloud') }
+            $pr = Start-Process -FilePath 'pwsh' -ArgumentList $pargs -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput (Join-Path $StateDir "$stem.spawn.log") -RedirectStandardError (Join-Path $StateDir "$stem.spawn.err")
+            if ($pr.ExitCode -eq 0) { $spawnedZone = $(if ($z) { $z } else { $registry[$stem].zone }); break }
+            Warn "autoscale: spawn $($a.node) in zone '$(if ($z) { $z } else { $registry[$stem].zone })' failed (exit $($pr.ExitCode)); trying the next zone"
+          }
+          if ($spawnedZone -and (Add-ConfigMember $stem $a.node $spawnedZone)) {
+            $script:registry[$a.node] = @{ project = $registry[$stem].project; zone = $spawnedZone }
             $applied += $a; $upDone++
-            Write-Journal @{ event = 'node-created'; stem = $stem; node = $a.node; role = 'burst'; why = $a.why }
-          } else { $script:Fail = 1; Warn "autoscale: spawn $($a.node) failed (exit $($pr.ExitCode)); see $StateDir\$stem.spawn.err" }
+            Write-Journal @{ event = 'node-created'; stem = $stem; node = $a.node; role = 'burst'; zone = $spawnedZone; why = $a.why }
+          } else { $script:Fail = 1; Warn "autoscale: spawn $($a.node) failed in every zone; see $StateDir\$stem.spawn.err" }
           continue
         }
       }

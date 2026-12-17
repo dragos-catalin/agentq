@@ -34,6 +34,21 @@ param(
   # -Standard creates an on-demand VM instead of the SPOT default. Used for the parked RESERVE nodes of
   # the cloud autoscaler: a preemption on a reserve would trade a queue for a run that dies mid-gate.
   [switch]$Standard,
+  # CROSS-CAPACITY overrides (2026-12-17). The billing account is under an account-wide quota clamp
+  # (CPUS=32 / N2D=8 / C4D=8 / PREEMPTIBLE=0 in EVERY region and project - measured on 10 projects),
+  # so a clone of a 64-vCPU c4d workspace cannot even be created. These flags clone the SHAPE
+  # (metadata, service account, network) onto a machine the clamp allows: c2d-standard-32 fits C2D_CPUS=32.
+  [string]$MachineType = '',
+  [string]$BootDiskType = '',
+  [string]$BootImage = '',
+  [string]$BootImageProject = '',
+  [string]$TargetZone = '',
+  [string]$SubnetUrl = '',
+  # Deliver the runner files from a LOCAL directory instead of copying the source VM's metadata values:
+  # keys runner-agent / spec-marker / startup-script are read from <dir>/runner-agent.mjs etc., and a
+  # missing key in the source metadata is ADDED (ws-codai has no spec-marker key while the repo runner
+  # statically imports it).
+  [string]$MainScriptsDir = '',
   [switch]$Apply
 )
 $ErrorActionPreference = 'Stop'
@@ -60,6 +75,7 @@ $vm = $raw | ConvertFrom-Json
 
 # 2. DERIVE the create arguments from what the live VM actually runs.
 $mt = [string]($vm.machineType -split '/')[-1]
+if ($MachineType) { $mt = $MachineType }
 $boot = @($vm.disks) | Where-Object { $_.boot } | Select-Object -First 1
 if (-not $boot) { throw "$srcVm has no boot disk in its description" }
 # A create cannot source a DISK (`--boot-disk-image=<.../disks/x>` is refused) - it needs the IMAGE the disk
@@ -67,7 +83,7 @@ if (-not $boot) { throw "$srcVm has no boot disk in its description" }
 # 2026-12-16 on ws-agentq-win: disks[0].source = .../disks/ws-agentq-win and the DISK carries sourceImage.
 $bootDiskArg = $null
 $bootTypeArg = @()
-if ($boot.source) {
+if ($BootImage) { $bootDiskArg = @("--image=$BootImage") + $(if ($BootImageProject) { @("--image-project=$BootImageProject") }) } elseif ($boot.source) {
   $dRaw = @(& gcloud compute disks describe $boot.source --project $Project --zone $Zone --format=json 2>$null) -join "`n"
   if ($LASTEXITCODE -eq 0 -and $dRaw) {
     $d = $dRaw | ConvertFrom-Json
@@ -87,17 +103,28 @@ if ($boot.source) {
     # Only pass the flag when the resource name parses; otherwise let the image's default stand.
     $dt = [regex]::Match("$($d.type)", 'diskTypes/([A-Za-z0-9-]+)$')
     if ($dt.Success) { $bootTypeArg = @("--boot-disk-type=$($dt.Groups[1].Value)") }
+if ($BootDiskType) { $bootTypeArg = @("--boot-disk-type=$BootDiskType") }
   }
 }
 if (-not $bootDiskArg) { throw "cannot derive a boot image for ${srcVm}: its disk has no sourceImage/sourceSnapshot - snapshot it (gcloud compute snapshots create) and pass the snapshot, or set --image-family/--image-project by hand" }
 $sa = @($vm.serviceAccounts)[0]
 $nic = @($vm.networkInterfaces)[0]
 $subnet = [string]$nic.subnetwork
+$tz = $(if ($TargetZone) { $TargetZone } else { $Zone })
+if ($SubnetUrl) { $subnet = $SubnetUrl }
+elseif ($tz -ne $Zone) {
+  # CROSS-REGION clone: the subnet URL names the SOURCE region. On the auto-mode `default` network every
+  # region has a subnet literally named `default`; rewrite the region segment. A custom subnet cannot be
+  # guessed - the caller passes -SubnetUrl.
+  if ($subnet -notmatch 'regions/[^/]+/subnetworks/default$') { throw "cross-region clone needs -Subnet: source subnet is '$subnet'" }
+  $tgtRegion = ($tz -replace '-[a-z]$', '')
+  $subnet = $subnet -replace 'regions/[^/]+/subnetworks/default$', "regions/$tgtRegion/subnetworks/default"
+}
 $tags = (@($vm.tags.items) | Where-Object { $_ }) -join ','
 
 # @($bootDiskArg) keeps the image flags FLAT: a nested array element would be splatted as one argument.
 $argv = @(
-  "--project=$Project", "--zone=$Zone",
+  "--project=$Project", "--zone=$tz",
   "--machine-type=$mt"
 ) + @($bootDiskArg) + @(
   "--boot-disk-size=$([math]::Round([double]$boot.diskSizeGb))GB"
@@ -128,8 +155,15 @@ if ($vm.metadata -and $vm.metadata.items) {
   # Anything over 1 KB is written to a temp file and passed as `--metadata-from-file=<key>=<file>`, which has no
   # such limit; short keys stay inline where they are readable in the command.
   $inline = @()
-  foreach ($it in ($vm.metadata.items | Where-Object { $_.key -and ($_.key -notin $skipMeta) })) {
-    $val = if ($it.key -eq 'devcloud-ws') { $Name } else { "$($it.Value)" }
+  $metaOverride = @{}
+if ($MainScriptsDir) {
+  $map = @{ 'runner-agent' = 'runner-agent.mjs'; 'spec-marker' = 'spec-marker.mjs'; 'startup-script' = 'workspace-startup.sh' }
+  foreach ($k in $map.Keys) { $p = Join-Path $MainScriptsDir $map[$k]; if (Test-Path -LiteralPath $p) { $metaOverride[$k] = [IO.File]::ReadAllText($p) } }
+}
+$items = @($vm.metadata.items | Where-Object { $_.key -and ($_.key -notin $skipMeta) })
+foreach ($k in $metaOverride.Keys) { if (-not (@($items | ForEach-Object key) -contains $k)) { $items += [pscustomobject]@{ key = $k; Value = '' } } }
+foreach ($it in $items) {
+    $val = if ($it.key -eq 'devcloud-ws') { $Name } elseif ($metaOverride.ContainsKey($it.key)) { $metaOverride[$it.key] } else { "$($it.Value)" }
     if ("$val".Length -gt 1024) {
       $f = Join-Path ([IO.Path]::GetTempPath()) ("vmmeta-$($it.key)-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.txt')
       [IO.File]::WriteAllText($f, "$val")
@@ -144,7 +178,7 @@ if ($vm.metadata -and $vm.metadata.items) {
 }
 
 # 3. GATES: the name must be free, the ticket must be live, and -Apply must be explicit.
-$exists = @(& gcloud compute instances describe $newVm --project $Project --zone $Zone --format=name 2>$null)
+$exists = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=name 2>$null)
 if ($LASTEXITCODE -eq 0 -and $exists) { throw "$newVm already exists in $Project/$Zone" }
 if (-not (Test-Path $Ticket)) { Show-Plan $argv; throw "no ticket at $Ticket - create it before -Apply" }
 $t = Get-Content $Ticket -Raw | ConvertFrom-Json
@@ -154,11 +188,30 @@ if (-not $live.Count) { Show-Plan $argv; throw "the ticket at $Ticket has no liv
 if (-not $Apply) { Show-Plan $argv; 'ticket: live until ' + ([datetime]$live[0].not_after).ToUniversalTime().ToString('u'); return }
 
 # 4. CREATE (only here, only SPOT, only with a live ticket) and verify by reading the new VM back.
-'creating ' + $newVm + ' from ' + $srcVm + ' (' + $mt + ', SPOT) ...'
+'creating ' + $newVm + ' from ' + $srcVm + ' (' + $mt + ', ' + $(if ($Standard) { 'STANDARD' } else { 'SPOT' }) + ', ' + $tz + ') ...'
 & gcloud compute instances create $newVm @argv
 if ($LASTEXITCODE -ne 0) { throw "create failed with exit $LASTEXITCODE" }
-$back = @(& gcloud compute instances describe $newVm --project $Project --zone $Zone --format=json 2>&1) -join "`n"
+$back = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>&1) -join "`n"
 $nv = $back | ConvertFrom-Json
-"created: $($nv.name) status=$($nv.status) machine=$([string]($nv.machineType -split '/')[-1]) spot=$($nv.scheduling.provisioningModel) zone=$Zone"
-'Next: register it in ps/bin/agentq-config.json (cloudRegistry + cloudWorkspaces) and land that change.'
-'Teardown when done:  gcloud compute instances delete ' + $newVm + " --project=$Project --zone=$Zone --quiet"
+"created: $($nv.name) status=$($nv.status) machine=$([string]($nv.machineType -split '/')[-1]) spot=$($nv.scheduling.provisioningModel) zone=$tz"
+# gcloud compute instances create SILENTLY DROPS --metadata-from-file keys (measured 2026-12-17: a
+# 38 KB runner-agent and a 21 KB startup-script never reached ws-codai-6, while a 2.7 KB spec-marker
+# did; the same keys applied with add-metadata DO stick - both verified against the API). Without the
+# startup-script the VM boots stock with no runner, and the failure is silent: the node looks RUNNING
+# and never claims a job (this is also why ws-codai-2/3 sat idle: created with the create-time flag).
+# So after the create, apply the long metadata AGAIN and VERIFY each key is present; refuse loudly if
+# one still is not, instead of leaving a zombie node.
+if ($metaFiles.Count) {
+  'applying long metadata (create-time --metadata-from-file is unreliable)...'
+  $mfArgs = @()
+  foreach ($mf in $metaFiles) { $mfArgs += ("--metadata-from-file=" + $mf) }
+  & gcloud compute instances add-metadata $newVm --project $Project --zone $tz @mfArgs --quiet | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "add-metadata failed with exit $LASTEXITCODE" }
+  $raw2 = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>&1) -join "`n"
+  $got = @((($raw2 | ConvertFrom-Json).metadata.items) | ForEach-Object { $_.key })
+  $missing = @()
+  foreach ($mf in $metaFiles) { $k = ($mf -split '=')[0]; if ($got -notcontains $k) { $missing += $k } }
+  if ($missing.Count) { throw ("metadata keys still missing after add-metadata on ${newVm}: " + ($missing -join ', ')) }
+  'long metadata verified: ' + (($metaFiles | ForEach-Object { ($_ -split '=')[0] }) -join ', ')
+}'Next: register it in ps/bin/agentq-config.json (cloudRegistry + cloudWorkspaces) and land that change.'
+'Teardown when done:  gcloud compute instances delete ' + $newVm + " --project=$Project --zone=$tz --quiet"
