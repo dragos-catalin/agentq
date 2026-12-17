@@ -3839,9 +3839,9 @@ function Invoke-LandSet([object[]]$set) {
         # rather than from the machinery. A row per run is also what makes a slow gate answerable: compare
         # it against `gateSlowSec` and say so, naming the threshold and the tool that lists the members.
         $slowSec = Get-GateSlowSec
-        Write-Journal @{ event = 'land-gate-ok'; resource = $res; branch = $names; durSec = $script:GateSec; narrowed = [bool]$narrowed; where = "$env:AGENTQ_WHERE"; reason = $Gate; repo = $repo.Name }
+        Write-Journal @{ event = 'land-gate-ok'; resource = $res; branch = $names; durSec = $script:GateSec; where = "$env:AGENTQ_WHERE"; reason = $Gate; repo = $repo.Name }
         if (Test-GateSlow $script:GateSec) {
-          Write-Output "land: NOTE - the gate took $([int]($script:GateSec / 60)) min ($($script:GateSec) s), over the $([int]($slowSec / 60)) min budget (gateSlowSec)$(if ($narrowed) { ' even though it was narrowed against the pre-gate tree' }). Rank the members with: agentq timings -Last 3"
+          Write-Output "land: NOTE - the gate took $([int]($script:GateSec / 60)) min ($($script:GateSec) s), over the $([int]($slowSec / 60)) min budget (gateSlowSec). Rank the members with: agentq timings -Last 3"
         }
       }
       $greenForPush = $gateTree
