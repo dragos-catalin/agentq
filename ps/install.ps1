@@ -228,6 +228,9 @@ $map = [ordered]@{
   'tests\slo-second-red.test.mjs' = 'bin\slo-second-red.test.mjs'
   'tests\slo-second-red-baseline.json' = 'bin\slo-second-red-baseline.json'
   'tests\test-verify-resident-freshness.ps1' = 'bin\test-verify-resident-freshness.ps1'
+  # 2026-12-17 (ADR 0016, waves B1+C1): the broker, its client and the suite host are tools the
+  # two new suites reference; paired with the run-all.ps1 entries in this same slice.
+  'bin\spawn-broker.ps1' = 'bin\spawn-broker.ps1'; 'bin\spawn-broker-client.ps1' = 'bin\spawn-broker-client.ps1'; 'bin\suite-host.ps1' = 'bin\suite-host.ps1'; 'tests\test-spawn-broker.ps1' = 'bin\test-spawn-broker.ps1'; 'tests\test-suite-host.ps1' = 'bin\test-suite-host.ps1'
   # 2026-11-29: the client's deadline property against a silent peer on a unique pipe - load-independent,
   # so it can be trusted while another chat is running a gate. Paired with the run-all.ps1 entry in this
   # same slice; 'install wiring' pins the two lists together.
