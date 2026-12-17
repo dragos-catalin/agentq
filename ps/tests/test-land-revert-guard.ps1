@@ -85,6 +85,29 @@ $script:cfg = @{}
 Check 'the land uses Test-GateSlow (not an inline comparison)' (@([regex]::Matches($raw, 'if \(Test-GateSlow \$script:GateSec\)')).Count -eq 1) 'the land must call the pinned function'
 Check 'the gate duration is journalled on SUCCESS too (land-gate-ok)' (@([regex]::Matches($raw, "'land-gate-ok'")).Count -ge 1) 'only failures used to be journalled'
 
+# ---- G. the machinery rows may read ONLY what the file defines BEFORE them (2026-12-17) -------------
+# The exact defect this pins: the land-gate-ok row read `$narrowed` - a variable that exists only on a
+# sibling's in-flight line, not on main - so under StrictMode the FIRST read threw and EVERY real land
+# died inside its own gate (post-land hook 45/6, land batch, land pregate; found by the land pre-gate
+# itself). Text-only, order-aware: every $var the two rows read must be assigned earlier in the SAME
+# file, be a foreach/param/function binding, or be an automatic/env name.
+$rows = @(($raw -split "`r?`n") | Where-Object { $_ -match "event = 'land-gate-ok'" -or $_ -match 'land: NOTE - the gate took' })
+Check 'the two machinery rows are present, once each' ($rows.Count -eq 2) ("found=$($rows.Count)")
+foreach ($row in $rows) {
+  $all = $raw -split "`r?`n"
+  $idx = [array]::IndexOf($all, $row)
+  $before = ($all[0..($idx - 1)]) -join "`n"
+  $assigned = [System.Collections.Generic.HashSet[string]]::new()
+  foreach ($m in [regex]::Matches($before, '(?m)^\s*\$([A-Za-z_][A-Za-z0-9_:]*)\s*=')) { [void]$assigned.Add($m.Groups[1].Value) }
+  foreach ($m in [regex]::Matches($before, '(?m)foreach\s*\(\s*\$([A-Za-z_][A-Za-z0-9_:]*)')) { [void]$assigned.Add($m.Groups[1].Value) }
+  foreach ($m in [regex]::Matches($before, '(?m)\bparam\s*\(([^)]*)\)')) { foreach ($p in [regex]::Matches($m.Groups[1].Value, '\$([A-Za-z_][A-Za-z0-9_:]*)')) { [void]$assigned.Add($p.Groups[1].Value) } }
+  foreach ($m in [regex]::Matches($before, '(?m)function\s+[A-Za-z_][A-Za-z0-9_-]*\s*\(([^)]*)\)')) { foreach ($p in [regex]::Matches($m.Groups[1].Value, '\$([A-Za-z_][A-Za-z0-9_:]*)')) { [void]$assigned.Add($p.Groups[1].Value) } }
+  $auto = @('_', 'null', 'true', 'false', 'args', 'PSCmdlet', 'MyInvocation', 'PSScriptRoot', 'PSCommandPath', 'LASTEXITCODE', 'Error', 'Host', 'input', 'this')
+  $refs = @([regex]::Matches($row, '\$\{?([A-Za-z_][A-Za-z0-9_:]*)\}?') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+  $missing = @($refs | Where-Object { $_ -notlike 'env:*' -and $_ -notin $auto -and -not $assigned.Contains($_) })
+  Check 'every variable a machinery row reads is defined earlier in the file' ($missing.Count -eq 0) ("row='" + $row.Trim().Substring(0, [Math]::Min(30, $row.Trim().Length)) + "...' reads not defined earlier: " + ($missing -join ', '))
+}
+
 # ---- fixture: one repo, a topic that forked BEFORE main gained its line ----------------------------
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqrev-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $bare = Join-Path $tmp 'origin.git'; $repo = Join-Path $tmp 'repo'
