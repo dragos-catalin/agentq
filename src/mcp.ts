@@ -62,7 +62,12 @@ export const mcpArgv = {
     // The directed agent-to-agent channel (agentq-msgs.ps1). `send` is the one write verb; `inbox` reads;
     // `watch` waits. The watch flags go through the parser's '--' channel, the only one that leaves an
     // untyped flag alone (agentq.ps1 refuses an unknown flag such as --watch before the verb runs).
-    msgSend: (a: { to: string; message: string; resource?: string | undefined; repo?: string | undefined }): string[] => [
+    msgSend: (a: {
+        to: string;
+        message: string;
+        resource?: string | undefined;
+        repo?: string | undefined;
+    }): string[] => [
         "ask",
         "-To",
         a.to,
@@ -208,9 +213,16 @@ export const mcpArgv = {
         ...(a.repo ? ["-Repo", a.repo] : []),
         ...(a.priority ? ["-Priority", a.priority] : []),
     ],
-    jobWait: (a: { jobId: string; maxMin?: number | undefined; stallMin?: number | undefined }): string[] => [
-        "-JobId",
-        a.jobId,
+    jobWait: (a: {
+        jobId?: string | undefined;
+        jobIds?: string[] | undefined;
+        all?: boolean | undefined;
+        maxMin?: number | undefined;
+        stallMin?: number | undefined;
+    }): string[] => [
+        ...(a.jobId ? ["-JobId", a.jobId] : []),
+        ...(a.jobIds && a.jobIds.length ? ["-JobIds", a.jobIds.join(",")] : []),
+        ...(a.all ? ["-All"] : []),
         ...(a.maxMin !== undefined ? ["-MaxMin", String(a.maxMin)] : []),
         ...(a.stallMin !== undefined ? ["-StallMin", String(a.stallMin)] : []),
     ],
@@ -740,7 +752,7 @@ export function buildMcpServer(ep: Endpoint, session: string): McpServer {
         "job_start",
         {
             description:
-                "Launch a long command as a registered background job in its own hidden console (never inherit a shared terminal's Ctrl+C), then keep working. Wait only when blocked, with job_wait. Returns the job id and log path.",
+                "Launch a long command as a registered background job in its own hidden console (never inherit a shared terminal's Ctrl+C). Returns the job id and log path. RIGHT AFTER STARTING: note the id and keep working - a running job is not a pause. Do NOT call job_wait next; check progress with job_list (instant) while you do every independent item.",
             inputSchema: {
                 label: z.string().describe("Human label shown in the job list"),
                 command: z.string().describe("The PowerShell command line the job runs"),
@@ -759,19 +771,29 @@ export function buildMcpServer(ep: Endpoint, session: string): McpServer {
         "job_wait",
         {
             description:
-                "BOUNDED wait on a background job with stall detection (hard cap 10 min). Use only when every remaining task depends on the job. Exit 0 done, 1 failed, 2 stalled, 3 timed out while still progressing.",
+                "LAST-RESORT bounded wait (default 2 min, hard cap 30): call it ONLY when nothing else is left to do AND the verdict blocks your next step. While any independent work remains, do NOT wait - check progress with job_list, or read the 'jobs finished recently' notice in agentq status/since; both are instant. Returns within ~0.25 s of the job ending (process exit, registry flip or log growth), so the rest of the bound is never burned. With no jobId it auto-binds the CURRENT job; jobIds is a fan-out (first to finish, or every one with all). Exit 0 done, 1 failed, 2 stalled, 3 STILL RUNNING - on a healthy job that is the expected answer: go work on something else instead of waiting again.",
             inputSchema: {
-                jobId: z.string(),
-                maxMin: z.number().min(0.05).default(10).describe("Hard cap is 10"),
+                jobId: z.string().optional().describe("Omit to auto-bind the current job"),
+                jobIds: z.array(z.string()).optional().describe("Fan-out: wait on this set instead"),
+                all: z.boolean().optional().describe("With jobIds: wait for every one, not just the first"),
+                maxMin: z
+                    .number()
+                    .min(0.05)
+                    .max(30)
+                    .default(2)
+                    .describe(
+                        "Bound in minutes; the default 2 is a quick check. Raise it only when the wait is genuinely all that is left; hard cap 30",
+                    ),
                 stallMin: z.number().min(0.05).default(5),
             },
         },
-        (a) => scripted(JOBS_EXIT, () => runPwsh("wait-job.ps1", mcpArgv.jobWait(a), { timeoutMs: 660_000 })),
+        (a) => scripted(JOBS_EXIT, () => runPwsh("wait-job.ps1", mcpArgv.jobWait(a), { timeoutMs: 1_920_000 })),
     );
     server.registerTool(
         "job_list",
         {
-            description: "List registered background jobs (id, label, state, runtime, log). Read-only.",
+            description:
+                "List registered background jobs (id, label, state, runtime, log). Read-only and instant (never blocks): this is the progress check to use WHILE you still have work, instead of job_wait.",
             inputSchema: {
                 all: z.boolean().default(false).describe("Include finished jobs older than 24 h"),
                 json: z.boolean().default(false),
