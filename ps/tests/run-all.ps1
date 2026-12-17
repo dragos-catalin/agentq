@@ -612,10 +612,16 @@ function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [st
   # over the gate log now carries the values.
   $fails = @()
   for ($i = 0; $i -lt $Lines.Count; $i++) {
-    if ("$($Lines[$i])" -notmatch '^\s*(FAIL)\b') { continue }
+    # CASE-SENSITIVE on purpose (2026-12-17): the suite conventions are `PASS <name>` / `FAIL <name>`
+    # in UPPERCASE for a check result, and `pass=N` / `fail=N` in lowercase for the suite's own final
+    # summary. A case-insensitive match therefore counted the suite's own `fail=0` summary line as a
+    # failure - measured in a land gate: `gate suites exist exit=0 pass=75 fail=1` and
+    # `git net timeout exit=0 pass=21 fail=1`, both green alone, with a bogus indented `fail=0` block
+    # printed under them. `-cnotmatch` keeps every real check line and drops the summary line.
+    if ("$($Lines[$i])" -cnotmatch '^\s*(FAIL)\b') { continue }
     $block = "$($Lines[$i])".TrimEnd()
     for ($j = $i + 1; $j -lt $Lines.Count; $j++) {
-      if ("$($Lines[$j])" -match '^\s*(PASS|FAIL|ok)\b') { break }
+      if (("$($Lines[$j])" -cmatch '^\s*(PASS|FAIL)\b') -or ("$($Lines[$j])" -match '^\s*ok\b')) { break }
       if ("$($Lines[$j])".Trim()) { $block += ' | ' + "$($Lines[$j])".Trim() }
     }
     $fails += $block
@@ -643,7 +649,7 @@ function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [st
   # t0/t1 go AFTER every field scripts and humans parse, like the pool note: a window that stands alone in
   # the run is that suite's own cost even under -Parallel (see Start-Suite).
   $span = if ($T0 -and $T1) { " t0=$T0 t1=$T1" } else { '' }
-  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { $_ -match '^\s*(PASS|ok)\b' }).Count, $fails.Count, $Sec, $span, $costNote)
+  Write-Host ("{0,-15} exit={1} pass={2} fail={3} sec={4}{5}{6}" -f $Name, $Code, @($Lines | Where-Object { ("$_" -cmatch '^\s*PASS\b') -or ("$_" -match '^\s*ok\b') }).Count, $fails.Count, $Sec, $span, $costNote)
   $fails | ForEach-Object { Write-Host "   $_" }
   if ($TimedOut) { Write-Host "   TIMEOUT after $TimeoutMin min" }
   $failed = [bool]($Code -or $TimedOut)
