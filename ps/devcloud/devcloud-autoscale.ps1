@@ -231,6 +231,30 @@ function Invoke-VmAction([string]$project, [string]$zone, [string]$vm, [string]$
   if ($r.exit -ne 0) { return @{ ok = $false; why = ($r.err -split "`n" | Select-Object -First 1) } }
   @{ ok = $true; why = '' }
 }
+# ONE pass over the whole fleet (2026-12-17): a per-member gcloud probe cost ~5 calls x 21 groups and
+# the first real -All tick took >17 min for THREE groups under the credential-lock contention this
+# machine sees - a janitor that cannot finish before its next 5-min fire is not a janitor. Two calls
+# replace ~80: one recursive listing of ws/ (queue depth per workspace = count of its queue entries)
+# and one instances list per project (every VM state at once). Heartbeats stay per-member, and only
+# for the groups actually being processed. A failed read is $null = not measured, never 0.
+function Get-FleetSnapshot {
+  $proj = if ($registry.Count) { @($registry.Values | ForEach-Object { $_.project } | Sort-Object -Unique) } else { @('codai-training') }
+  $snap = @{ depth = @{}; state = @{}; projects = $proj; ok = $true }
+  $r = Gcloud @('storage', 'ls', '--recursive', "gs://$($Bucket -replace '^gs://', '')/ws/", '--quiet') 120
+  if ($r -and $r.exit -eq 0) {
+    foreach ($ln in @($r.out -split "`n")) {
+      $m = [regex]::Match($ln.Trim(), "/ws/([^/]+)/queue/[^/]+$")
+      if ($m.Success) { $w = $m.Groups[1].Value; $snap.depth[$w] = [int]($snap.depth[$w]) + 1 }
+    }
+  } else { $snap.ok = $false }
+  foreach ($p in $proj) {
+    $ri = Gcloud @('compute', 'instances', 'list', '--project', $p, '--format', 'json') 120
+    if ($ri -and $ri.exit -eq 0) {
+      try { foreach ($inst in @($ri.out | ConvertFrom-Json)) { if ($inst.name -match '^ws-(.+)$') { $snap.state[$Matches[1]] = "$($inst.status)" } } } catch {}
+    } else { $snap.ok = $false }
+  }
+  $snap
+}
 
 # --- state ----------------------------------------------------------------------------------------
 function Read-State([string]$stem) {
@@ -256,7 +280,7 @@ function Write-LoadMap([hashtable]$map, [string]$at) {
 }
 
 # --- one group pass -------------------------------------------------------------------------------
-function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hashtable]$loadmap) {
+function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hashtable]$loadmap, $snap) {
   $pol = Get-AutoPolicy $stem
   $members = @(Get-GroupMembers @($registry.Keys) $stem)
   if ($env:AGENTQ_AUTOSCALE_DEBUG) { Warn ("dbg stem=$stem regKeys=" + (@($registry.Keys).Count) + " members=" + $(if ($null -eq $members) { 'NULL' } else { @($members).GetType().Name + '[' + (@($members) -join '|') + ']' })) }
@@ -266,13 +290,16 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
   $rows = @()
   foreach ($m in $members) {
     $proj = $registry[$m].project; $zone = $registry[$m].zone
-    $depth = Get-QueueDepth $m
+    # Depth and VM state come from the ONE fleet snapshot; only heartbeats and busy markers are
+    # per-member, and only for the groups a tick actually processes. A snapshot that failed degrades to
+    # the old per-member reads (slow but honest), never to zeros.
+    $depth = if ($snap -and $snap.ok) { if ($snap.depth.ContainsKey($m)) { [int]$snap.depth[$m] } else { 0 } } else { Get-QueueDepth $m }
     $hbRaw = Get-Obj "ws/$m/heartbeat"
     $freeGB = $null; $idleSec = $null; $hbAge = $null; $hbState = $null
     if ($hbRaw -and $hbRaw.Trim()) { try { $hb = $hbRaw | ConvertFrom-Json; if ($hb.at) { $hbAge = [int][math]::Round(($now - ([DateTime]$hb.at).ToUniversalTime()).TotalSeconds) }; $hbState = "$($hb.state)"; if ($null -ne $hb.freeGB) { $freeGB = [double]$hb.freeGB }; if ($null -ne $hb.idleSec) { $idleSec = [int]$hb.idleSec } } catch {} }
     $busyMark = Get-Obj "ws/$m/busy"
     $busy = ($hbState -eq 'busy') -or ($busyMark -and $busyMark.Trim().Length -gt 0)
-    $vst = Get-VmState $proj $zone "ws-$m"
+    $vst = if ($snap -and $snap.state.ContainsKey($m)) { $snap.state[$m] } else { Get-VmState $proj $zone "ws-$m" }
     $rows += [pscustomobject]@{ name = $m; project = $proj; zone = $zone; state = "$vst"; depth = $depth; busy = [bool]$busy; freeGB = $freeGB; idleSec = $idleSec; heartbeatAgeSec = $hbAge; role = $(if ($m -eq $stem) { 'primary' } else { 'member' }) }
     if ($loadmap -and $null -ne $depth) { $loadmap[$m] = @{ depth = [int]$depth; busy = [bool]$busy; state = "$vst"; freeGB = $freeGB } }
   }
@@ -388,22 +415,28 @@ if ($All) { $stems = @($registry.Keys | ForEach-Object { Get-WsStem $_ } | Sort-
 elseif ($Ws) { $stems = @(Get-WsStem $Ws) }
 if ($Demand -and -not $Ws) { Warn 'devcloud-autoscale: -Demand needs -Ws <name>'; exit 2 }
 $docs = @()
+# The fleet snapshot costs two gcloud calls (all queue depths + all VM states); every group reuses it,
+# including a targeted -Ws tick. A snapshot that failed degrades to the old per-member reads.
+$snap = Get-FleetSnapshot
+if (-not $snap.ok) { Warn 'autoscale: fleet snapshot incomplete (falling back to per-member reads)' }
 foreach ($stem in $stems) {
   $pol = Get-AutoPolicy $stem
   if (-not $pol.enabled) { continue }
-  # In -All mode, skip a group with nothing to do BEFORE paying per-member reads: a cheap queue probe per
-  # member and a family name probe decide whether the tick looks further. -Demand/-Ws always process.
-  if ($All -and -not $Demand) {
+  # In -All mode, skip a group with nothing to do BEFORE paying per-member reads. The snapshot already
+  # carries every queue depth, so the probe is free; a group with SIBLINGS is still processed when idle
+  # (its parked members are what scale-down, the wedge reset and the disk alarm exist for), a lone
+  # primary is not. -Demand/-Ws always process, and a failed snapshot processes everything (honest).
+  if ($All -and -not $Demand -and $snap.ok) {
     $members = @(Get-GroupMembers @($registry.Keys) $stem)
-    $any = $false
-    foreach ($m in $members) { $d = Get-QueueDepth $m; if ($null -eq $d -or $d -gt 0) { $any = $true; break } }
-    if (-not $any) {
+    $queued = 0
+    foreach ($m in $members) { if ($snap.depth.ContainsKey($m)) { $queued += [int]$snap.depth[$m] } }
+    if ($queued -eq 0 -and $members.Count -le 1) {
       Say "autoscale: $stem idle (no queued jobs)"
       continue
     }
   }
   Say "autoscale: $stem ..."
-  try { $d = Invoke-GroupTick $stem $Apply $Demand $loadmap; if ($d) { $docs += $d } } catch {
+  try { $d = Invoke-GroupTick $stem $Apply $Demand $loadmap $snap; if ($d) { $docs += $d } } catch {
     $script:Fail = 1; Warn "autoscale: $stem tick failed: $($_.Exception.Message)"
     if ($env:AGENTQ_AUTOSCALE_DEBUG) { Warn ($_.ScriptStackTrace); Warn ($_.InvocationInfo.PositionMessage) }
   }
