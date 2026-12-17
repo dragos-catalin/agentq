@@ -212,6 +212,7 @@
       "gate suites exist",
       "install drift",
       "profiler regression",
+      "land revert guard",
       "console flash catcher"
     ]
   },
