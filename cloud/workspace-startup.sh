@@ -15,10 +15,15 @@ md() { curl -fsS -H 'Metadata-Flavor: Google' "http://metadata.google.internal/c
 # (no runner -> a RUNNING node that never claims a job). Every retry refreshes the lists first.
 apt_install() {
   for i in 1 2 3; do
-    apt-get update -o Acquire::Retries=3 || true
+    # Wipe the baked lists, do not trust "Hit" (measured 2026-12-17): the image ships lists that
+    # answer every mirror with Hit while `universe` is effectively absent, so install fails in ~1 s
+    # with "Unable to locate package" no matter how often apt-get update runs. A real re-download
+    # costs ~30 s and is the only state that is known-good.
+    if [ "$i" = "1" ]; then apt-get update -o Acquire::Retries=3 || true; else rm -rf /var/lib/apt/lists/*; apt-get update -o Acquire::Retries=3 || true; fi
     if apt-get install -y --no-install-recommends "$@"; then return 0; fi
     echo "startup: apt install failed (attempt $i) - refreshing lists and retrying"
-    rm -rf /var/lib/apt/lists/partial
+    ls /var/lib/apt/lists/ 2>/dev/null | head -20
+    grep -rh '^Components\|^Suites' /etc/apt/sources.list.d/ /etc/apt/sources.list 2>/dev/null | head -10
     sleep 5
   done
   return 1
