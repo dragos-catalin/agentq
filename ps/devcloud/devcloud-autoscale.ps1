@@ -269,14 +269,22 @@ function Write-State([string]$name, $doc) {
   [IO.File]::Move($t, $f, $true)
 }
 function Read-LoadMap {
-  $f = Join-Path $StateDir 'loadmap.json'
+  # Under a SUBDIRECTORY on purpose (2026-12-17): the hub's Cloud-lanes panel reads every top-level
+  # *.json in this directory as one lane row, and the map is not a lane. Placement reads it through
+  # the same private path.
+  $f = Join-Path $StateDir '_map\loadmap.json'
   if (-not (Test-Path -LiteralPath $f)) { return @{} }
   try { $o = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json; $h = @{}; foreach ($p in $o.ws.PSObject.Properties) { $h[$p.Name] = @{ depth = [int]$p.Value.depth; busy = [bool]$p.Value.busy; state = "$($p.Value.state)"; freeGB = $p.Value.freeGB } }; return $h } catch { @{} }
 }
 function Write-LoadMap([hashtable]$map, [string]$at) {
   $ws = [ordered]@{}
   foreach ($k in ($map.Keys | Sort-Object)) { $ws[$k] = $map[$k] }
-  Write-State 'loadmap' ([ordered]@{ updatedAt = $at; ws = $ws })
+  $dir = Join-Path $StateDir '_map'
+  if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+  $f = Join-Path $dir 'loadmap.json'
+  $t = "$f.tmp"
+  [IO.File]::WriteAllText($t, (([ordered]@{ updatedAt = $at; ws = $ws }) | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+  [IO.File]::Move($t, $f, $true)
 }
 
 # --- one group pass -------------------------------------------------------------------------------

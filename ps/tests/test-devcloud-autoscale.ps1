@@ -90,7 +90,7 @@ $aq = Join-Path $PSScriptRoot 'agentq.ps1'
 if (-not (Test-Path -LiteralPath $aq)) { $aq = Join-Path $psDir 'bin\agentq.ps1' }
 if (Test-Path -LiteralPath $aq) {
   $atxt = Get-Content -LiteralPath $aq -Raw
-  Check 'agentq.ps1 placement reads the loadmap' ($atxt.Contains("autoscale\loadmap.json"))
+  Check 'agentq.ps1 placement reads the loadmap' ($atxt.Contains("autoscale\_map\loadmap.json"))
   Check 'agentq.ps1 has the cloud verb' ($atxt.Contains("-eq 'cloud'"))
   Check 'agentq.ps1 exempts cloud gates from the load hold' ($atxt.Contains('Test-CloudGateWrapper'))
 } else { Check 'agentq.ps1 found (repo layout)' $false $aq }
