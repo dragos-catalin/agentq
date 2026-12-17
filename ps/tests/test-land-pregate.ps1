@@ -57,7 +57,12 @@ function Slot([string]$branch) {
   Push-Location $repo
   try { $o = AQ lease -Purpose "work $branch" -Branch $branch -Ref origin/dev -Slot "task-$($script:slotN)" -Json } finally { Pop-Location }
   $l = $o -split "`n" | Where-Object { $_ -match '^\{.*leaseId' } | Select-Object -Last 1 | ConvertFrom-Json
-  if (-not $l -or -not $l.path) { throw "Slot '$branch' got no lease (exit $code): $o" }
+  # A refused/odd lease must be a DIAGNOSABLE red, not a silent death: the suite once ended with exit 1 and
+  # NOT ONE FAIL line (measured 2026-12-17: `exit=1 pass=47 fail=0` pooled AND alone at 05:57, so a reader
+  # could not tell what died). The cause is still open - the fixture's lease pattern was replayed against a
+  # private coord and 12 of 12 leases succeeded (.copilot-tmp\leaseprobe.ps1), so the refusal hypothesis is
+  # DEAD and this line is only the net for the next occurrence: it names the slot and the engine's own text.
+  if (-not $l -or -not $l.path) { Write-Host "FAIL Slot '$branch' got no lease (exit $code): $o" -ForegroundColor Red; $script:fail++; throw "Slot '$branch' got no lease (exit $code)" }
   git -C $l.path config core.autocrlf false
   $l
 }
