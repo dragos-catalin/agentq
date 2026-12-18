@@ -19,7 +19,12 @@ const cloud = path.resolve(here, "..", "cloud");
 const read = (p: string): string => fs.readFileSync(p, "utf8").replace(/\r\n/g, "\n");
 
 const runner = read(path.join(cloud, "runner-agent.mjs"));
-const siblings = [...runner.matchAll(/from\s+"\.\/([\w.-]+\.mjs)"/g)].map((m) => m[1]);
+// Group 1 of this pattern is always present, but noUncheckedIndexedAccess types it `string | undefined`
+// and the loop below (key, path.join, existsSync) cannot take an undefined - it broke `pnpm typecheck`
+// on CI (TS18048/TS2769/TS2345, 2026-12-18). The filter is a type predicate, not a silent drop.
+const siblings = [...runner.matchAll(/from\s+"\.\/([\w.-]+\.mjs)"/g)]
+    .map((m) => m[1])
+    .filter((n): n is string => Boolean(n));
 
 describe("devcloud runner delivery is complete", () => {
     it("found the runner's static sibling imports (a blind extractor must not pass)", () => {

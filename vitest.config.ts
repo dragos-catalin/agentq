@@ -6,5 +6,8 @@ export default defineConfig({
     // test suite found". tracker-lint's suite is written to run under BOTH
     // runners, so it is listed by name.
     // validate-registry's suite is dual-runner the same way and is listed alongside it.
-    test: { include: ["test/**/*.test.ts", "tools/tracker-lint.test.mjs", "tools/validate-registry.test.mjs"], testTimeout: 30_000 },
+    test: {
+        include: ["test/**/*.test.ts", "tools/tracker-lint.test.mjs", "tools/validate-registry.test.mjs"],
+        testTimeout: 30_000,
+    },
 });

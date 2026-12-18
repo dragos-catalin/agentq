@@ -42,6 +42,17 @@ function Put([string]$file, [string]$text) { [IO.Directory]::CreateDirectory((Sp
 function Sha([string]$file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash }
 function Ago([double]$min) { [DateTime]::UtcNow.AddMinutes(-$min) }
 function Get-DeadPid { for ($c = 4194300; $c -gt 1000; $c -= 4) { if (-not (Get-Process -Id $c -ErrorAction SilentlyContinue)) { return $c } }; throw 'no free pid' }
+# The REGISTERED check list, read from the tool's own usage refusal (`-Only <unknown>` names it on
+# stderr). Case 12 asserts that every registered check produced a row; deriving the list here is what
+# keeps that assertion from going stale - the previous form counted summaries against a constant, which
+# broke twice (ADR 0012, the machine-memory skip) and was stale again on 2026-12-18 (20 checks, a
+# constant of 11, red in CI and locally).
+function Get-RegisteredChecks {
+  $out = AQ doctor -Only '__doctor_suite__nosuch__'
+  $line = @($out -split "`n" | Where-Object { $_ -match '^\s*checks: ' }) | Select-Object -First 1
+  if (-not $line) { return @() }
+  @(($line -replace '^\s*checks:\s*', '') -split ',\s*' | Where-Object { $_ })
+}
 
 # ---- fixtures --------------------------------------------------------------------------------
 $coreSrc = [ordered]@{ 'bin\agentq.ps1' = "# core A`n"; 'bin\agentq-v2.ps1' = "# core B`n"; 'hooks\run-build.ps1' = "# hook C`n" }
@@ -364,11 +375,15 @@ try {
   Remove-Item Env:AGENTQ_DOCTOR_FAULT
   $crash = Rows $r 'stale-index-lock' 'warn'
   Check '12 crashed check -> one warn row "check crashed"' ($crash.Count -eq 1 -and $crash[0].detail -match '^check crashed: ') $raw
-  # The crashed stale-index-lock emits a warn finding INSTEAD of its summary, so one summary is missing.
-  # 10 summaries prove every other check ran. Counting them as a constant is what broke this check twice
-  # (ADR 0012 added lease-hygiene; 2026-11-21 added the machine-memory skip), so rows that only say
-  # "skipped (...)" are excluded: the number of checks that ACTUALLY ran is what this asserts.
-  Check '12 the other checks still ran' (@(Rows $r 'marks' 'warn').Count -eq 1 -and @($r.rows | Where-Object { $_.kind -eq 'summary' -and $_.detail -notmatch '^skipped \(' }).Count -eq 11 -and $code -eq 0) $raw
+  Check '12 the other checks still ran' (@(Rows $r 'marks' 'warn').Count -eq 1 -and $code -eq 0) $raw
+  # The invariant, stated the way it cannot go stale: EVERY registered check produced at least one row
+  # (a crashed check produces its crash row, a skipped one its "skipped (...)" summary; a check that
+  # reports NOTHING is the defect this catches - chat-hint did exactly that from a fresh state until
+  # 2026-12-18). The list comes from the tool itself, not from a constant.
+  $registered = @(Get-RegisteredChecks)
+  $reported = @($r.rows | ForEach-Object { $_.check } | Sort-Object -Unique)
+  $missing = @($registered | Where-Object { $reported -notcontains $_ })
+  Check '12b every registered check reported at least one row' ($registered.Count -ge 10 -and $missing.Count -eq 0) "registered=$($registered.Count) reported=$($reported.Count) missing: $($missing -join ', ')"
 
   # ---- 13 git-autosync health folded into the doctor ------------------------------------------------
   # The doctor does NOT re-implement git-autosync's checks: it runs the tool with -Doctor and folds the
@@ -522,7 +537,10 @@ try {
   $r = DJ -All -Src $srcPs
   Check '17a mapped to a registered workspace -> no warn' (@(Rows $r 'cloud-lanes' 'warn' | Where-Object { $_.subject -eq 'alpha' }).Count -eq 0) $raw
   Check '17b declares lanes but is unmapped -> warn naming the repo, exit still 0' (@(Rows $r 'cloud-lanes' 'warn' | Where-Object { $_.subject -eq 'beta' -and $_.detail -match 'stays LOCAL' }).Count -eq 1 -and $code -eq 0) $raw
-  Check '17c mapped to a workspace with no cloudRegistry entry -> warn' (@(Rows $r 'cloud-lanes' 'warn' | Where-Object { $_.subject -eq 'gamma' -and $_.detail -match 'no cloudRegistry entry' }).Count -eq 1) $raw
+  # The finding text is "mapped to workspace(s) 'wsZ' none of which has a cloudRegistry entry (project +
+  # zone)": the old pattern 'no cloudRegistry entry' is NOT a substring of it, so this case was red on
+  # every run (CI, 2026-12-18) while the tool behaved exactly as intended.
+  Check '17c mapped to a workspace with no cloudRegistry entry -> warn' (@(Rows $r 'cloud-lanes' 'warn' | Where-Object { $_.subject -eq 'gamma' -and $_.detail -match 'none of which has a cloudRegistry entry' }).Count -eq 1) $raw
   Check '17d a profile inside a nested workspace is still found' (@(Rows $r 'cloud-lanes' 'warn' | Where-Object { $_.subject -eq 'delta' }).Count -eq 1) $raw
   Check '17e the summary counts every repo found, mapped or not' (@($r.rows | Where-Object { $_.check -eq 'cloud-lanes' -and $_.kind -eq 'summary' -and $_.detail -match '^4 repo\(s\) declare devcloud lanes: 1 reachable in the cloud, 2 unmapped, 1 mapped to an unregistered workspace$' }).Count -eq 1) $raw
   Check '17f with -All the reachable repos are listed with their lanes' (@(Rows $r 'cloud-lanes' 'ok' | Where-Object { $_.subject -eq 'alpha' -and $_.detail -match 'cloud wsA: 1 lane\(s\) \[gate\]' }).Count -eq 1) $raw

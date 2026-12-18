@@ -1025,7 +1025,11 @@ function Test-DoctorChatHint {
     # Report it (summary only; it is a documented residual, not a fault).
     Add-DoctorSummary 'chat-hint' "machine-wide hint only (.last-<host>.json absent): .last.json names $(& $short $lastId) (written $lastAt) - a sibling chat may have written it; agentq resolves $(& $short $resolved). Residual: the guard writes the per-window hint only where .Parent is cheap (PowerShell 7); under the 5.1 hook it is skipped by design (CIM ~1557 ms/tool call)"
   } else {
-    # No hint on disk at all (a fresh state): nothing to report, and nothing that should move any count.
+    # A fresh state has no hint on disk yet. Say so instead of staying silent: every REGISTERED check
+    # must produce exactly one row per scope, or a reader cannot tell "this check ran and found nothing
+    # worth flagging" from "this check never ran" - and the doctor suite asserts that invariant (it went
+    # red in CI on 2026-12-18 because this path emitted nothing, the only check of the twenty that did).
+    Add-DoctorSummary 'chat-hint' "no hint on disk (fresh state): agentq resolves $(& $short $resolved)"
   }
 }
 function Invoke-Doctor {

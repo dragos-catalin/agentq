@@ -1045,17 +1045,21 @@ function Sync-Repo([string]$r) {
     G $r checkout-index -f -- $sv.p
     if ($LASTEXITCODE) { return @{ code = 3; msg = "refuse: could not refresh stale copy $($sv.p); nothing moved" } }
   }
-  # OWNER RULE (2026-12-16): the tree keeps the file. An entry in $untrackedHit is BY DEFINITION a
-  # byte-identical copy of an upstream-added path (that equality is what put it here), so the index
-  # entry the move wants is the very blob the file already holds: stage it AS TRACKED at that content
-  # and the following read-tree finds index == target and leaves the path alone. The old code deleted
-  # the file instead, which is what made an identical file vanish for no gain. (`hash-object -w` kept
-  # the blob reachable before; the file itself now stays too.)
+  # OWNER RULE (2026-12-16): the tree keeps the file - an untracked copy of an upstream-added path must
+  # NOT vanish. An entry in $untrackedHit holds no unique work (its blob is one upstream wrote), so the
+  # move may adopt upstream's bytes; what it may not do is delete the file.
+  # The index entry staged here must therefore be the TARGET's (mode + blob) and the worktree materialised
+  # to it, exactly like the $superseded loop: only then does the two-tree read-tree below see
+  # index == target and leave the path alone. Staging the LOCAL blob instead (the 2026-12-16 form) was
+  # correct only for a copy byte-identical to the target; when the local copy was an OLDER upstream
+  # version - the case test 4d pins - the index equalled neither HEAD nor target and read-tree refused
+  # "Entry 'n.txt' would be overwritten by merge. Cannot merge." (measured 2026-12-18, locally and on CI,
+  # the file left STAGED). `hash-object -w` keeps the old bytes reachable either way.
   foreach ($u in $untrackedHit) {
     G $r hash-object -w -- $u.p | Out-Null
     $ls = (G $r ls-tree $target -- $u.p) -split '\s+'
     if ($ls -and $ls.Count -ge 3) {
-      G $r update-index --add --cacheinfo "$($ls[0]),$($u.w),$($u.p)"
+      G $r update-index --add --cacheinfo "$($ls[0]),$($ls[2]),$($u.p)"
       G $r checkout-index -f -- $u.p
     }
   }

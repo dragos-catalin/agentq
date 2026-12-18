@@ -180,6 +180,17 @@ Ok (((Get-Content "$($r.a)\n.txt" -Raw) -replace "`r", '') -eq "n2`n") '4d took 
 $r = Fresh; Push-B $r 'n.txt' "theirs`n"; W "$($r.a)\n.txt" "mine`n"; $h = git -C $r.a rev-parse HEAD
 Ok ((Run $r) -eq 3) '4e refused'; Ok ((Get-Content "$($r.a)\n.txt" -Raw) -eq "mine`n") '4e file intact'; Ok ((git -C $r.a rev-parse HEAD) -eq $h) '4e HEAD unchanged'
 
+# 4d2 UNTRACKED copy BYTE-IDENTICAL to the target (OWNER RULE 2026-12-16): the file must not vanish; the
+# move keeps it in place, now tracked, and reaches the target with a clean tree. Pinned next to 4d
+# because the two paths share one loop in the tool: a fix for the older-version case that deletes the
+# file again would turn this red.
+$r = Fresh; Push-B $r 'n.txt' "same`n"; W "$($r.a)\n.txt" "same`n"; Push-B $r 'y.txt' "y2`n"
+Ok ((Run $r) -eq 0) '4d2 exit 0'; Ok ((git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main)) '4d2 at origin'
+Ok ((Test-Path -LiteralPath "$($r.a)\n.txt")) '4d2 the identical untracked file did NOT vanish'
+Ok (((Get-Content "$($r.a)\n.txt" -Raw) -replace "`r", '') -eq "same`n") '4d2 content kept'
+Ok (((git -C $r.a ls-files n.txt) -join '') -eq 'n.txt') '4d2 now tracked'
+Ok (-not (git -C $r.a status --porcelain)) '4d2 tree clean'
+
 # 4f staged whitespace-only reflow (aborted commit, prettier), worktree == HEAD, upstream changes file -> moved
 $r = Fresh; W "$($r.a)\t.md" "a  |  b`n"; git -C $r.a add t.md; git -C $r.a commit -qm 'tbl'; git -C $r.a push -q origin main 2>$null; git -C $r.b pull -q 2>$null
 W "$($r.a)\t.md" "a | b`n"; git -C $r.a add t.md; W "$($r.a)\t.md" "a  |  b`n"; Push-B $r 't.md' "a  |  b`nnew`n"

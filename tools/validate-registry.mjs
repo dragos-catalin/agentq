@@ -368,7 +368,14 @@ function validateItems(schemaDoc, io, args, candidates, missingRoots) {
         try {
             entry = scanRepo(dir);
         } catch (e) {
-            results.push({ repo: basename(dir), root: dir, ok: false, checked: 0, invalid: 0, errors: [`threw: ${e.message}`] });
+            results.push({
+                repo: basename(dir),
+                root: dir,
+                ok: false,
+                checked: 0,
+                invalid: 0,
+                errors: [`threw: ${e.message}`],
+            });
             continue;
         }
         if (!entry) continue;
@@ -389,7 +396,15 @@ function validateItems(schemaDoc, io, args, candidates, missingRoots) {
     if (args.json) {
         io.log(
             JSON.stringify(
-                { schema: args.schema, def: "trackerItem", mode: "items", repos: results.length, items: total, invalid: bad.length, results },
+                {
+                    schema: args.schema,
+                    def: "trackerItem",
+                    mode: "items",
+                    repos: results.length,
+                    items: total,
+                    invalid: bad.length,
+                    results,
+                },
                 null,
                 2,
             ),

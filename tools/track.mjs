@@ -1040,7 +1040,9 @@ function staleClones(parents, repos, adopted) {
         } catch {
             continue;
         }
-        const r = spawnSync("git", ["-C", dir, "cat-file", "-e", "origin/main:.agentq/trackers.json"], { stdio: "ignore" });
+        const r = spawnSync("git", ["-C", dir, "cat-file", "-e", "origin/main:.agentq/trackers.json"], {
+            stdio: "ignore",
+        });
         if (r.status === 0) stale.push(dir);
     }
     return stale.sort();

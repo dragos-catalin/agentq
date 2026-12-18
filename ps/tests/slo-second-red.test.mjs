@@ -97,7 +97,8 @@ const notesOf = (row) => row.slice(NOTES_COL).join(",");
 // The canonical, labelled shape the row must keep stating. Deliberately anchored on the row's own
 // phrases (not on "any number"): these are the numbers a reader and this ratchet both rely on, and a
 // re-wording that drops them is exactly the silent-forgetting this suite exists to catch.
-const PCT_RE = /1-day startProbeBucketsPct\s+([0-9]+(?:\.[0-9]+)?)[\s\S]*?7-day\s+([0-9]+(?:\.[0-9]+)?)[\s\S]*?14-day\s+([0-9]+(?:\.[0-9]+)?)/;
+const PCT_RE =
+    /1-day startProbeBucketsPct\s+([0-9]+(?:\.[0-9]+)?)[\s\S]*?7-day\s+([0-9]+(?:\.[0-9]+)?)[\s\S]*?14-day\s+([0-9]+(?:\.[0-9]+)?)/;
 const LOST_RE = /slotsLostLiveChat\s+([0-9]+)\s*\(1-day\)\s*\/\s*([0-9]+)\s*\(7-day\)\s*\/\s*([0-9]+)\s*\(14-day\)/;
 
 let baseline;
@@ -142,30 +143,30 @@ for (const w of windows) {
     const l = current.slotsLostLiveChat[w];
     console.log(
         `  ${w.padEnd(6)}startProbeBucketsPct ${num(p).padEnd(7)}(target >= ${num(targetPct)}, gap ${gap(p - targetPct)})` +
-            `   slotsLostLiveChat ${num(l).padEnd(5)}(target = ${num(targetLost)}, gap ${gap(l - targetLost)})`
+            `   slotsLostLiveChat ${num(l).padEnd(5)}(target = ${num(targetLost)}, gap ${gap(l - targetLost)})`,
     );
 }
 console.log(
     `  frozen floor (${baseline.frozen}): startProbeBucketsPct ${windows.map((w) => num(baseline.startProbeBucketsPct?.[w])).join(" / ")},` +
-        ` slotsLostLiveChat ${windows.map((w) => num(baseline.slotsLostLiveChat?.[w])).join(" / ")}`
+        ` slotsLostLiveChat ${windows.map((w) => num(baseline.slotsLostLiveChat?.[w])).join(" / ")}`,
 );
 
 ok("baseline: pins the three windows for both metrics and their two targets", () => {
     assert.deepEqual(
         windows,
         ["24h", "168h", "336h"],
-        `the baseline must pin 24h/168h/336h, got ${JSON.stringify(windows)} - fix ${baselinePath}`
+        `the baseline must pin 24h/168h/336h, got ${JSON.stringify(windows)} - fix ${baselinePath}`,
     );
     for (const w of windows) {
         assert.equal(
             typeof baseline.startProbeBucketsPct?.[w],
             "number",
-            `baseline.startProbeBucketsPct.${w} is not a number - fix ${baselinePath}`
+            `baseline.startProbeBucketsPct.${w} is not a number - fix ${baselinePath}`,
         );
         assert.equal(
             typeof baseline.slotsLostLiveChat?.[w],
             "number",
-            `baseline.slotsLostLiveChat.${w} is not a number - fix ${baselinePath}`
+            `baseline.slotsLostLiveChat.${w} is not a number - fix ${baselinePath}`,
         );
     }
     assert.equal(targetPct, 95, `baseline target for startProbeBucketsPct must be 95 - fix ${baselinePath}`);
@@ -177,7 +178,7 @@ ok("csv: exactly one OQ-004 row", () => {
     assert.equal(
         oq004.length,
         1,
-        `${csvPath} must carry exactly one OQ-004 row, found ${oq004.length} - without it the second red is unguarded`
+        `${csvPath} must carry exactly one OQ-004 row, found ${oq004.length} - without it the second red is unguarded`,
     );
 });
 
@@ -187,7 +188,7 @@ ok("csv: the OQ-004 row still states all three startProbeBucketsPct values", () 
         pctMatch,
         `the OQ-004 row no longer states its three window percentages in the form ` +
             `"1-day startProbeBucketsPct <v> ... 7-day <v> ... 14-day <v>" - the second red cannot be ` +
-            `checked. Re-add them to the row, or update the pattern in ps/tests/slo-second-red.test.mjs (${csvPath})`
+            `checked. Re-add them to the row, or update the pattern in ps/tests/slo-second-red.test.mjs (${csvPath})`,
     );
 });
 
@@ -197,7 +198,7 @@ ok("csv: the OQ-004 row still states all three slotsLostLiveChat values", () => 
         lostMatch,
         `the OQ-004 row no longer states its three lost-chat counts in the form ` +
             `"slotsLostLiveChat <v> (1-day) / <v> (7-day) / <v> (14-day)" - the second red cannot be ` +
-            `checked. Re-add them to the row, or update the pattern in ps/tests/slo-second-red.test.mjs (${csvPath})`
+            `checked. Re-add them to the row, or update the pattern in ps/tests/slo-second-red.test.mjs (${csvPath})`,
     );
 });
 
@@ -207,13 +208,13 @@ for (const w of windows) {
         const now = current.startProbeBucketsPct[w];
         assert.ok(
             typeof now === "number",
-            `the OQ-004 row no longer states ${w} startProbeBucketsPct, so it cannot be checked (${csvPath})`
+            `the OQ-004 row no longer states ${w} startProbeBucketsPct, so it cannot be checked (${csvPath})`,
         );
         assert.ok(
             now >= base,
             `ratchet: ${w} startProbeBucketsPct is ${now}, BELOW the frozen baseline ${base} - the probe-bucket ` +
                 `share regressed (OQ-004, ${csvPath}). Fix the cause, or re-freeze ${baselinePath} deliberately if ` +
-                `the drop is understood`
+                `the drop is understood`,
         );
     });
 }
@@ -224,13 +225,13 @@ for (const w of windows) {
         const now = current.slotsLostLiveChat[w];
         assert.ok(
             typeof now === "number",
-            `the OQ-004 row no longer states ${w} slotsLostLiveChat, so it cannot be checked (${csvPath})`
+            `the OQ-004 row no longer states ${w} slotsLostLiveChat, so it cannot be checked (${csvPath})`,
         );
         assert.ok(
             now <= base,
             `ratchet: ${w} slotsLostLiveChat is ${now}, ABOVE the frozen baseline ${base} - chats are being lost ` +
                 `more often than when the red was frozen (OQ-004, ${csvPath}). Fix the cause, or re-freeze ` +
-                `${baselinePath} deliberately if the rise is understood`
+                `${baselinePath} deliberately if the rise is understood`,
         );
     });
 }
@@ -238,15 +239,19 @@ for (const w of windows) {
 // Advisory only - an improvement is never a failure. It only means the frozen floor is looser than
 // reality and should be tightened on the next deliberate re-freeze.
 const beatingPct = windows.filter(
-    (w) => typeof current.startProbeBucketsPct[w] === "number" && current.startProbeBucketsPct[w] > baseline.startProbeBucketsPct?.[w]
+    (w) =>
+        typeof current.startProbeBucketsPct[w] === "number" &&
+        current.startProbeBucketsPct[w] > baseline.startProbeBucketsPct?.[w],
 );
 const beatingLost = windows.filter(
-    (w) => typeof current.slotsLostLiveChat[w] === "number" && current.slotsLostLiveChat[w] < baseline.slotsLostLiveChat?.[w]
+    (w) =>
+        typeof current.slotsLostLiveChat[w] === "number" &&
+        current.slotsLostLiveChat[w] < baseline.slotsLostLiveChat?.[w],
 );
 if (beatingPct.length || beatingLost.length) {
     console.log(
         `note: the row beats the frozen floor (startProbeBucketsPct ${beatingPct.join(", ") || "none"};` +
-            ` slotsLostLiveChat ${beatingLost.join(", ") || "none"}) - safe to tighten ${baselinePath} on the next re-freeze`
+            ` slotsLostLiveChat ${beatingLost.join(", ") || "none"}) - safe to tighten ${baselinePath} on the next re-freeze`,
     );
 }
 

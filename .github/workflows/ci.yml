@@ -42,6 +42,13 @@ jobs:
       AGENTQ_TEST_SKIP: ""
       RIPGREP_VERSION: "15.2.0"
       RIPGREP_SHA256: "71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5"
+      # The Node tools under tools/*.mjs (track.mjs, tracker-lint.mjs, validate-registry.mjs) import the
+      # ledger engine from @codwen/standard. Its resolver takes this root FIRST, and the devDependency's
+      # folder is exactly a root with src/ledger.mjs - so the suites load the SAME engine the node job
+      # uses, and the tools this job installs into a throwaway folder (the `install` suite probes them
+      # with node) resolve it too. Without it, a runner that has no sibling checkout of `standard` fails
+      # the `trackers` and `install` suites at import time (CI, 2026-12-18).
+      CODWEN_STANDARD: ${{ github.workspace }}/node_modules/@codwen/standard
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,10 +59,17 @@ jobs:
           # (2026-11-27). The repo is small; the full fetch costs a few seconds.
           fetch-depth: 0
           persist-credentials: false
+      # pnpm must exist before setup-node so its store can be cached; the same pinned build the shared
+      # node job uses.
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
       # flakes, store and slo are node scripts; store needs node:sqlite (Node 22.5 or newer).
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .nvmrc
+          cache: pnpm
+      # The one devDependency the PowerShell suites' Node tools import (see CODWEN_STANDARD above).
+      - name: Install (workspace deps; the ledger engine the tools import)
+        run: pnpm install --frozen-lockfile
       # The suites create throwaway repositories and commit in them.
       - name: Git settings for the test repositories
         run: |

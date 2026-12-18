@@ -38,54 +38,73 @@ if ($v) { "EXIT=$($v.Exit);OUT=$($v.Out)" } else { 'NULL' }`;
     });
 }
 
-describe.skipIf(!hasPwsh)("hook-pre Invoke-AxiomDaemonGate", () => {
-    beforeAll(async () => {
-        server = createServer((req, res) => {
-            const chunks: Buffer[] = [];
-            req.on("data", (c: Buffer) => chunks.push(c));
-            req.on("end", () => {
-                seen = { url: req.url, cwd: String(req.headers["x-axiom-cwd"]), body: Buffer.concat(chunks).toString() };
-                if (mode === "status") {
-                    res.writeHead(421).end("outside");
-                    return;
-                }
-                const nonce = String(req.headers["x-axiom-nonce"]);
-                const body = Buffer.from(out, "utf8");
-                const sha = createHash("sha256").update(body).digest("hex");
-                let mac = createHmac("sha256", key).update(`${nonce}\n2\n${sha}`).digest("hex");
-                if (mode === "badmac") mac = mac.replace(/^./, mac[0] === "0" ? "1" : "0");
-                res.writeHead(200, { "x-axiom-exit": "2", "x-axiom-mac": mac, "content-length": body.length });
-                res.end(body);
+describe.skipIf(!hasPwsh)(
+    "hook-pre Invoke-AxiomDaemonGate",
+    () => {
+        beforeAll(async () => {
+            server = createServer((req, res) => {
+                const chunks: Buffer[] = [];
+                req.on("data", (c: Buffer) => chunks.push(c));
+                req.on("end", () => {
+                    // `req.url` is string | undefined in the types but a server request always carries one;
+                    // `?? ""` keeps the assignment inside the declared optional-string shape under
+                    // exactOptionalPropertyTypes (TS2375 broke `pnpm typecheck` on CI, 2026-12-18).
+                    seen = {
+                        url: req.url ?? "",
+                        cwd: String(req.headers["x-axiom-cwd"]),
+                        body: Buffer.concat(chunks).toString(),
+                    };
+                    if (mode === "status") {
+                        res.writeHead(421).end("outside");
+                        return;
+                    }
+                    const nonce = String(req.headers["x-axiom-nonce"]);
+                    const body = Buffer.from(out, "utf8");
+                    const sha = createHash("sha256").update(body).digest("hex");
+                    let mac = createHmac("sha256", key).update(`${nonce}\n2\n${sha}`).digest("hex");
+                    if (mode === "badmac") mac = mac.replace(/^./, mac[0] === "0" ? "1" : "0");
+                    res.writeHead(200, { "x-axiom-exit": "2", "x-axiom-mac": mac, "content-length": body.length });
+                    res.end(body);
+                });
             });
+            await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+            const port = (server.address() as { port: number }).port;
+            home = mkdtempSync(join(tmpdir(), "agentq-axgate-"));
+            mkdirSync(join(home, ".axiom"));
+            writeFileSync(
+                join(home, ".axiom", "daemon.json"),
+                JSON.stringify({
+                    protocol: 2,
+                    pid: 1,
+                    host: "127.0.0.1",
+                    port,
+                    version: "t",
+                    roots: [],
+                    key: key.toString("hex"),
+                }),
+            );
         });
-        await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-        const port = (server.address() as { port: number }).port;
-        home = mkdtempSync(join(tmpdir(), "agentq-axgate-"));
-        mkdirSync(join(home, ".axiom"));
-        writeFileSync(
-            join(home, ".axiom", "daemon.json"),
-            JSON.stringify({ protocol: 2, pid: 1, host: "127.0.0.1", port, version: "t", roots: [], key: key.toString("hex") }),
-        );
-    });
-    afterAll(() => {
-        server?.close();
-        if (home) rmSync(home, { recursive: true, force: true });
-    });
+        afterAll(() => {
+            server?.close();
+            if (home) rmSync(home, { recursive: true, force: true });
+        });
 
-    it("returns the daemon verdict when the MAC verifies", async () => {
-        mode = "ok";
-        expect(await runGate()).toBe(`EXIT=2;OUT=${out}`);
-        expect(seen.url).toBe("/v1/gate?a=--stdin&a=--fail-open&a=--format&a=auto");
-        expect(decodeURIComponent(seen.cwd ?? "")).toBe("E:\\a b");
-        expect(seen.body).toBe('{"tool_name":"x"}');
-    });
+        it("returns the daemon verdict when the MAC verifies", async () => {
+            mode = "ok";
+            expect(await runGate()).toBe(`EXIT=2;OUT=${out}`);
+            expect(seen.url).toBe("/v1/gate?a=--stdin&a=--fail-open&a=--format&a=auto");
+            expect(decodeURIComponent(seen.cwd ?? "")).toBe("E:\\a b");
+            expect(seen.body).toBe('{"tool_name":"x"}');
+        });
 
-    it("returns no verdict on a bad MAC or a non-200 answer", async () => {
-        for (const m of ["badmac", "status"] as const) {
-            mode = m;
-            seen = {};
-            expect(await runGate()).toBe("NULL");
-            expect(seen.url).toBeDefined();
-        }
-    });
-}, 60_000);
+        it("returns no verdict on a bad MAC or a non-200 answer", async () => {
+            for (const m of ["badmac", "status"] as const) {
+                mode = m;
+                seen = {};
+                expect(await runGate()).toBe("NULL");
+                expect(seen.url).toBeDefined();
+            }
+        });
+    },
+    60_000,
+);
