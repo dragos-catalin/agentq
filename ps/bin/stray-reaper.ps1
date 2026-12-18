@@ -32,6 +32,9 @@
   - %TEMP% anything else older than -TempDays (default 2)                    -> whole entry
   - E:\gh\.wt\_orphans, E:\gh\.wt\_bundles, older than 3 days                 -> whole entry
   - E:\gh\<repo>\.copilot-tmp\<dir>, older than 14 days                     -> whole entry
+  - *.log files over 1 GB anywhere under the agent scratch roots             -> the file alone
+    (E:\gh\.scratch, E:\gh\.copilot-tmp, .copilot-tmp-archive, .copilot-scratch,
+     <repo>\.copilot-tmp, at depth 1), not written in 48 h
 
 .AGENT WORK IS ARCHIVED FIRST (fail closed)
   Drive-root scratch dirs, C:\memories, C:\temp, E:\scratch, E:\gh\.scratch, the .wt rescue roots and
@@ -75,6 +78,10 @@ $now = Get-Date
 $cutMin = $now.AddHours(-$MinAgeHours)
 $cutFast = $now.AddHours(-$FastAgeHours)
 $cutTemp = $now.AddDays(-$TempDays)
+# A *.log over the cap is output, never state: 2026-12-17 a single verify15.log of 136.3 GB sat in
+# E:\gh\uvocash\.copilot-tmp for three days and no rule looked at FILES at all. 48 h, not 12: a
+# verification suite can legitimately write one of these for hours while it runs.
+$cutBigLog = $now.AddHours(-48)
 
 # The pnpm store is PER DRIVE. E:\.pnpm-store\v11 is the live one (`pnpm store path`); a store left
 # on another drive root is orphaned only while no project lives there, so it is allowed but age-gated.
@@ -451,12 +458,27 @@ Get-ChildItem -LiteralPath 'E:\gh' -Directory -Force -ErrorAction SilentlyContin
   ForEach-Object {
     $tmp = Join-Path $_.FullName '.copilot-tmp'
     if (-not (Test-Path -LiteralPath $tmp)) { return }
+    # Its big stale log FILES, at this level or one below. The directory pass below never looks at a
+    # file, which is exactly how a 136.3 GB verify15.log stayed invisible to this tool (2026-12-17).
+    Get-ChildItem -LiteralPath $tmp -Recurse -Depth 1 -File -Force -Filter '*.log' -ErrorAction SilentlyContinue |
+      Where-Object { $_.Length -gt 1073741824 } |
+      ForEach-Object { Remove-Junk $_.FullName $cutBigLog @() $_ }
     Get-ChildItem -LiteralPath $tmp -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
       if ($_.Name -in $keepTmp) { return }
       if (Test-InUse $_.FullName) { $script:actions.Add("SKIP   (in use)      $($_.FullName)"); return }
       Remove-Junk $_.FullName $cutRepo @() $_ -Archive
     }
   }
+
+# 4b. The same big-stale-log rule over the OTHER scratch roots. Root set is deliberate: the sanctioned
+#     handout (E:\gh\.scratch, what scratch-dir.ps1 hands out), the two archive trees and the older
+#     scratch mirror. Depth 1 so a run's own log one level in is covered without walking 19.7M files.
+foreach ($root in @('E:\gh\.scratch', 'E:\gh\.copilot-tmp', 'E:\gh\.copilot-tmp-archive', 'E:\gh\.copilot-scratch')) {
+  if (-not (Test-Path -LiteralPath $root)) { continue }
+  Get-ChildItem -LiteralPath $root -Recurse -Depth 1 -File -Force -Filter '*.log' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Length -gt 1073741824 } |
+    ForEach-Object { Remove-Junk $_.FullName $cutBigLog @() $_ }
+}
 
 # Pack the loose objects this run wrote (one pack instead of thousands of files); never prunes refs.
 if (-not $Report -and $script:archived -gt 0) {
