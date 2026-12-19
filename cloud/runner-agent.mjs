@@ -263,6 +263,9 @@ async function gcsConfig() {
         // dirs + pinned tool jars so gates stay incremental. Default empty = only the warm caches below.
         cleanKeep: splitList(await attr("devcloud-clean-keep", "")),
         tmp: os.tmpdir(),
+        cancelPollMs: 5000,
+        // per-job liveness (jobs/<id>/alive) refresh, seconds; optional metadata, default 10
+        aliveSec: positiveOr(await attr("devcloud-alive-sec", "10"), 10),
     };
     if (!c.secretProject) c.secretProject = c.project;
     // Job checkouts (git checkout -f + clean -ffdx every job). On an interactive devbox /work/<repo> is the TEAM
@@ -291,7 +294,15 @@ function fsConfig(transport, opts = {}) {
         cleanKeep: opts.cleanKeep ?? splitList(env.DEVCLOUD_CLEAN_KEEP ?? ""),
         jobs: path.resolve(opts.jobs ?? env.DEVCLOUD_JOBS_DIR ?? work),
         tmp: path.resolve(opts.tmp ?? env.DEVCLOUD_TMP ?? os.tmpdir()),
+        cancelPollMs: positiveOr(opts.cancelPollMs, 5000),
+        aliveSec: positiveOr(opts.aliveSec ?? env.DEVCLOUD_ALIVE_SEC, 10),
     };
+}
+// A positive finite number, else the default: a typo in an env var or a metadata attribute must not turn a
+// timer into a busy loop (0, NaN) or switch it off.
+function positiveOr(v, dflt) {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : dflt;
 }
 function splitList(s) {
     return String(s)
@@ -354,7 +365,11 @@ function winScript(spec) {
         "",
     ].join("\r\n");
 }
+// Nothing to kill when a cancel lands BETWEEN two steps: no child is running then. That used to throw on
+// `p.pid` inside the cancel watcher - an unhandled rejection that took the whole agent down mid-job, with
+// no result published (2026-12-19). The watcher also stops the NEXT step from starting (see step()).
 function killTree(p) {
+    if (!p) return;
     if (isWin) {
         try {
             execFileSync("taskkill", ["/T", "/F", "/PID", String(p.pid)], { stdio: "ignore" });
@@ -369,6 +384,8 @@ function killTree(p) {
         p.kill("SIGKILL");
     }
 }
+// What a step() started after a cancel rejects with: the job ends with exit 125 and nothing new runs.
+class CancelledError extends Error {}
 
 // Free disk on the work volume, GB, or null when unreadable (never 0: "not measured" and "full" are
 // different facts - the autoscaler treats null as unknown, the disk alarm needs a real number).
@@ -540,18 +557,56 @@ async function clearStaleBusyOnStart() {
     }
 }
 
-// The tree the command will see, as a git tree id (lane spec v2): the checkout's TRACKED content after
-// checkout + apply, read back from the disk without touching the checkout's own index or object store.
-// A throwaway index starts as a copy of the real one (its stat cache means only the files the patch touched
-// are re-hashed; its mtime is kept so git's racy-entry check stays as strict as on the original), is reset
-// to <sha>, takes the patch with `apply --cached` (so a file the patch ADDS counts even under a kept path
-// such as target/), then `add -u` records what is really on disk. New objects go to a throwaway object dir
-// that borrows the real one as an alternate: gc.auto=0 in the checkout, so nothing may pile up there.
-// The warm caches never enter it: they are untracked and `add -u` never adds an untracked path, so even a
-// repo that does not gitignore node_modules or target/ attests the client's tree. `untracked` = what
-// `git clean` should have removed and did not, with the SAME -e list (`ls-files -x` = `clean -x -e`):
-// files the command would see that the client never sent.
-function attestTree(dir, scratch, sha, patchFile, keep) {
+// Per-JOB liveness (2026-12-19): `jobs/<id>/alive` = {at, host, pid, intervalSec}, written once the spec is
+// accepted and then every cfg.aliveSec (= intervalSec, so a reader needs no configuration to apply its
+// staleness rule) until result.json is published, then deleted (best effort). The log is flushed only
+// on output, `nodes/<host>.json` is not refreshed during a job and `busy` is one shared last-writer-wins key,
+// so without it a client cannot tell a dead or frozen runner from a quiet long job. Never fatal: a failed
+// write is logged. Writes are chained, so the delete cannot be overtaken by a write still in flight. A job
+// that ends WITHOUT a result (the publish itself failed) keeps its last `alive`: it goes stale, which is
+// exactly what tells the client that nothing is running it any more. Module state: one job per process.
+let alive = null;
+function startAlive(id) {
+    const a = { key: `jobs/${id}/alive`, chain: Promise.resolve(), timer: null };
+    const write = () => {
+        a.chain = a.chain.then(() =>
+            store
+                .put(
+                    a.key,
+                    JSON.stringify({
+                        at: new Date().toISOString(),
+                        host: cfg.name,
+                        pid: process.pid,
+                        intervalSec: cfg.aliveSec,
+                    }),
+                    "application/json",
+                )
+                .catch((e) => log("alive", id, e.message)),
+        );
+        return a.chain;
+    };
+    alive = a;
+    a.timer = setInterval(() => void write(), cfg.aliveSec * 1000);
+    a.timer.unref();
+    return write();
+}
+async function stopAlive(remove) {
+    const a = alive;
+    if (!a) return;
+    alive = null;
+    clearInterval(a.timer);
+    await a.chain;
+    if (remove) await store.del(a.key).catch((e) => log("alive delete", a.key, e.message));
+}
+
+// A throwaway git view of the checkout (lane spec v2): an index holding <sha> (+ the delta, staged with
+// `apply --cached`) and an object dir that borrows the checkout's as an alternate - so neither the
+// checkout's own index nor its object store is ever written (gc.auto=0 there: nothing may pile up). The
+// index starts as a copy of the real one, whose stat cache means `add -u` later re-hashes only the files the
+// delta touched; its mtime is kept so git's racy-entry check stays as strict as on the original.
+// Asynchronous on purpose: a large checkout must not freeze the loop that refreshes the busy marker and
+// watches for a cancel. Returns the `git` runner bound to that view.
+async function stageTree(dir, scratch, sha, patchFile) {
     const ix = path.join(scratch, "attest.index");
     const objects = path.join(scratch, "attest-objects");
     fs.mkdirSync(objects, { recursive: true });
@@ -561,8 +616,6 @@ function attestTree(dir, scratch, sha, patchFile, keep) {
         GIT_OBJECT_DIRECTORY: objects,
         GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(dir, ".git", "objects"),
     };
-    // Asynchronous on purpose: a large checkout must not freeze the loop that refreshes the busy marker and
-    // watches for a cancel while this runs.
     const git = (args) =>
         new Promise((resolve, reject) =>
             execFile(
@@ -575,26 +628,77 @@ function attestTree(dir, scratch, sha, patchFile, keep) {
                         : resolve(stdout),
             ),
         );
-    return (async () => {
-        const real = path.join(dir, ".git", "index");
-        try {
-            if (!fs.existsSync(real)) throw new Error("no index to seed from");
-            fs.copyFileSync(real, ix);
-            const st = fs.statSync(real);
-            fs.utimesSync(ix, st.atime, st.mtime);
-            await git(["read-tree", "--reset", sha]);
-        } catch {
-            // an index git cannot reuse here only costs speed: start from the tree, re-hash everything
-            fs.rmSync(ix, { force: true });
-            await git(["read-tree", sha]);
+    const real = path.join(dir, ".git", "index");
+    try {
+        if (!fs.existsSync(real)) throw new Error("no index to seed from");
+        fs.copyFileSync(real, ix);
+        const st = fs.statSync(real);
+        fs.utimesSync(ix, st.atime, st.mtime);
+        await git(["read-tree", "--reset", sha]);
+    } catch {
+        // an index git cannot reuse here only costs speed: start from the tree, re-hash everything
+        fs.rmSync(ix, { force: true });
+        await git(["read-tree", sha]);
+    }
+    if (patchFile) await git(["apply", "--cached", "--binary", "--whitespace=nowarn", patchFile]);
+    return git;
+}
+
+// The paths the staged delta ADDS (absent from <sha>; a rename's target included).
+async function addedPaths(git, sha) {
+    return (await git(["diff-index", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z", sha]))
+        .split("\0")
+        .filter(Boolean);
+}
+
+// A path the delta ADDS can already sit on the disk: `git clean` keeps everything under the warm-cache paths
+// (target/, node_modules/, metadata devcloud-clean-keep ...), so a PREVIOUS job's copy of a delta-added file
+// survives there, and `git apply` then refuses the whole delta with "already exists in working directory" -
+// the lane failed every such job until someone wiped the workspace (2026-12-19). Remove exactly those files
+// and nothing else of the cache. They are untracked by construction (the path is not in <sha>, and the
+// checkout is <sha>); only an exact-name hit counts, because on a case-insensitive disk a differently-cased
+// hit is another, possibly tracked, path. A directory where the delta wants a file is left to git apply, and
+// so is a path reached through a symbolic link or junction: that file may live outside the checkout.
+function clearAddedLeftovers(dir, added) {
+    const cleared = [];
+    const linked = (parts) => {
+        for (let i = 1; i < parts.length; i++) {
+            try {
+                if (fs.lstatSync(path.join(dir, ...parts.slice(0, i))).isSymbolicLink()) return true;
+            } catch {
+                return true;
+            }
         }
-        if (patchFile) await git(["apply", "--cached", "--binary", "--whitespace=nowarn", patchFile]);
-        await git(["add", "-u"]);
-        const untracked = (await git(["ls-files", "-z", "--others", ...keep.flatMap((k) => ["-x", k])]))
-            .split("\0")
-            .filter(Boolean);
-        return { tree: (await git(["write-tree"])).trim(), untracked };
-    })();
+        return false;
+    };
+    for (const rel of added) {
+        const parts = rel.split("/");
+        const p = path.join(dir, ...parts);
+        let st = null;
+        try {
+            st = fs.lstatSync(p);
+        } catch {
+            continue;
+        }
+        if (st.isDirectory() || linked(parts) || !fs.readdirSync(path.dirname(p)).includes(path.basename(p))) continue;
+        fs.rmSync(p, { force: true });
+        cleared.push(rel);
+    }
+    return cleared;
+}
+
+// The tree the command will see, as a git tree id: `add -u` records on the staged view what is really on
+// the disk, then write-tree. The warm caches never enter it: they are untracked and `add -u` never adds an
+// untracked path, so even a repo that does not gitignore node_modules or target/ attests the client's tree;
+// a file the delta ADDS counts even under a kept path, because the staged view already tracks it.
+// `untracked` = what `git clean` should have removed and did not, with the SAME -e list
+// (`ls-files -x` = `clean -x -e`): files the command would see that the client never sent.
+async function attestTree(git, keep) {
+    await git(["add", "-u"]);
+    const untracked = (await git(["ls-files", "-z", "--others", ...keep.flatMap((k) => ["-x", k])]))
+        .split("\0")
+        .filter(Boolean);
+    return { tree: (await git(["write-tree"])).trim(), untracked };
 }
 
 // A claimed queue entry that is not a JSON object still gets a RESULT (refused as an unreadable spec,
@@ -629,6 +733,9 @@ async function runJob(spec) {
     // The child of the step currently running, so the cancel watcher below can kill it. Kept at runJob
     // scope because `step` is defined here and one job runs at most one child at a time.
     let currentChild = null;
+    // Set by the cancel watcher. A cancel can land while no child runs (between two steps): then there is
+    // nothing to kill, and step() refuses to start the next one, so the job still ends with 125.
+    let cancelled = false;
     const append = (s) => {
         out.push(s);
         dirty = true;
@@ -641,8 +748,12 @@ async function runJob(spec) {
             .put(`jobs/${spec.id}/log`, out.join(""), "text/plain; charset=utf-8")
             .catch((e) => log("log flush", e.message));
     };
-    const step = (cmd, args, o = {}) =>
-        new Promise((res) => {
+    const step = (cmd, args, o = {}) => {
+        if (cancelled) {
+            append(`[devcloud] cancelled by the client - not starting: ${cmd} ${args.join(" ")}\n`);
+            return Promise.reject(new CancelledError(`${cmd} ${args[0] ?? ""}`.trim()));
+        }
+        return new Promise((res) => {
             append(`$ ${cmd} ${args.join(" ")}\n`);
             const p = spawn(cmd, args, {
                 cwd: o.cwd || dir,
@@ -696,6 +807,7 @@ async function runJob(spec) {
             p.on("close", (code) => settle(code));
             p.on("exit", (code) => setTimeout(() => settle(code), 500));
         });
+    };
     // The result, published exactly once (2026-12-19): create-only, so a duplicate or late writer can never
     // replace a result that is already there - it is logged instead. Bound to the exact work (lane spec v2):
     // `specV` as read, `sha` checked out, `deltaDigest` = sha256 of the delta bytes applied (sha256 of empty
@@ -718,6 +830,8 @@ async function runJob(spec) {
             ...extra,
         };
         const created = await store.create(`jobs/${spec.id}/result.json`, JSON.stringify(result), "application/json");
+        // the result is what the client waits for: once it exists the job is no longer alive
+        await stopAlive(true);
         if (!created) log("job", spec.id, "result.json already exists - NOT overwritten; this run's exit was", exit);
         log("job", spec.id, "exit", exit, JSON.stringify(phases));
         return exit;
@@ -740,6 +854,8 @@ async function runJob(spec) {
         await flush(true);
         return publish(64, false, { reason });
     }
+    // Accepted: from here until its result is published, the job says it is alive (never for a refused spec).
+    await startAlive(spec.id);
     // Watch for a client CANCELLATION while this job runs (2026-12-15). Queued jobs are covered by the
     // claim loop; a CLAIMED job has had its spec deleted, so the marker is the only way to stop it. Why it
     // matters, measured: `jobs.ps1 kill` stopped only the LOCAL waiter, and the abandoned run held the
@@ -750,7 +866,6 @@ async function runJob(spec) {
     // log; the hygiene cron and the autoscaler's disk alarm own the fix.
     const startFree = freeGB();
     if (startFree !== null) append(`\n[devcloud] free disk on this workspace: ${startFree} GB\n`);
-    let cancelled = false;
     const cancelTimer = setInterval(async () => {
         if (cancelled) return;
         const m = await store.get(`jobs/${spec.id}/cancel`).catch(() => null);
@@ -759,7 +874,7 @@ async function runJob(spec) {
         append("\n[devcloud] cancelled by the client, killing the job and freeing this workspace\n");
         await flush(true);
         killTree(currentChild);
-    }, 5000);
+    }, cfg.cancelPollMs);
     cancelTimer.unref();
     let exit = 0;
     let tmp = null;
@@ -822,10 +937,30 @@ async function runJob(spec) {
                 `the delta is not the one the client sent (deltaDigest ${spec.deltaDigest}, received ${attest.deltaDigest})`,
             );
         }
+        // The throwaway view the attestation reads (stageTree): staged BEFORE the apply when a delta travels,
+        // so the paths it ADDS are known while they can still be cleared.
+        let stage = null;
         if (patchBytes) {
             patchFile = path.join(tmp, "w.patch");
             fs.writeFileSync(patchFile, patchBytes);
             append(`[devcloud] patch ${(patchBytes.length / 1024).toFixed(1)} KB\n`);
+            // A previous job's copy of a file this delta ADDS, kept by the clean under a warm-cache path, made
+            // `git apply` refuse the whole delta (see clearAddedLeftovers). Never fatal: on any error here the
+            // apply below runs exactly as it always did.
+            try {
+                const base = attest.sha || spec.sha;
+                stage = await stageTree(dir, tmp, base, patchFile);
+                const cleared = clearAddedLeftovers(dir, await addedPaths(stage, base));
+                if (cleared.length)
+                    append(
+                        `[devcloud] removed ${cleared.length} stale copy(ies) of path(s) this delta adds, left under a kept path by a previous job: ${cleared.slice(0, 10).join(", ")}${cleared.length > 10 ? ", ..." : ""}\n`,
+                    );
+            } catch (e) {
+                stage = null;
+                append(
+                    `[devcloud] could not stage the delta before applying it: ${String(e.message || e).slice(0, 300)}\n`,
+                );
+            }
             exit = await step("git", ["apply", "--binary", "--whitespace=nowarn", patchFile]);
             if (exit) throw new Error("patch did not apply");
         }
@@ -836,7 +971,8 @@ async function runJob(spec) {
         let attErr = "";
         const ta = Date.now();
         try {
-            att = await attestTree(dir, tmp, attest.sha || spec.sha, patchFile, keep);
+            if (!stage) stage = await stageTree(dir, tmp, attest.sha || spec.sha, patchFile);
+            att = await attestTree(stage, keep);
             attest.tree = att.tree;
             append(
                 `[devcloud] attest sha ${attest.sha} delta ${attest.deltaDigest.slice(0, 12)} tree ${att.tree}` +
@@ -915,7 +1051,10 @@ async function runJob(spec) {
         }
         phases.run = Math.round((Date.now() - s) / 100) / 10;
     } catch (e) {
-        if (refusal) {
+        if (e instanceof CancelledError) {
+            // a cancel that landed between two steps: the next one was never started (see step())
+            exit = 125;
+        } else if (refusal) {
             append(`\n[devcloud] REFUSED (${refusal.reason}): ${e.message} - the command was NOT run\n`);
             exit = 65;
         } else {
@@ -1019,6 +1158,8 @@ async function processNext(hooks = {}) {
     try {
         exit = await runJob(spec);
     } finally {
+        // no-op after a published result; a job that died before publishing stops refreshing its `alive`
+        await stopAlive(false);
         if (hooks.finished) await hooks.finished(spec, ctx);
     }
     return { state: "ran", id: spec.id, exit };
@@ -1028,7 +1169,8 @@ async function processNext(hooks = {}) {
  * ONE pass of the runner against `transport` - the real claim / checkout / attest / run / publish code,
  * without the loop, the heartbeat or any GCE call. For tests and for a local executor that schedules
  * itself. With an fs transport the checkouts default to <root>/work; `opts` overrides
- * { work, jobs, tmp, name, ws, cleanKeep }. One runner per process: the configuration is module state.
+ * { work, jobs, tmp, name, ws, cleanKeep, cancelPollMs, aliveSec }. One runner per process: the configuration
+ * is module state.
  */
 export async function runOnce(transport, opts = {}) {
     configure(transport, fsConfig(transport, opts));
