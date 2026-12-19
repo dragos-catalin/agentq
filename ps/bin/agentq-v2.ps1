@@ -2060,8 +2060,38 @@ function Publish-SlotTakeover([string]$repoName, [string]$slot, [string]$ref, [s
     # "another session's" stays the wording for a genuine cross-session take-over (the recover suite pins that
     # literal); a same-session sibling says "another chat's", which is what actually happened.
     $rel = if ($holder -and $holder -ne "$Session") { "another session's" } else { "another chat's" }
-    $script:TakeoverNote = "agentq: this slot still held $rel unsaved work$who$chatTxt - it was backed up BEFORE the reset, nothing was discarded.`n  ref      $ref  ($sha)`n  see it   agentq recover -Repo $repoName -Slot $slot`n  restore  agentq recover -Repo $repoName -Ref $ref -To `"<path of YOUR slot>`" -Apply"
+    # 2026-12-19: the restore hint names the 3-way form. The slot was just reset to YOUR base, which is
+    # usually newer than the backup's parent - writing the whole snapshot tree (`checkout <sha> -- .`) there
+    # silently reverts every file the work never touched; `recover -Apply` / `cherry-pick --no-commit`
+    # apply only that work's own change.
+    $pick = if ($sha) { $sha } else { $ref }
+    $script:TakeoverNote = "agentq: this slot still held $rel unsaved work$who$chatTxt - it was backed up BEFORE the reset, nothing was discarded.`n  ref      $ref  ($sha)`n  see it   agentq recover -Repo $repoName -Slot $slot`n  restore  agentq recover -Repo $repoName -Ref $ref -To `"<path of YOUR slot>`" -Apply   (3-way: only that work's own change, onto your slot's base)`n  by hand  git -C `"<path of YOUR slot>`" cherry-pick --no-commit $pick   (never checkout <sha> -- . - it reverts every file the work did not touch)"
   }
+}
+# The commits of a file snapshot's history that are on NO remote and not in $head: the previous holder's
+# UNPUSHED commits. `recover -Apply` writes only <parent>..<sha> - the unsaved work made ON TOP of them - so a
+# restore without them must say so (the old whole-tree write carried their content). Count + newest 20 rows
+# (oldest first); Count 0 when the repo has no remote-tracking ref (then "on no remote" means nothing).
+function Get-BackupUnpushed([string]$dir, [string]$parent, [string]$head) {
+  $none = [pscustomobject]@{ Count = 0; Rows = @() }
+  if (-not $parent) { return $none }
+  if (-not @(& git -C $dir for-each-ref --count=1 --format='%(refname)' refs/remotes 2>$null | Where-Object { $_ }).Count) { return $none }
+  $rev = @($parent, '--not', '--remotes'); if ($head) { $rev += $head }
+  $n = 0; [void][int]::TryParse("$(& git -C $dir rev-list --count @rev 2>$null)".Trim(), [ref]$n)
+  if ($n -le 0) { return $none }
+  $rows = @(& git -C $dir log --max-count=20 '--format=%h %s' @rev 2>$null | Where-Object { $_ })
+  [array]::Reverse($rows)
+  [pscustomobject]@{ Count = $n; Rows = $rows }
+}
+function Write-BackupUnpushed($u, [string]$p8, [string]$dir) {
+  if (-not $u -or $u.Count -le 0) { return }
+  $where = if ($dir) { "`"$dir`"" } else { '"<slot>"' }
+  Write-Output "WARNING the backup's parent $p8 carries $($u.Count) commit(s) on NO remote$(if ($dir) { ' that this slot does not have' }) - the previous holder's UNPUSHED commits. -Apply restores only the unsaved work made on top of them, NOT these commits (they stay safe in the backup's history):"
+  foreach ($r in $u.Rows) { Write-Output "    $r" }
+  if ($u.Count -gt @($u.Rows).Count) { Write-Output "    ... and $($u.Count - @($u.Rows).Count) older (git -C $where log --oneline $p8 --not --remotes)" }
+  $shas = @($u.Rows | ForEach-Object { ("$_" -split ' ', 2)[0] }) -join ' '
+  $how = if ($u.Count -le @($u.Rows).Count) { "git -C $where cherry-pick $shas" } else { "every commit of: git -C $where log --oneline $p8 --not --remotes" }
+  Write-Output "  to restore them as well, apply them to a clean slot BEFORE -Apply: $how"
 }
 function Invoke-Recover {
   $repoName = $null
@@ -2111,13 +2141,25 @@ function Invoke-Recover {
   if (-not $res) { throw "agentq recover: '$what' is not a ref/sha in $repoName (agentq recover -Repo $repoName lists them)" }
   $subj = "$(& git -C $main log -1 --format=%s $($res.Sha) 2>$null)".Trim()
   $kind = if ($subj -like 'agentq backup *') { 'files' } else { 'commits' }
+  $s8 = $res.Sha.Substring(0, 8)
+  # A file snapshot (Backup-Slot) is the slot's HEAD at backup time + the unsaved work, so the WORK is the
+  # change <parent>..<sha>. 2026-12-19: -Apply used to write the snapshot's WHOLE tree (`checkout <sha> -- .`),
+  # which also rewrote every file the work never touched to its version at <parent> - a silent revert of all
+  # upstream work whenever the target slot sits on a newer base, the normal take-over case (a new lease at
+  # origin/main after main moved; measured on the reaper's backups of a crashed session's 9 codai slots).
+  $parent = if ($kind -eq 'files') { "$(& git -C $main rev-parse --verify -q "$($res.Sha)^1" 2>$null)".Trim() } else { '' }
+  $p8 = if ($parent) { $parent.Substring(0, 8) } else { '?' }
   $stat = @(& git -C $main show --stat --format='%h %s' $res.Sha 2>$null | ForEach-Object { "$_" })
-  Write-Output "backup $($res.Sha.Substring(0, 8))  kind=$kind  $subj"
+  Write-Output "backup $s8  kind=$kind  $subj"
   $stat | Select-Object -First 25 | ForEach-Object { Write-Output "  $_" }
   if (-not $To) {
     Write-Output "nothing written. To restore into a slot YOU hold:"
     Write-Output "  agentq recover -Repo $repoName -Ref $($res.Sha) -To `"<path of your slot>`" -Apply"
-    Write-Output "  (or by hand: git -C `"<slot>`" checkout $($res.Sha.Substring(0, 8)) -- .   # files |  git -C `"<slot>`" cherry-pick $($res.Sha.Substring(0, 8))   # commits)"
+    if ($kind -eq 'files') {
+      Write-Output "  (3-way: writes ONLY this backup's own change $p8..$s8 onto your slot's base - files it did not touch keep your slot's version)"
+      Write-Output "  (or by hand: git -C `"<slot>`" cherry-pick --no-commit $s8   - never checkout $s8 -- ., which reverts every file the work did not touch)"
+      Write-BackupUnpushed (Get-BackupUnpushed $main $parent '') $p8 ''
+    } else { Write-Output "  (or by hand: git -C `"<slot>`" cherry-pick $s8   # a real commit)" }
     return
   }
   $rt = Get-RepoInfo $To
@@ -2131,14 +2173,82 @@ function Invoke-Recover {
   if ($lease -and -not (Test-LeaseOurs $lease) -and -not $Force) {
     throw "agentq recover: '$To' is leased by $($lease.session) ('$($lease.purpose)') - do not write into another session's slot. Lease your own: agentq lease -Purpose recover"
   }
-  if (-not $Apply) { Write-Output "dry run - nothing written. Re-run with -Apply to restore $($res.Sha.Substring(0, 8)) into $($rt.Top)"; return }
-  if ($kind -eq 'commits') { Write-Output "the ref is a real commit (not a file snapshot): apply it with the strategy you want, e.g. git -C `"$($rt.Top)`" cherry-pick $($res.Sha)"; return }
-  $before = @(& git -C $rt.Top status --porcelain 2>$null | Where-Object { $_ }).Count
-  $cio = @(& git -C $rt.Top checkout $res.Sha -- . 2>&1 | ForEach-Object { "$_" })
-  if ($LASTEXITCODE) { throw "agentq recover: checkout $($res.Sha.Substring(0, 8)) into $($rt.Top) failed: $($cio -join ' | ')" }
-  $after = @(& git -C $rt.Top status --porcelain 2>$null | Where-Object { $_ })
-  Write-Output "recovered $($res.Sha.Substring(0, 8)) into $($rt.Top): $($after.Count) changed path(s) (was $before). Review: git -C `"$($rt.Top)`" status"
-  Write-Journal @{ event = 'recover'; resource = "slot:${repoName}:$(Split-Path $rt.Top -Leaf)"; ref = $res.Ref; sha = $res.Sha; repo = $repoName; by = $Session }
+  $top = $rt.Top
+  $head = "$(& git -C $top rev-parse --verify -q HEAD 2>$null)".Trim()
+  $h8 = if ($head) { $head.Substring(0, 8) } else { '?' }
+  if (-not $Apply) {
+    Write-Output "dry run - nothing written. Re-run with -Apply to restore $s8 into $top"
+    if ($kind -eq 'files' -and $parent -and $head) {
+      if ($head -eq $parent) { Write-Output "  your slot is AT the backup's parent ($p8): -Apply restores it exactly (3-way apply of its own change; -WholeTree gives the same result)" }
+      else {
+        $own = @(& git -C $top diff --name-only --no-renames $parent $res.Sha 2>$null | Where-Object { $_ }).Count
+        Write-Output "  your slot is at $h8, the backup's parent is ${p8}: -Apply writes ONLY the backup's own change ($own path(s)), 3-way - files it did not touch keep your slot's version; a path both sides changed is a conflict (exit 5, paths named). -WholeTree is refused here."
+      }
+      Write-BackupUnpushed (Get-BackupUnpushed $top $parent $head) $p8 $top
+    }
+    return
+  }
+  if ($kind -eq 'commits') { Write-Output "the ref is a real commit (not a file snapshot): apply it with the strategy you want, e.g. git -C `"$top`" cherry-pick $($res.Sha)"; return }
+  if (-not $parent) { throw "agentq recover: cannot resolve the parent of backup $s8 - its own change cannot be computed; nothing written" }
+  if (-not $head) { throw "agentq recover: $top has no valid HEAD; nothing written" }
+  # The restore leaves its result UNSTAGED (the slot convention: agents stage explicit paths at commit time),
+  # so it needs an index equal to HEAD - then a mixed reset afterwards drops exactly what the restore staged.
+  if (@(& git -C $top ls-files -u 2>$null | Where-Object { $_ }).Count) {
+    throw "agentq recover: $top has UNRESOLVED conflicts (an earlier recover?) - resolve them (git add) or undo them (git -C `"$top`" reset --merge) first; nothing written"
+  }
+  $staged = @(& git -C $top -c core.quotepath=off diff --cached --name-only 2>$null | Where-Object { $_ })
+  if ($staged.Count) {
+    throw "agentq recover: $top has $($staged.Count) STAGED path(s) ($(@($staged | Select-Object -First 5) -join ', ')) - the restore leaves its result unstaged and must not mix with them. Commit them, or unstage them (git -C `"$top`" reset -q), first; nothing written"
+  }
+  $before = @(& git -C $top status --porcelain 2>$null | Where-Object { $_ })
+  $mode = if ($WholeTree) { 'whole-tree' } else { '3-way' }
+  $resource = "slot:${repoName}:$(Split-Path $top -Leaf)"
+  $unp = Get-BackupUnpushed $top $parent $head
+  Write-BackupUnpushed $unp $p8 $top
+  if ($WholeTree) {
+    if ($head -ne $parent) {
+      throw "agentq recover: -WholeTree REFUSED - $top is at $h8, not at the backup's parent ${p8}: writing the whole snapshot tree there would revert every file changed since $p8. Drop -WholeTree - the default writes only the backup's own change, 3-way; nothing written"
+    }
+    if ($before.Count) {
+      throw "agentq recover: -WholeTree REFUSED - $top is not clean ($($before.Count) changed/untracked path(s)) and the whole-tree write overwrites every path of the snapshot. Use a clean slot, or drop -WholeTree; nothing written"
+    }
+    # --no-overlay: a file the work DELETED is deleted here too (an overlay checkout left it in place).
+    $cio = @(& git -C $top checkout --no-overlay $res.Sha -- . 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE) { throw "agentq recover: checkout --no-overlay $s8 into $top failed: $($cio -join ' | ')" }
+  } else {
+    # 3-way apply of <parent>..<sha> with the index as "ours". git refuses BEFORE writing anything when a local
+    # edit or an untracked file sits on a path the backup touches; a real conflict leaves markers.
+    $cp = @(& git -C $top cherry-pick --no-commit $res.Sha 2>&1 | ForEach-Object { "$_" })
+    $cpCode = $LASTEXITCODE
+    if ($cpCode) {
+      $why = @($cp | Where-Object { $_ -and $_ -notmatch '^hint:' }) -join ' | '
+      $conf = @(& git -C $top -c core.quotepath=off diff --name-only --diff-filter=U 2>$null | Where-Object { $_ })
+      $nowSt = @(& git -C $top status --porcelain 2>$null | Where-Object { $_ })
+      if ($conf.Count -or (($nowSt -join "`n") -ne ($before -join "`n"))) {
+        # HALF-APPLIED: say so, name every conflicted path, and give the exact way forward and back.
+        $applied = @(& git -C $top -c core.quotepath=off diff --cached --name-only --diff-filter=ACDMRT 2>$null | Where-Object { $_ })
+        $verdict = if ($conf.Count) { 'CONFLICT' } else { 'FAILED' }
+        Write-Output "agentq recover: $verdict - $s8 is HALF-APPLIED in $top (3-way onto HEAD $h8; the backup's parent is $p8). git: $why"
+        Write-Output "  conflicted: $($conf.Count) path(s) - each holds <<<<<<< markers (HEAD = your slot, the other side = the backup) and is unmerged in the index:"
+        foreach ($c in $conf) { Write-Output "    $c" }
+        Write-Output "  applied cleanly and STAGED: $($applied.Count) path(s)"
+        Write-Output "  resolve  edit the conflicted file(s), then: git -C `"$top`" add -- <path>"
+        Write-Output "  undo     git -C `"$top`" reset --merge   (puts the slot back as it was before this recover; your unstaged edits elsewhere are kept)"
+        Write-Journal @{ event = 'recover-conflict'; resource = $resource; ref = $res.Ref; sha = $res.Sha; repo = $repoName; by = $Session; mode = $mode; head = $head; parent = $parent; conflicts = @($conf); applied = $applied.Count; unpushedNotApplied = $unp.Count }
+        exit 5
+      }
+      throw "agentq recover: nothing written - git refused to apply $s8 onto $top (exit $cpCode): $why. Usually a local edit or an untracked file on a path the backup touches: commit or move it, or restore into a clean slot"
+    }
+  }
+  # Unstage: the restored work reads as freshly edited and its new files are untracked again, exactly like
+  # the work was before the backup (the index was == HEAD before, checked above).
+  $rs = @(& git -C $top reset -q 2>&1 | ForEach-Object { "$_" })
+  if ($LASTEXITCODE) { [Console]::Error.WriteLine("agentq recover: WARNING restored, but could not unstage the result (git reset: $($rs -join ' | ')) - it is STAGED; review with git status") }
+  $after = @(& git -C $top status --porcelain 2>$null | Where-Object { $_ })
+  $own = @(& git -C $top diff --name-only --no-renames $parent $res.Sha 2>$null | Where-Object { $_ }).Count
+  $how = if ($head -eq $parent) { "exact - your slot is at the backup's parent $p8" } else { "only the backup's own change ($own path(s)) onto HEAD $h8 - files it did not touch keep your slot's version" }
+  Write-Output "recovered $s8 into $top ($mode, $how): $($after.Count) changed path(s), unstaged (was $($before.Count)). Review: git -C `"$top`" status"
+  Write-Journal @{ event = 'recover'; resource = $resource; ref = $res.Ref; sha = $res.Sha; repo = $repoName; by = $Session; mode = $mode; head = $head; parent = $parent; unpushedNotApplied = $unp.Count }
 }
 
 function Invoke-Sweep {
