@@ -84,9 +84,12 @@ function* ledgerEngineCandidates() {
         }
     // The sibling checkout (E:\gh\agentq\tools -> E:\gh\standard) this repository's convention assumes.
     yield new URL("../../standard/src/ledger.mjs", import.meta.url).href;
-    // A locally installed @codwen/standard.
+    // A locally installed @codwen/standard. Resolve its exported entry (src/index.mjs) and go two levels up:
+    // the package's `exports` map does not expose ./package.json, so resolving that threw
+    // ERR_PACKAGE_PATH_NOT_EXPORTED on every install and the devDependency was never found. CI has no
+    // sibling checkout, so tracker-lint and validate-registry failed there on every run from 12-17.
     try {
-        const u = url(dirname(require.resolve("@codwen/standard/package.json")));
+        const u = url(dirname(dirname(require.resolve("@codwen/standard"))));
         if (u) yield u;
     } catch {
         /* not installed locally; fall through */
