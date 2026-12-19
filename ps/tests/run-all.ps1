@@ -442,6 +442,22 @@ $suites = [ordered]@{
   # entries in the same slice - 'install wiring' pins the two lists, so an installed gate can run both.
   'gate suites exist' = @('-File', (Join-Path $PSScriptRoot 'test-gate-suites-exist.ps1'))
   'install drift'   = @('-File', (Join-Path $PSScriptRoot 'test-install-drift.ps1'))
+  # 2026-12-19: twelve suites that pass were registered NOWHERE, so no gate ran them. Among them was every
+  # hook suite the harness depends on. The Stop classifier then shipped five reasons whose ```text fence
+  # rendered as "`<TAB>ext". Its own suite would have caught that, but nobody started it. The hook suites
+  # get -HookRoot because each one defaults to its own folder, which is hooks\ only once installed.
+  'stop hook'       = @('-File', (Join-Path $PSScriptRoot 'test-no-permission-stop.ps1'), '-HookRoot', $hooks)
+  'hook stop'       = @('-File', (Join-Path $PSScriptRoot 'test-hook-stop.ps1'), '-HookRoot', $hooks)
+  'hook post'       = @('-File', (Join-Path $PSScriptRoot 'test-hook-post.ps1'), '-HookRoot', $hooks)
+  'post edit verify' = @('-File', (Join-Path $PSScriptRoot 'test-post-edit-verify.ps1'), '-HookRoot', $hooks)
+  'guard ask closing' = @('-File', (Join-Path $PSScriptRoot 'test-guard-ask-closing.ps1'), '-HookRoot', $hooks)
+  'research latch'  = @('-File', (Join-Path $hooks 'test-research-continue.ps1'))
+  'cloud prewake'   = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud-prewake.ps1'))
+  'dead takeover'   = @('-File', (Join-Path $PSScriptRoot 'test-agentq-dead-takeover.ps1'))
+  'proposals'       = @('-File', (Join-Path $PSScriptRoot 'test-agentq-proposals.ps1'))
+  'breakable liveness' = @('-File', (Join-Path $PSScriptRoot 'test-breakable-liveness.ps1'))
+  'build orphan lock' = @('-File', (Join-Path $PSScriptRoot 'test-build-orphan-lock.ps1'))
+  'cloud queue report' = @('-File', (Join-Path $PSScriptRoot 'test-cloud-queue-report.ps1'))
 }
 $names = @($suites.Keys)
 # -RepoSuites: the suites THIS repo's gate runs, from bin/agentq-config.json -> gateSuites.<repo>

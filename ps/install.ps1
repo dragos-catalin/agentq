@@ -449,6 +449,16 @@ $map = [ordered]@{
   'bin\install-cloud-queue-report-task.ps1' = 'bin\install-cloud-queue-report-task.ps1'
   'bin\probe-missing-tracked.ps1' = 'bin\probe-missing-tracked.ps1'
   'bin\track-tasks-mirror.ps1' = 'bin\track-tasks-mirror.ps1'
+  # 2026-12-19: the suites registered in run-all.ps1 that same day. 'install wiring' requires every suite
+  # -File in that table to be a map key. A hook suite installs beside its hook in hooks\, where
+  # test-config-integrity.ps1 looks for it; the rest go to bin\ beside the tools they drive.
+  'tests\test-guard-ask-closing.ps1' = 'hooks\test-guard-ask-closing.ps1'
+  'tests\test-agentq-cloud-prewake.ps1' = 'bin\test-agentq-cloud-prewake.ps1'
+  'tests\test-agentq-dead-takeover.ps1' = 'bin\test-agentq-dead-takeover.ps1'
+  'tests\test-agentq-proposals.ps1' = 'bin\test-agentq-proposals.ps1'
+  'tests\test-breakable-liveness.ps1' = 'bin\test-breakable-liveness.ps1'
+  'tests\test-build-orphan-lock.ps1' = 'bin\test-build-orphan-lock.ps1'
+  'tests\test-cloud-queue-report.ps1' = 'bin\test-cloud-queue-report.ps1'
 }
 $dst = if ($env:AGENTQ_INSTALL_DIR) { $env:AGENTQ_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.copilot' }
 # ANTI-REGRESSION (2026-12-01, measured): every install COPIES the source tree over the live ~/.copilot, and
