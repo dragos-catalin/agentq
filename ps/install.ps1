@@ -180,6 +180,10 @@ $map = [ordered]@{
   # the author ran it from is worse than none. Guarded by test-install.ps1 check 0b.
   'hooks\resident\dummy-silent.ps1' = 'hooks\resident\dummy-silent.ps1'
   'hooks\resident\README.md' = 'hooks\resident\README.md'
+  # 2026-12-19: the AXIOM daemon keeper. The 'axiom-daemon' scheduled task runs the INSTALLED copy, which
+  # was placed there by hand on 12-05 and was never in this map, so its fixes could not reach a machine.
+  'hooks\resident\axiom-daemon-ensure.ps1' = 'hooks\resident\axiom-daemon-ensure.ps1'
+  'tests\test-axiom-daemon-ensure.ps1' = 'bin\test-axiom-daemon-ensure.ps1'
   'tests\test-lease-chat.ps1' = 'bin\test-lease-chat.ps1'; 'tests\test-land-pregate.ps1' = 'bin\test-land-pregate.ps1'; 'tests\test-land-wait.ps1' = 'bin\test-land-wait.ps1'; 'tests\test-land-pregate-stale-ref.ps1' = 'bin\test-land-pregate-stale-ref.ps1'
   # 2026-11-23: land-autoreap (a wedged holder whose gate is green) + land-requeue (put the ticket back at
   # the HEAD on window expiry, bounded by landRequeueMax). Paired with the run-all.ps1 entry.

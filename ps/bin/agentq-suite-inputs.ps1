@@ -181,6 +181,7 @@ $script:AqSuiteInputMap = [ordered]@{
         'breakable liveness'      = @('ps/bin/**', 'ps/tests/test-breakable-liveness.ps1')
         'build orphan lock'       = @('ps/hooks/run-build.ps1', 'ps/bin/**', 'ps/tests/test-build-orphan-lock.ps1')
         'cloud queue report'      = @('ps/bin/cloud-queue-report.ps1', 'ps/tests/test-cloud-queue-report.ps1')
+        'axiom ensure'            = @('ps/hooks/resident/axiom-daemon-ensure.ps1', 'ps/tests/test-axiom-daemon-ensure.ps1')
 }
 
 # --- inputs whose change invalidates the whole map -------------------------------------------------
