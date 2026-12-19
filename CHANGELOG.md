@@ -6,6 +6,41 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The Stop hook's block reasons rendered the prompt fence tag as a backtick, a TAB and "ext", and a DONE
+  after an answered askQuestions round was let through (2026-12-19).** Five reasons in `ps/hooks/lib/StopClassifier.psm1` wrote
+  the fence inside a double-quoted string, where PowerShell reads a backtick and `` `t `` as a TAB. They are
+  single-quoted now. A DONE whose turn answered a `vscode_askQuestions` round and then ran no tool is blocked
+  as kind `act`: the answer is the instruction. The prompt beside a DONE is for OTHER subjects. `Stadiu` is a
+  status label, `in curs` means IN PROGRESS, and an unknown status value is named in the reason instead of
+  "no status line". The Stop suite also stopped half-way under Windows PowerShell 5.1, the engine VS Code
+  runs hooks with: `Add-Content -Encoding utf8` threw `Stream was not readable` on a 1,260-event fixture.
+  It appends with one .NET write now, and passes 217/0 under both engines.
+
+- **Twelve passing suites ran in no gate, every hook suite among them (2026-12-19).** The Stop classifier
+  suite, hook-stop, hook-post, post-edit-verify, guard-ask-closing and the research latch were registered
+  nowhere. So were cloud prewake, dead takeover, proposals, breakable liveness, build orphan lock and cloud
+  queue report. Each now has a `run-all.ps1` entry, a `gateSuites.agentq` name and declared inputs, plus an
+  install-map key where it lacked one. The stale 12-05 copies of the Stop suites under `ps/hooks/` are gone;
+  the installer ships the ones in `ps/tests/`.
+
+- **The AXIOM daemon keeper hid a dead gate and could kill an unrelated process (2026-12-19).**
+  `hooks/resident/axiom-daemon-ensure.ps1` exited 0 when the AXIOM CLI or node was missing, and never
+  checked that the daemon it started answered. On 12-19 the global package was a junction into a pruned
+  worktree, and every gated call paid ~1.6 s for nothing. It now exits 3 (no CLI, naming a dangling link),
+  4 (no node) or 5 (started, not answering), with the reason in `daemon-ensure.err` beside `daemon.json`.
+  It stops only a process that answers as the daemon, or node running `serve --hook`; before, it killed
+  whatever held the pid after a crash. The script is in the install map now; until today the copy in
+  `~/.copilot` was placed by hand. Suite `axiom ensure`: 21 checks on the real script in a sandbox, 5
+  mutants killed.
+
+- **CI's node job failed on every main run since 12-17 (2026-12-19).** `tools/tracker-lint.mjs` looked for
+  the installed `@codwen/standard` through `package.json`, which the package's `exports` map hides, so the
+  devDependency was never found on a runner with no sibling checkout. It now resolves the exported entry.
+  `ps/hooks/README.md` and ADR 0016 pass `prettier --check .` again.
+
+- **`agentq lease -Branch` blamed "another worktree" for every refused checkout (2026-12-19).** A ref D/F
+  conflict (a branch `consolidate` makes `consolidate/<x>` impossible) now reports git's own reason.
+
 - **`agentq recover -Apply` silently reverted upstream work when the target slot sat on a newer base
   (2026-12-19).** A file snapshot (`agentq backup <repo>/<slot>: ...`) is the slot's HEAD at backup time plus
   the unsaved work, and `-Apply` restored it with `git checkout <sha> -- .` - the snapshot's WHOLE tree. On a
