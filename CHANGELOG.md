@@ -6,6 +6,32 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq recover -Apply` silently reverted upstream work when the target slot sat on a newer base
+  (2026-12-19).** A file snapshot (`agentq backup <repo>/<slot>: ...`) is the slot's HEAD at backup time plus
+  the unsaved work, and `-Apply` restored it with `git checkout <sha> -- .` - the snapshot's WHOLE tree. On a
+  target newer than the snapshot's parent (the normal take-over: a new lease at `origin/main` after main
+  moved), every file the work never touched was rewritten to its version at the parent, a revert that a broad
+  `publish -Paths` could then commit. Measured on the dead-lease reaper's backups of a crashed session's 9
+  codai slots (`refs/backup/wt/codai/<slot>/20261219-143xxx-*`): the safe take-over was `git cherry-pick -n`,
+  not `recover -Apply`. `-Apply` now writes ONLY the snapshot's own change (`<parent>..<sha>`), 3-way
+  (`git cherry-pick --no-commit`), and leaves the result UNSTAGED like an ordinary edit (its new files are
+  untracked again). It needs an index equal to HEAD: a staged path or an unresolved conflict in the target is
+  refused with nothing written, and so is a local edit or an untracked file on a path the backup touches (git
+  refuses before writing; agentq says `nothing written`). A conflict exits **5** with
+  `CONFLICT - <sha> is HALF-APPLIED`, every conflicted path, the count applied cleanly (staged) and
+  `git reset --merge` as the exact undo, journalled as `recover-conflict`. The whole-tree write survives as
+  `-WholeTree`, refused unless the target is clean and exactly at the snapshot's parent, where both forms give
+  the same tree (it is now `--no-overlay`, so a file the work deleted is deleted too). When the parent carries
+  commits on no remote that the target lacks (the previous holder's unpushed commits), the dry run and `-Apply`
+  name them: the restore holds only the work made on top of them. The take-over note and both dry runs print
+  the 3-way form instead of `checkout <sha> -- .`, `agentq help recover` documents it, and the help index lists
+  exit 5 as land/recover conflict. Suite `recover` gained 27 checks (section 7 of `test-agentq-recover.ps1`
+  and the take-over note's 3-way hint): an exact restore at the parent with an untracked file and a deletion,
+  `-WholeTree` parity and refusal, the upstream change kept on a newer base, a conflict (exit 5, path named,
+  unmerged with markers, the printed undo restores the slot), the refusals and the unpushed-commit warning.
+  Mutation-proven: the old whole-tree checkout, no unstage, an overlay `-WholeTree`, no staged guard, no
+  unpushed warning and a take-over note without the 3-way form each turn named checks red.
+
 - **`agentq publish` could silently delete a record a sibling had already landed (2026-12-15).** `publish`
   sends the whole file for each `-Paths` entry, so an agent whose worktree copy of an `*.ledger.jsonl` (the
   union-merged Codwen ledger) predated a sibling's append reverted it - and the existing revert guard could
