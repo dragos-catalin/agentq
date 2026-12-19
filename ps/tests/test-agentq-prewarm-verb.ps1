@@ -293,10 +293,10 @@ $waitScript = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\bin\wait-j
 $null = New-Item -ItemType Directory -Force -Path (Join-Path $coord 'jobs')
 $jobLog = Join-Path $tmp 'fixture-job.log'
 @('TURBO OK', 'EXIT=0', 'DONE') | Set-Content -LiteralPath $jobLog -Encoding utf8
-function Write-CloudJob([string]$id, [int]$minutesAgo = 5) {
+function Write-CloudJob([string]$id, [int]$minutesAgo = 5, [string]$placement = 'cloud:vitals-win') {
   @{
     id = $id; label = 'cloud gate (fixture)'; command = 'run the gate'; cwd = $repoKnown; repo = 'vitals'
-    host = 'local'; placement = 'cloud:vitals-win'; pid = 0; pidStart = $null; state = 'done'; exitCode = 0
+    host = 'local'; placement = $placement; pid = 0; pidStart = $null; state = 'done'; exitCode = 0
     expectedMin = 10
     startedAt = [DateTime]::UtcNow.AddMinutes(-$minutesAgo).ToString('o')
     endedAt = [DateTime]::UtcNow.AddMinutes(-$minutesAgo).ToString('o')
@@ -362,9 +362,9 @@ Check 'wait-job is silent for a running workspace' (-not (Contains $r.Out 'SUSPE
 # 9f. A job with no repository (a local pid wait) costs no call and says nothing.
 Reset-State
 Remove-Item -LiteralPath (Join-Path $coord 'jobs\fixture-old.json') -ErrorAction SilentlyContinue
-Write-CloudJob 'fixture-local'
-(Get-Content -LiteralPath (Join-Path $coord 'jobs\fixture-local.json') -Raw).Replace('cloud:vitals-win', 'local') |
-  Set-Content -LiteralPath (Join-Path $coord 'jobs\fixture-local.json') -Encoding utf8
+# Written with its placement in one go. Rewriting the file right after Write-CloudJob closed it failed in a
+# land gate with "being used by another process": a scanner opens a freshly written file (2026-12-19).
+Write-CloudJob 'fixture-local' -placement 'local'
 $r = Invoke-JobsSurface $jobsScript @('list')
 Check 'a local-only registry costs no cloud call' (-not (Contains $script:Calls 'describe')) "calls=$($script:Calls)"
 Check 'a local-only registry gets no hint' (-not (Contains $r.Out 'SUSPENDED')) "out=$($r.Out)"
