@@ -225,7 +225,19 @@
       "install drift",
       "profiler regression",
       "land revert guard",
-      "console flash catcher"
+      "console flash catcher",
+      "stop hook",
+      "hook stop",
+      "hook post",
+      "post edit verify",
+      "guard ask closing",
+      "research latch",
+      "cloud prewake",
+      "dead takeover",
+      "proposals",
+      "breakable liveness",
+      "build orphan lock",
+      "cloud queue report"
     ]
   },
   "agentqCloudStallAbortSec": 2400,

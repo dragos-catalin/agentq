@@ -166,6 +166,21 @@ $script:AqSuiteInputMap = [ordered]@{
         # the land guards added 2026-12-16: they exercise v2 (the detector + the threshold live there), so a
         # change to the engine must re-run them - which is the whole point of declaring rather than wishing
         'land revert guard'       = @('ps/bin/agentq-v2.ps1', 'ps/tests/test-land-revert-guard.ps1')
+        # 2026-12-19: the suites that ran in no gate until that day. A hook suite runs its hook as a
+        # process and reads the hook folder's registration, so it declares the WHOLE folder. A suite that
+        # drives the engine declares ps/bin/** like 'agentq v1' does.
+        'stop hook'               = @('ps/hooks/**', 'ps/tests/test-no-permission-stop.ps1')
+        'hook stop'               = @('ps/hooks/**', 'ps/tests/test-hook-stop.ps1')
+        'hook post'               = @('ps/hooks/**', 'ps/tests/test-hook-post.ps1')
+        'post edit verify'        = @('ps/hooks/**', 'ps/tests/test-post-edit-verify.ps1')
+        'guard ask closing'       = @('ps/hooks/**', 'ps/tests/test-guard-ask-closing.ps1')
+        'research latch'          = @('ps/hooks/**')
+        'cloud prewake'           = @('ps/bin/**', 'ps/tests/test-agentq-cloud-prewake.ps1')
+        'dead takeover'           = @('ps/bin/**', 'ps/tests/test-agentq-dead-takeover.ps1')
+        'proposals'               = @('ps/bin/agentq-proposals.ps1', 'ps/bin/agentq-proposals.md', 'ps/tests/test-agentq-proposals.ps1')
+        'breakable liveness'      = @('ps/bin/**', 'ps/tests/test-breakable-liveness.ps1')
+        'build orphan lock'       = @('ps/hooks/run-build.ps1', 'ps/bin/**', 'ps/tests/test-build-orphan-lock.ps1')
+        'cloud queue report'      = @('ps/bin/cloud-queue-report.ps1', 'ps/tests/test-cloud-queue-report.ps1')
 }
 
 # --- inputs whose change invalidates the whole map -------------------------------------------------
