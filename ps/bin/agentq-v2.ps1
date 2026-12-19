@@ -3391,6 +3391,15 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate')) {
     return @{ kind = 'red'; why = 'the platform gate ran and reported FAILED (a member is red; no member name was parsed)' }
   }
+  # The agentq land gate is run-all.ps1 itself, and its summary names the red suites (`FAILED: a, b` after
+  # `TOTAL sec=.. suites=.. failed=N`). That is a content verdict as much as the platform marker above.
+  # MEASURED 2026-12-19: two red suites (session key, shared janitor) were read as infra because a healthy
+  # suite printed "timed out" in the 21-min log, so the land re-ran the whole gate in the queue on the same
+  # tree and held agentq's land queue for it.
+  $raFailed = [regex]::Match("$LogText", '(?m)^FAILED:\s*(\S.*?)\s*$')
+  if ($raFailed.Success -and "$LogText" -match '(?m)^TOTAL sec=\d+ suites=\d+ failed=[1-9]') {
+    return @{ kind = 'red'; why = "run-all reported failed suite(s): $($raFailed.Groups[1].Value)" }
+  }
   # No member was named: a signature in the log can still tell the two apart (an exit 1 whose gate log says
   # "Cannot find module" is not the topic's defect). The patterns are deliberately SPECIFIC: a bare `ENOENT`
   # or a `timeout`-looking word appears in too many healthy logs, and a pattern that over-matches turns a

@@ -70,6 +70,13 @@ $r = K 1 66 @() "gate-run: 0.03s  gate:journal  pass`n`ngate-run: FAILED`n x gat
 Check 'A: the platform gate RUN marker wins over a coincidental phrase -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
 $r = K 1 66 @() 'a member printed: no such file or directory while probing a missing fixture'
 Check 'A: a bare "no such file or directory" alone is NOT infra' ($r.kind -eq 'red') "got: $($r.kind)"
+# MEASURED 2026-12-19: agentq's own gate (run-all.ps1) named two red suites in its summary, yet a healthy
+# suite's "timed out" elsewhere in the log made the verdict infra and the land re-ran the gate in the queue.
+$raLog = "git net timeout exit=0 pass=21 fail=0`n  the push timed out as designed`nsession key     exit=1 pass=28 fail=3`nTOTAL sec=1272 suites=86 failed=2 skipped=0`nFAILED: session key, shared janitor"
+$r = K 1 1272 @() $raLog
+Check 'A: run-all''s FAILED summary wins over a coincidental "timed out" -> red' ($r.kind -eq 'red' -and $r.why -match 'session key, shared janitor') "got: $($r.kind) / $($r.why)"
+$r = K 1 1272 @() "suite x exit=0`n  the push timed out as designed`nTOTAL sec=60 suites=3 failed=0 skipped=0"
+Check 'A: no FAILED summary keeps the old reading (a "timed out" log stays infra)' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
 $r = K 1 300 @() "AssertionError: expected 3 to equal 4"
 Check 'A: an assertion log -> red (a real test failure)' ($r.kind -eq 'red') "got: $($r.kind)"
 $r = K 1 300 @('') ''
