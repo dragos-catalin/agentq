@@ -1068,10 +1068,17 @@ function Initialize-Slot([string]$main, [string]$path, [string]$ref, [string]$br
     }
   }
   if ($branch) {
-    if ((& git -C $path rev-parse --verify -q "refs/heads/$branch" 2>$null)) { & git -C $path checkout -q $branch 2>$null }
-    elseif ((& git -C $path rev-parse --verify -q "refs/remotes/origin/$branch" 2>$null)) { & git -C $path checkout -q -b $branch --track "origin/$branch" 2>$null }
-    else { & git -C $path checkout -q -b $branch $ref 2>$null }
-    if ($LASTEXITCODE) { throw "slot ${path}: cannot check out branch $branch (checked out in another worktree?)" }
+    $co = if ((& git -C $path rev-parse --verify -q "refs/heads/$branch" 2>$null)) { @('checkout', '-q', $branch) }
+    elseif ((& git -C $path rev-parse --verify -q "refs/remotes/origin/$branch" 2>$null)) { @('checkout', '-q', '-b', $branch, '--track', "origin/$branch") }
+    else { @('checkout', '-q', '-b', $branch, $ref) }
+    & git -C $path @co 2>$null
+    if ($LASTEXITCODE) {
+      # The error carries git's own reason. It used to guess "(checked out in another worktree?)" for
+      # every failure; on 2026-12-19 the real cause was a ref D/F conflict (a branch `consolidate` makes
+      # `consolidate/x` impossible), and the guess sent the caller looking for a worktree that did not exist.
+      $why = @(& git -C $path @co 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' | '
+      throw "slot ${path}: cannot check out branch ${branch}: $(if ($why) { $why } else { 'git gave no reason' })"
+    }
   }
   if ($copyEnv) {
     $cands = @(Get-ChildItem -LiteralPath $main -File -Force -Filter '.env*' -ErrorAction SilentlyContinue)

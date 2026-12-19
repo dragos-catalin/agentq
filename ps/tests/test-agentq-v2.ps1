@@ -149,6 +149,11 @@ try {
   git -C $repo remote set-url origin $bare
   AQ unlease -Repo $l3.path -LeaseId $l3.leaseId | Out-Null
   AQ unlease -Repo $lp.path -LeaseId $lp.leaseId | Out-Null
+  # A branch git refuses names git's own reason. `feat/x` exists, so `feat/x/sub` is a ref D/F conflict;
+  # the old fixed "(checked out in another worktree?)" sent an agent hunting for a worktree (2026-12-19).
+  $o = AQ lease -Purpose 'df conflict' -Branch feat/x/sub -Json
+  Check 'lease: a branch git refuses names git''s reason, not a guess' ($code -ne 0 -and $o -match 'feat/x' -and $o -match 'exists|cannot lock ref' -and $o -notmatch 'another worktree') $o
+  Check 'lease: the refused lease is released' (@((Json (AQ status -Json)).leases | Where-Object { $_ }).Count -eq 0)
 
   # --- release runs -----------------------------------------------------------------------
   $sha1 = (git -C $repo rev-parse HEAD).Trim()
@@ -260,7 +265,7 @@ function Get-JournalOrderFindings([string]$Source, [hashtable]$OuterNames) {
   $tree = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tk, [ref]$er)
   if ($er.Count) { throw "parse errors: $($er.Count)" }
   $exempt = @('_', 'null', 'true', 'false', 'args', 'input', 'this', 'PSItem', 'PSCmdlet', 'MyInvocation', 'MyCommand',
-    'PSScriptRoot', 'PSCommandPath', 'PSBoundParameters', 'LASTEXITCODE', 'Error', 'Host', 'PSDefaultParameterValues', '?', '^', '$')
+    'PSScriptRoot', 'PSCommandPath', 'PSBoundParameters', 'LASTEXITCODE', 'Error', 'Host', 'PSDefaultParameterValues', 'PID', '?', '^', '$')
   $defs = @()
   foreach ($a in $tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
     $lhs = $a.Left
