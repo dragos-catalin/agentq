@@ -844,13 +844,22 @@ Remove-Item (Join-Path $HOME ".codai\stop-state\$pipeSid.txt") -Force -EA Silent
 if ($prevTrkIndex) { $env:CODAI_TRACKER_INDEX = $prevTrkIndex } else { Remove-Item Env:CODAI_TRACKER_INDEX -ErrorAction SilentlyContinue }
 
 # A real AXIOM session had its last todo write 1,259 events before the stop.
+# Events are appended with ONE .NET write each, never Add-Content -Encoding utf8 per event: under Windows
+# PowerShell 5.1 that cmdlet threw "Stream was not readable" on this fixture (2026-12-19), which ended the
+# 5.1 run of the whole suite here - every case below had never run in the engine VS Code uses.
+function Add-TranscriptEvents([string]$Path, [object[]]$Events) {
+    $lines = @($Events | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 8 })
+    [IO.File]::AppendAllText($Path, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+}
 $longPlan = New-Transcript -Todos $openList -Ending $clean
-1..1260 | ForEach-Object { @{ type = 'tool.execution_complete'; data = @{ toolCallId = "read-$_"; success = $true } } | ConvertTo-Json -Compress | Add-Content -LiteralPath $longPlan -Encoding utf8 }
-@{ type = 'assistant.message'; data = @{ content = $clean } } | ConvertTo-Json -Compress | Add-Content -LiteralPath $longPlan -Encoding utf8
+Add-TranscriptEvents $longPlan @(1..1260 | ForEach-Object { @{ type = 'tool.execution_complete'; data = @{ toolCallId = "read-$_"; success = $true } } })
+Add-TranscriptEvents $longPlan @(@{ type = 'assistant.message'; data = @{ content = $clean } })
 Test-Transcript 'old open plan survives more than 1200 later events' $longPlan $true
-@{ type = 'tool.execution_start'; data = @{ toolName = 'manage_todo_list'; arguments = @{ todoList = @() } } } | ConvertTo-Json -Depth 8 -Compress | Add-Content -LiteralPath $longPlan -Encoding utf8
-@{ type = 'tool.execution_complete'; data = @{ toolName = 'manage_todo_list'; success = $true } } | ConvertTo-Json -Compress | Add-Content -LiteralPath $longPlan -Encoding utf8
-@{ type = 'assistant.message'; data = @{ content = $clean } } | ConvertTo-Json -Compress | Add-Content -LiteralPath $longPlan -Encoding utf8
+Add-TranscriptEvents $longPlan @(
+    @{ type = 'tool.execution_start'; data = @{ toolName = 'manage_todo_list'; arguments = @{ todoList = @() } } }
+    @{ type = 'tool.execution_complete'; data = @{ toolName = 'manage_todo_list'; success = $true } }
+    @{ type = 'assistant.message'; data = @{ content = $clean } }
+)
 Test-Transcript 'empty declaration clears old plan even when completion has no arguments' $longPlan $false
 
 # The todo path must obey the same runaway counter, or it re-creates the freeze.
@@ -934,7 +943,7 @@ $results = 1..5 | ForEach-Object {
     if ("$o" -match '"decision":"block"') { 'block' } else { 'yield' }
 }
 if (($results -join ',') -eq 'block,block,block,yield,yield') { $script:Pass++ } else { $script:Fail++; Write-Host "FAIL Local recursion guard: $results" }
-@{ type = 'tool.execution_complete'; data = @{ toolCallId = 'real-progress'; success = $true } } | ConvertTo-Json -Compress | Add-Content $p -Encoding utf8
+Add-TranscriptEvents $p @(@{ type = 'tool.execution_complete'; data = @{ toolCallId = 'real-progress'; success = $true } })
 $o = Invoke-Hook @{ hook_event_name = 'Stop'; stop_hook_active = $true; session_id = $sid; transcript_path = $p } | ConvertFrom-Json
 if ($o.hookSpecificOutput.decision -eq 'block') { $script:Pass++ } else { $script:Fail++; Write-Host 'FAIL progress reset' }
 foreach ($path in @($p, (Join-Path $HOME ".codai/stop-state/$sid.txt"), (Join-Path $HOME ".codai/stop-state/$sid.txt.progress"))) { Remove-Item -LiteralPath $path -Force -EA SilentlyContinue }
