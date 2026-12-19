@@ -137,8 +137,13 @@ status label, `in curs` is IN PROGRESS, and an unknown value is named in the rea
 designed, unchanged.)
 
 Evidence: Stop suite **PASS 217 FAIL 0** under pwsh 7; under Windows PowerShell 5.1 every new case
-passes, unit and end-to-end through `powershell.exe` (the run then stops at the pre-existing
-`Add-Content : Stream was not readable` in the long-plan case, identical on the unchanged installed
-suite). Mutation harness: **47/47 killed**, 9 of them new: the `act` rule at both sites, the
-dismissed-ask and tool-after-the-answer facts, the flag plumbing, the unknown-value note, `in curs`,
-`Stadiu`, and a fence turned back into a double-quoted string.
+passes, unit and end-to-end through `powershell.exe`. Mutation harness: **47/47 killed**, 9 of them new:
+the `act` rule at both sites, the dismissed-ask and tool-after-the-answer facts, the flag plumbing, the
+unknown-value note, `in curs`, `Stadiu`, and a fence turned back into a double-quoted string.
+
+**4. The 5.1 run of the suite stopped half-way (fixed in the agentq consolidation, same day).** The
+long-plan fixture appended 1,260 events with one `Add-Content -Encoding utf8` per event; under Windows
+PowerShell 5.1 that threw `Stream was not readable` and ended the run there, identically on the
+installed suite, so every case after it had never run in the engine VS Code launches the hooks with.
+The suite now appends through `Add-TranscriptEvents` (one .NET `AppendAllText`, UTF-8 without BOM):
+**PASS 217 FAIL 0 under both pwsh 7 and powershell.exe 5.1**.
