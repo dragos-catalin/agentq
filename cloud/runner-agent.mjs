@@ -2,15 +2,21 @@
 // devcloud runner-agent (DC-036): runs on a warm workspace VM, claims jobs from GCS, runs them in a
 // persistent checkout (warm node_modules / turbo / pnpm store), streams the log back, suspends the VM
 // when idle. Zero dependencies: GCS + Compute + Secret Manager over REST with the metadata token.
-// Contract: E:\gh\agentq\spec\job.md (v1). Client: ps/bin/agentq-cloud.ps1.
+// Contract: E:\gh\agentq\spec\job.md (spec v1 and v2). Client: ps/bin/agentq-cloud.ps1.
 // DC-063: the same file runs on Windows workspaces (process.platform === 'win32'): work dir C:\work,
 // the command runs as a pwsh script built from spec.argv (PowerShell quoting, not POSIX), process
 // trees are killed with taskkill. Linux behaviour is unchanged.
-import { spawn, execFileSync } from "node:child_process";
+// Lane spec v2 (2026-12-19): every object goes through a TRANSPORT - `gcs` (the default, what the VMs run)
+// or `fs` (DEVCLOUD_TRANSPORT=fs + DEVCLOUD_FS_ROOT=<dir>: a local / BYO / test executor without GCP) - and
+// every result.json is bound to the job id, the exact sha, the sha256 of the delta and the resulting tree.
+// Importing this module runs NOTHING (no metadata read, no loop): main() starts only when node executes
+// this file directly, which is how systemd (Linux) and agent-loop.ps1 (Windows) start it.
+import { spawn, execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 // A spec the client retired before any runner claimed it (2026-12-03); see the module for why marking
 // replaced this runner's habit of simply never seeing it.
 import { isAbandonedSpec, isCancelledJob } from "./spec-marker.mjs";
@@ -84,34 +90,227 @@ const gs = {
         });
         return r.status === 204;
     },
+    // create-only upload (2026-12-19): ifGenerationMatch=0 succeeds only while NO live object exists, so a
+    // second writer - a duplicate run, a runner that comes back late from a partition - can never replace
+    // a result that is already published. false = it already exists (412).
+    create: async (b, o, body, type = "application/octet-stream") => {
+        const r = await fetch(
+            `https://storage.googleapis.com/upload/storage/v1/b/${b}/o?uploadType=media&ifGenerationMatch=0&name=${enc(o)}`,
+            {
+                method: "POST",
+                body,
+                headers: { Authorization: `Bearer ${await token()}`, "Content-Type": type },
+                signal: T(600_000),
+            },
+        );
+        if (r.status === 412) return false;
+        if (!r.ok) throw new Error(`POST ${o} (create-only) -> ${r.status} ${(await r.text()).slice(0, 300)}`);
+        return true;
+    },
 };
 
-const cfg = {
-    bucket: await attr("devcloud-bucket"),
-    ws: await attr("devcloud-ws"),
-    idleMin: Number(await attr("devcloud-idle-min", "15")),
-    // devbox: interactive workspace (VS Code Remote / SSH / codaid). Never suspend while a session or load is present.
-    interactive: (await attr("devcloud-interactive", "0")) === "1",
-    busyLoad: Number(await attr("devcloud-busy-load", "1.0")),
-    project: await md("project/project-id"),
-    zone: (await md("instance/zone")).split("/").pop(),
-    name: await md("instance/name"),
-    // the control plane (bucket, secret, turbo cache) may live in another project than the VM
-    secretProject: await attr("devcloud-secret-project", ""),
-    turboSecret: await attr("devcloud-turbo-secret", "devcloud-turbo-token"),
-    turboApi: await attr("devcloud-turbo-api", ""),
-    work: isWin ? await attr("devcloud-work", "C:\\work") : "/work",
-    // extra `git clean -e` patterns kept between jobs (comma list), e.g. ws-watch-faces keeps Gradle `build`
-    // dirs + pinned tool jars so gates stay incremental. Default empty = only the warm caches below.
-    cleanKeep: (await attr("devcloud-clean-keep", ""))
+// The transport every object goes through; keys are the bucket's object names. GCS keeps today's
+// semantics exactly - only the bucket is bound here.
+function gcsTransport(bucket) {
+    return {
+        kind: "gcs",
+        list: (prefix) => gs.list(bucket, prefix),
+        get: (key) => gs.get(bucket, key),
+        put: (key, body, type) => gs.put(bucket, key, body, type),
+        del: (key) => gs.del(bucket, key),
+        claim: (item) => gs.claim(bucket, item.name, item.generation),
+        create: (key, body, type) => gs.create(bucket, key, body, type),
+    };
+}
+
+/**
+ * Filesystem transport (lane spec v2): the bucket's objects as files under ONE root, for a local, BYO or
+ * test executor that has no GCP at all. One root is one workspace, so a `ws/<ws>/` key prefix is dropped:
+ *   queue/<id>.json      the spec; a client writes it LAST, under a dot-name, then renames it in
+ *   claimed/<id>.json    the claim: an EXCLUSIVE create ('wx') of this copy, then the queue entry is removed
+ *   jobs/<id>/...        bundle, patch, cancel (client); claimed, log, result.json (runner)
+ *   heartbeat, busy, nodes/<host>.json, repos/<repo>.json - runner state, as on the bucket
+ * Why not a rename: it is not exclusive on Windows - measured 2026-12-19 (node 26, NTFS), 8 of 8 processes
+ * renaming the same queue file at once ALL succeeded, while 'wx' gave exactly one winner every round.
+ * `generation` is the sha256 of the entry as listed, and a claim fails when the entry changed since (the
+ * bucket's ifGenerationMatch), so a spec rewritten in between - a client marking it abandoned - is re-read
+ * on the next tick instead of run from a stale copy. result.json is create-only ('wx') too: a second writer
+ * gets EEXIST and replaces nothing. Every other write is a dot-named temp file + rename (last writer wins,
+ * as on the bucket), so a reader never sees half an object. A key outside the root is refused.
+ * @param {string} root
+ */
+export function fsTransport(root) {
+    const base = path.resolve(root);
+    const rel = (key) => String(key).replace(/^ws\/[^/]+\//, "");
+    const abs = (key) => {
+        const p = path.resolve(base, ...rel(key).split("/").filter(Boolean));
+        const r = path.relative(base, p);
+        if (!r || r === ".." || r.startsWith(`..${path.sep}`) || path.isAbsolute(r)) {
+            throw new Error(`fs transport: key ${JSON.stringify(key)} is outside ${base}`);
+        }
+        return p;
+    };
+    const gone = (e) => e.code === "ENOENT" || e.code === "ENOTDIR" || e.code === "EISDIR";
+    const readOrNull = (p) => {
+        try {
+            return fs.readFileSync(p);
+        } catch (e) {
+            if (gone(e)) return null;
+            throw e;
+        }
+    };
+    const replace = (p, body) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        const tmp = path.join(path.dirname(p), `.${path.basename(p)}.${process.pid}.${crypto.randomUUID()}.tmp`);
+        fs.writeFileSync(tmp, body);
+        try {
+            fs.renameSync(tmp, p);
+        } catch (e) {
+            fs.rmSync(tmp, { force: true });
+            throw e;
+        }
+    };
+    return {
+        kind: "fs",
+        root: base,
+        list: async (prefix) => {
+            let entries;
+            try {
+                entries = fs.readdirSync(abs(prefix), { withFileTypes: true });
+            } catch (e) {
+                if (e.code === "ENOENT") return [];
+                throw e;
+            }
+            const p = rel(prefix);
+            const dir = p.endsWith("/") ? p : `${p}/`;
+            const items = [];
+            // dot-names are writes in flight (ours or a client's): never listed, never claimed
+            for (const d of entries) {
+                if (!d.isFile() || d.name.startsWith(".")) continue;
+                const body = readOrNull(path.join(abs(prefix), d.name));
+                if (body) items.push({ name: dir + d.name, generation: sha256hex(body) });
+            }
+            return items;
+        },
+        get: async (key) => readOrNull(abs(key)),
+        put: async (key, body) => replace(abs(key), body),
+        del: async (key) => fs.rmSync(abs(key), { force: true }),
+        claim: async (item) => {
+            const src = abs(item.name);
+            const dst = abs(`claimed/${path.basename(src)}`);
+            const body = readOrNull(src);
+            if (!body) return false; // another runner took it first
+            if (item.generation !== undefined && sha256hex(body) !== item.generation) return false;
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            try {
+                fs.writeFileSync(dst, body, { flag: "wx" });
+            } catch (e) {
+                if (e.code !== "EEXIST") throw e;
+                // Someone else owns it. A queue entry identical to its claimed copy is a leftover of that
+                // claim (its owner died between the two steps, or could not remove it): clear it so it
+                // is not listed forever. Nothing is run either way.
+                const owned = readOrNull(dst);
+                if (owned && owned.equals(body)) fs.rmSync(src, { force: true });
+                return false;
+            }
+            try {
+                fs.rmSync(src, { force: true });
+            } catch (e) {
+                log("claim: queue entry not removed (a later claimer clears it)", item.name, e.message);
+            }
+            return true;
+        },
+        create: async (key, body) => {
+            const p = abs(key);
+            fs.mkdirSync(path.dirname(p), { recursive: true });
+            try {
+                fs.writeFileSync(p, body, { flag: "wx" });
+                return true;
+            } catch (e) {
+                if (e.code === "EEXIST") return false;
+                throw e;
+            }
+        },
+    };
+}
+
+// Configuration and transport, filled by configure() - LAZILY (2026-12-19): importing this module (a test,
+// a local executor) must not touch the GCE metadata server or start anything. GCS mode reads exactly the
+// metadata keys it always read; FS mode reads the environment (fsConfig).
+let cfg = null;
+let store = null;
+function configure(transport, c) {
+    store = transport;
+    cfg = c;
+}
+async function gcsConfig() {
+    const c = {
+        bucket: await attr("devcloud-bucket"),
+        ws: await attr("devcloud-ws"),
+        idleMin: Number(await attr("devcloud-idle-min", "15")),
+        // devbox: interactive workspace (VS Code Remote / SSH / codaid). Never suspend while a session or load is present.
+        interactive: (await attr("devcloud-interactive", "0")) === "1",
+        busyLoad: Number(await attr("devcloud-busy-load", "1.0")),
+        project: await md("project/project-id"),
+        zone: (await md("instance/zone")).split("/").pop(),
+        name: await md("instance/name"),
+        // the control plane (bucket, secret, turbo cache) may live in another project than the VM
+        secretProject: await attr("devcloud-secret-project", ""),
+        turboSecret: await attr("devcloud-turbo-secret", "devcloud-turbo-token"),
+        turboApi: await attr("devcloud-turbo-api", ""),
+        work: isWin ? await attr("devcloud-work", "C:\\work") : "/work",
+        // extra `git clean -e` patterns kept between jobs (comma list), e.g. ws-watch-faces keeps Gradle `build`
+        // dirs + pinned tool jars so gates stay incremental. Default empty = only the warm caches below.
+        cleanKeep: splitList(await attr("devcloud-clean-keep", "")),
+        tmp: os.tmpdir(),
+    };
+    if (!c.secretProject) c.secretProject = c.project;
+    // Job checkouts (git checkout -f + clean -ffdx every job). On an interactive devbox /work/<repo> is the TEAM
+    // repo people edit (agentq ADR 0007), so jobs get their own tree: /work/.jobs/<repo>. Runners keep /work/<repo>.
+    c.jobs = await attr("devcloud-jobs-dir", c.interactive ? path.join(c.work, ".jobs") : c.work);
+    return c;
+}
+// FS mode: everything under the transport root unless the environment (or a caller of runOnce) says
+// otherwise. Never suspends (idleMin 0 - there is no VM), reads no secret, no metadata.
+function fsConfig(transport, opts = {}) {
+    const env = process.env;
+    const work = path.resolve(opts.work ?? env.DEVCLOUD_WORK ?? path.join(transport.root ?? os.tmpdir(), "work"));
+    return {
+        bucket: "",
+        ws: opts.ws ?? env.DEVCLOUD_WS ?? "local",
+        idleMin: 0,
+        interactive: false,
+        busyLoad: 1,
+        project: "",
+        zone: "",
+        name: opts.name ?? env.DEVCLOUD_HOST ?? os.hostname(),
+        secretProject: "",
+        turboSecret: "",
+        turboApi: "",
+        work,
+        cleanKeep: opts.cleanKeep ?? splitList(env.DEVCLOUD_CLEAN_KEEP ?? ""),
+        jobs: path.resolve(opts.jobs ?? env.DEVCLOUD_JOBS_DIR ?? work),
+        tmp: path.resolve(opts.tmp ?? env.DEVCLOUD_TMP ?? os.tmpdir()),
+    };
+}
+function splitList(s) {
+    return String(s)
         .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-};
-if (!cfg.secretProject) cfg.secretProject = cfg.project;
-// Job checkouts (git checkout -f + clean -ffdx every job). On an interactive devbox /work/<repo> is the TEAM
-// repo people edit (agentq ADR 0007), so jobs get their own tree: /work/.jobs/<repo>. Runners keep /work/<repo>.
-cfg.jobs = await attr("devcloud-jobs-dir", cfg.interactive ? path.join(cfg.work, ".jobs") : cfg.work);
+        .map((x) => x.trim())
+        .filter(Boolean);
+}
+// Spec versions this runner executes (spec/job.md "Versioning"). Anything else - a newer client, a corrupted
+// or hand-written entry - gets a result with exit 64 and is NEVER run: an unknown version may carry a field
+// whose meaning this runner does not know, and guessing would run the wrong work.
+export const SPEC_VERSIONS = Object.freeze([1, 2]);
+// The warm caches `git clean` keeps between jobs (+ metadata devcloud-clean-keep). ONE list, read by the clean
+// AND by the tree attestation, so what the clean keeps can never be mistaken for the job's own tree.
+const WARM_KEEP = ["node_modules", ".turbo", "target", ".gradle", ".pnpm-store"];
+const sha256hex = (buf) =>
+    crypto
+        .createHash("sha256")
+        .update(buf ?? Buffer.alloc(0))
+        .digest("hex");
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 let turboToken = "";
 async function loadTurbo() {
@@ -233,9 +432,7 @@ async function publishKnown(repo, dir, sha) {
     } catch (e) {
         log("ref prune", e.message);
     }
-    await gs
-        .put(cfg.bucket, `ws/${cfg.ws}/repos/${repo}.json`, doc, "application/json")
-        .catch((e) => log("known", e.message));
+    await store.put(`ws/${cfg.ws}/repos/${repo}.json`, doc, "application/json").catch((e) => log("known", e.message));
 }
 
 // The bundle-base claim the client reads (ws/<ws>/repos/<repo>.json) is a CACHE of what this disk
@@ -249,7 +446,7 @@ async function publishKnown(repo, dir, sha) {
 async function healKnownClaims() {
     let items;
     try {
-        items = await gs.list(cfg.bucket, `ws/${cfg.ws}/repos/`);
+        items = await store.list(`ws/${cfg.ws}/repos/`);
     } catch (e) {
         log("heal list", e.message);
         return;
@@ -258,7 +455,7 @@ async function healKnownClaims() {
         if (!it.name.endsWith(".json")) continue;
         const repo = it.name.slice(it.name.lastIndexOf("/") + 1).replace(/\.json$/, "");
         try {
-            const raw = await gs.get(cfg.bucket, it.name);
+            const raw = await store.get(it.name);
             if (!raw) continue;
             const doc = JSON.parse(raw.toString());
             const shas = Array.isArray(doc.shas) ? doc.shas : [];
@@ -274,8 +471,7 @@ async function healKnownClaims() {
                 }
             });
             if (present.length === shas.length) continue; // healthy: zero writes
-            await gs.put(
-                cfg.bucket,
+            await store.put(
                 it.name,
                 JSON.stringify({ repo, shas: present, at: new Date().toISOString(), host: cfg.name }),
                 "application/json",
@@ -300,9 +496,8 @@ const BUSY_TTL_SEC = 300;
 async function markBusy(spec) {
     const timeoutSec = Number(spec.timeoutSec) || 3600;
     const ttlSec = Math.min(timeoutSec, BUSY_TTL_SEC);
-    await gs
+    await store
         .put(
-            cfg.bucket,
             `ws/${cfg.ws}/busy`,
             JSON.stringify({
                 job: spec.id,
@@ -319,10 +514,10 @@ async function markBusy(spec) {
 async function clearBusy(jobId) {
     // Only clear the marker if it is OURS: never erase a peer's claim to this workspace.
     try {
-        const raw = await gs.get(cfg.bucket, `ws/${cfg.ws}/busy`);
+        const raw = await store.get(`ws/${cfg.ws}/busy`);
         if (!raw) return;
         if (JSON.parse(raw.toString()).job !== jobId) return;
-        await gs.del(cfg.bucket, `ws/${cfg.ws}/busy`);
+        await store.del(`ws/${cfg.ws}/busy`);
     } catch (e) {
         log("busy clear", e.message);
     }
@@ -334,15 +529,89 @@ async function clearBusy(jobId) {
 // frozen runner kept a land waiting (2026-11-28). Cheap: one GET, and only a DEL when it is ours.
 async function clearStaleBusyOnStart() {
     try {
-        const raw = await gs.get(cfg.bucket, `ws/${cfg.ws}/busy`);
+        const raw = await store.get(`ws/${cfg.ws}/busy`);
         if (!raw) return;
         const m = JSON.parse(raw.toString());
         if (m.host !== cfg.name) return;
-        await gs.del(cfg.bucket, `ws/${cfg.ws}/busy`);
+        await store.del(`ws/${cfg.ws}/busy`);
         log("cleared the previous agent's busy marker", m.job);
     } catch (e) {
         log("busy clear on start", e.message);
     }
+}
+
+// The tree the command will see, as a git tree id (lane spec v2): the checkout's TRACKED content after
+// checkout + apply, read back from the disk without touching the checkout's own index or object store.
+// A throwaway index starts as a copy of the real one (its stat cache means only the files the patch touched
+// are re-hashed; its mtime is kept so git's racy-entry check stays as strict as on the original), is reset
+// to <sha>, takes the patch with `apply --cached` (so a file the patch ADDS counts even under a kept path
+// such as target/), then `add -u` records what is really on disk. New objects go to a throwaway object dir
+// that borrows the real one as an alternate: gc.auto=0 in the checkout, so nothing may pile up there.
+// The warm caches never enter it: they are untracked and `add -u` never adds an untracked path, so even a
+// repo that does not gitignore node_modules or target/ attests the client's tree. `untracked` = what
+// `git clean` should have removed and did not, with the SAME -e list (`ls-files -x` = `clean -x -e`):
+// files the command would see that the client never sent.
+function attestTree(dir, scratch, sha, patchFile, keep) {
+    const ix = path.join(scratch, "attest.index");
+    const objects = path.join(scratch, "attest-objects");
+    fs.mkdirSync(objects, { recursive: true });
+    const env = {
+        ...process.env,
+        GIT_INDEX_FILE: ix,
+        GIT_OBJECT_DIRECTORY: objects,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(dir, ".git", "objects"),
+    };
+    // Asynchronous on purpose: a large checkout must not freeze the loop that refreshes the busy marker and
+    // watches for a cancel while this runs.
+    const git = (args) =>
+        new Promise((resolve, reject) =>
+            execFile(
+                "git",
+                ["-C", dir, ...args],
+                { env, timeout: 300_000, maxBuffer: 1 << 28, windowsHide: true },
+                (err, stdout, stderr) =>
+                    err
+                        ? reject(new Error(`git ${args[0]}: ${String(stderr || err.message).trim()}`))
+                        : resolve(stdout),
+            ),
+        );
+    return (async () => {
+        const real = path.join(dir, ".git", "index");
+        try {
+            if (!fs.existsSync(real)) throw new Error("no index to seed from");
+            fs.copyFileSync(real, ix);
+            const st = fs.statSync(real);
+            fs.utimesSync(ix, st.atime, st.mtime);
+            await git(["read-tree", "--reset", sha]);
+        } catch {
+            // an index git cannot reuse here only costs speed: start from the tree, re-hash everything
+            fs.rmSync(ix, { force: true });
+            await git(["read-tree", sha]);
+        }
+        if (patchFile) await git(["apply", "--cached", "--binary", "--whitespace=nowarn", patchFile]);
+        await git(["add", "-u"]);
+        const untracked = (await git(["ls-files", "-z", "--others", ...keep.flatMap((k) => ["-x", k])]))
+            .split("\0")
+            .filter(Boolean);
+        return { tree: (await git(["write-tree"])).trim(), untracked };
+    })();
+}
+
+// A claimed queue entry that is not a JSON object still gets a RESULT (refused as an unreadable spec,
+// exit 64): the claim already took it off the queue, so throwing here used to take the whole agent down and
+// leave the client waiting for a result that could never come. A spec without an id falls back to the
+// queue entry's own name, which is the id the client polls.
+function parseSpec(raw, qid) {
+    try {
+        const spec = JSON.parse(raw.toString());
+        if (spec && typeof spec === "object" && !Array.isArray(spec)) {
+            if (typeof spec.id !== "string" || !spec.id) spec.id = qid;
+            return spec;
+        }
+    } catch {
+        // fall through: refused below with its queue name as the id
+    }
+    return { id: qid, unreadable: true };
 }
 
 async function runJob(spec) {
@@ -353,6 +622,10 @@ async function runJob(spec) {
     const out = [];
     let dirty = true;
     let lastFlush = 0;
+    // What THIS result is bound to (lane spec v2): filled as the sync step learns it, null until then.
+    const attest = { sha: null, deltaDigest: null, tree: null };
+    // Set when the runner refuses to run the command (exit 65): `reason` and the `mismatch` details.
+    let refusal = null;
     // The child of the step currently running, so the cancel watcher below can kill it. Kept at runJob
     // scope because `step` is defined here and one job runs at most one child at a time.
     let currentChild = null;
@@ -364,8 +637,8 @@ async function runJob(spec) {
         if (!dirty || (!force && Date.now() - lastFlush < 2000)) return;
         dirty = false;
         lastFlush = Date.now();
-        await gs
-            .put(cfg.bucket, `jobs/${spec.id}/log`, out.join(""), "text/plain; charset=utf-8")
+        await store
+            .put(`jobs/${spec.id}/log`, out.join(""), "text/plain; charset=utf-8")
             .catch((e) => log("log flush", e.message));
     };
     const step = (cmd, args, o = {}) =>
@@ -423,14 +696,50 @@ async function runJob(spec) {
             p.on("close", (code) => settle(code));
             p.on("exit", (code) => setTimeout(() => settle(code), 500));
         });
-    await gs
+    // The result, published exactly once (2026-12-19): create-only, so a duplicate or late writer can never
+    // replace a result that is already there - it is logged instead. Bound to the exact work (lane spec v2):
+    // `specV` as read, `sha` checked out, `deltaDigest` = sha256 of the delta bytes applied (sha256 of empty
+    // input when none), `tree` = the tree the command saw. Same fields for every spec version.
+    const publish = async (exit, cancelled, extra = {}) => {
+        const result = {
+            v: 1,
+            id: spec.id,
+            exit,
+            durSec: Math.round((Date.now() - t0) / 100) / 10,
+            phases,
+            host: cfg.name,
+            vcpu: os.cpus().length,
+            cancelled: cancelled || undefined,
+            finishedAt: new Date().toISOString(),
+            specV: spec.unreadable ? null : (spec.v ?? null),
+            sha: attest.sha,
+            deltaDigest: attest.deltaDigest,
+            tree: attest.tree,
+            ...extra,
+        };
+        const created = await store.create(`jobs/${spec.id}/result.json`, JSON.stringify(result), "application/json");
+        if (!created) log("job", spec.id, "result.json already exists - NOT overwritten; this run's exit was", exit);
+        log("job", spec.id, "exit", exit, JSON.stringify(phases));
+        return exit;
+    };
+    await store
         .put(
-            cfg.bucket,
             `jobs/${spec.id}/claimed`,
             JSON.stringify({ at: new Date().toISOString(), host: cfg.name }),
             "application/json",
         )
         .catch(() => {});
+    // A version this runner does not know is refused BEFORE anything touches the checkout (exit 64, the
+    // family the client already reads as "this runner could not execute the work").
+    if (!SPEC_VERSIONS.includes(spec.v)) {
+        const reason = spec.unreadable ? "unreadable spec" : "unsupported spec version";
+        append(
+            `[devcloud] REFUSED (${reason}): spec v=${JSON.stringify(spec.v ?? null)}, this runner runs v ${SPEC_VERSIONS.join(", ")} - nothing was run\n`,
+        );
+        append("\n[devcloud] exit 64\n");
+        await flush(true);
+        return publish(64, false, { reason });
+    }
     // Watch for a client CANCELLATION while this job runs (2026-12-15). Queued jobs are covered by the
     // claim loop; a CLAIMED job has had its spec deleted, so the marker is the only way to stop it. Why it
     // matters, measured: `jobs.ps1 kill` stopped only the LOCAL waiter, and the abandoned run held the
@@ -444,7 +753,7 @@ async function runJob(spec) {
     let cancelled = false;
     const cancelTimer = setInterval(async () => {
         if (cancelled) return;
-        const m = await gs.get(cfg.bucket, `jobs/${spec.id}/cancel`).catch(() => null);
+        const m = await store.get(`jobs/${spec.id}/cancel`).catch(() => null);
         if (!isCancelledJob(m)) return;
         cancelled = true;
         append("\n[devcloud] cancelled by the client, killing the job and freeing this workspace\n");
@@ -453,11 +762,13 @@ async function runJob(spec) {
     }, 5000);
     cancelTimer.unref();
     let exit = 0;
+    let tmp = null;
     try {
         // --- sync: fetch new commits from the bundle, checkout sha, clean (keep warm caches), apply patch
         let s = Date.now();
         fs.mkdirSync(cfg.jobs, { recursive: true });
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "job-"));
+        fs.mkdirSync(cfg.tmp, { recursive: true });
+        tmp = fs.mkdtempSync(path.join(cfg.tmp, "job-"));
         if (!fs.existsSync(path.join(dir, ".git"))) {
             exit = await step("git", ["init", "-q", dir], { cwd: cfg.jobs });
             if (exit) throw new Error("git init failed");
@@ -465,7 +776,7 @@ async function runJob(spec) {
         sh("git", ["-C", dir, "config", "core.autocrlf", "false"]);
         sh("git", ["-C", dir, "config", "gc.auto", "0"]);
         if (spec.bundle) {
-            const b = await gs.get(cfg.bucket, `jobs/${spec.id}/bundle`);
+            const b = await store.get(`jobs/${spec.id}/bundle`);
             if (!b) throw new Error("bundle missing in GCS");
             fs.writeFileSync(path.join(tmp, "b.bundle"), b);
             append(`[devcloud] bundle ${(b.length / 1048576).toFixed(1)} MB\n`);
@@ -483,32 +794,76 @@ async function runJob(spec) {
         }
         exit = await step("git", ["checkout", "-q", "-f", "--detach", spec.sha]);
         if (exit) throw new Error(`sha ${spec.sha} not in workspace (stale known list?)`);
-        exit = await step("git", [
-            "clean",
-            "-q",
-            "-ffdx",
-            "-e",
-            "node_modules",
-            "-e",
-            ".turbo",
-            "-e",
-            "target",
-            "-e",
-            ".gradle",
-            "-e",
-            ".pnpm-store",
-            ...cfg.cleanKeep.flatMap((k) => ["-e", k]),
-        ]);
+        try {
+            attest.sha = sh("git", ["-C", dir, "rev-parse", "HEAD"]).trim();
+        } catch (e) {
+            log("attest sha", e.message);
+        }
+        const keep = [...WARM_KEEP, ...cfg.cleanKeep];
+        exit = await step("git", ["clean", "-q", "-ffdx", ...keep.flatMap((k) => ["-e", k])]);
+        // spec v2 binds the run to the work the client meant: verified only when the spec carries a value
+        // (v1 never did, and runs exactly as before). A mismatch REFUSES the job (exit 65): the delta is not
+        // applied and the command never runs.
+        const v2 = spec.v === 2;
+        let patchFile = null;
+        let patchBytes = null;
         if (spec.patch) {
-            const p = await gs.get(cfg.bucket, `jobs/${spec.id}/patch`);
-            if (p && p.length) {
-                fs.writeFileSync(path.join(tmp, "w.patch"), p);
-                append(`[devcloud] patch ${(p.length / 1024).toFixed(1)} KB\n`);
-                exit = await step("git", ["apply", "--binary", "--whitespace=nowarn", path.join(tmp, "w.patch")]);
-                if (exit) throw new Error("patch did not apply");
+            const p = await store.get(`jobs/${spec.id}/patch`);
+            if (p && p.length) patchBytes = p;
+            else append("[devcloud] the spec names a patch but jobs/<id>/patch is missing or empty\n");
+        }
+        attest.deltaDigest = sha256hex(patchBytes);
+        if (v2 && spec.deltaDigest && String(spec.deltaDigest).toLowerCase() !== attest.deltaDigest) {
+            refusal = {
+                reason: "delta digest mismatch",
+                mismatch: { deltaDigest: { expected: String(spec.deltaDigest), actual: attest.deltaDigest } },
+            };
+            throw new Error(
+                `the delta is not the one the client sent (deltaDigest ${spec.deltaDigest}, received ${attest.deltaDigest})`,
+            );
+        }
+        if (patchBytes) {
+            patchFile = path.join(tmp, "w.patch");
+            fs.writeFileSync(patchFile, patchBytes);
+            append(`[devcloud] patch ${(patchBytes.length / 1024).toFixed(1)} KB\n`);
+            exit = await step("git", ["apply", "--binary", "--whitespace=nowarn", patchFile]);
+            if (exit) throw new Error("patch did not apply");
+        }
+        // The tree the command is about to see (every version; enforced for v2 + expectTree). Fail-open for
+        // the record (a failed attestation is logged, tree stays null) and fail-CLOSED for the check: a v2
+        // spec that names a tree is never run on a checkout whose tree could not be proven.
+        let att = null;
+        let attErr = "";
+        const ta = Date.now();
+        try {
+            att = await attestTree(dir, tmp, attest.sha || spec.sha, patchFile, keep);
+            attest.tree = att.tree;
+            append(
+                `[devcloud] attest sha ${attest.sha} delta ${attest.deltaDigest.slice(0, 12)} tree ${att.tree}` +
+                    `${att.untracked.length ? ` - ${att.untracked.length} untracked path(s) survived the clean` : ""}` +
+                    ` (${((Date.now() - ta) / 1000).toFixed(1)}s)\n`,
+            );
+        } catch (e) {
+            attErr = String(e.message || e).slice(0, 300);
+            append(`[devcloud] attest: the tree could not be computed: ${attErr}\n`);
+        }
+        if (v2 && spec.expectTree) {
+            const want = String(spec.expectTree).toLowerCase();
+            const mismatch = {};
+            if (!att) mismatch.tree = { expected: want, actual: null, error: attErr };
+            else if (att.tree !== want) mismatch.tree = { expected: want, actual: att.tree };
+            if (att && att.untracked.length)
+                mismatch.untracked = { count: att.untracked.length, sample: att.untracked.slice(0, 20) };
+            if (Object.keys(mismatch).length) {
+                refusal = { reason: att ? "tree mismatch" : "tree unverifiable", mismatch };
+                throw new Error(
+                    att
+                        ? `the checkout is not the tree the client sent (expectTree ${want}, actual ${att.tree}` +
+                              `${att.untracked.length ? `, ${att.untracked.length} untracked path(s) the clean did not remove` : ""})`
+                        : `expectTree ${want} could not be verified (${attErr})`,
+                );
             }
         }
-        fs.rmSync(tmp, { recursive: true, force: true });
         phases.sync = Math.round((Date.now() - s) / 100) / 10;
         await publishKnown(repo, dir, spec.sha);
         // --- install only when the lockfile changed since the last install in this checkout
@@ -544,7 +899,7 @@ async function runJob(spec) {
             Object.assign(env, { TURBO_API: cfg.turboApi, TURBO_TEAM: "dragos", TURBO_TOKEN: turboToken });
         append(`\n[devcloud] run on ${cfg.name} (${os.cpus().length} vCPU): ${spec.cmd}\n`);
         if (isWin) {
-            const js = path.join(os.tmpdir(), `devcloud-job-${spec.id}.ps1`);
+            const js = path.join(cfg.tmp, `devcloud-job-${spec.id}.ps1`);
             fs.writeFileSync(js, winScript(spec));
             try {
                 exit = await step(
@@ -560,8 +915,20 @@ async function runJob(spec) {
         }
         phases.run = Math.round((Date.now() - s) / 100) / 10;
     } catch (e) {
-        append(`\n[devcloud] ERROR: ${e.message}\n`);
-        if (!exit) exit = 1;
+        if (refusal) {
+            append(`\n[devcloud] REFUSED (${refusal.reason}): ${e.message} - the command was NOT run\n`);
+            exit = 65;
+        } else {
+            append(`\n[devcloud] ERROR: ${e.message}\n`);
+            if (!exit) exit = 1;
+        }
+    }
+    if (tmp) {
+        try {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        } catch (e) {
+            log("tmp cleanup", e.message);
+        }
     }
     // Stop watching for a cancel and PUBLISH a result either way. The result is what ends the client's
     // wait, so a killed job must still write one - otherwise a cancel would trade a 25-min hold for a
@@ -574,19 +941,7 @@ async function runJob(spec) {
     }
     append(`\n[devcloud] exit ${exit}\n`);
     await flush(true);
-    const result = {
-        v: 1,
-        id: spec.id,
-        exit,
-        durSec: Math.round((Date.now() - t0) / 100) / 10,
-        phases,
-        host: cfg.name,
-        vcpu: os.cpus().length,
-        cancelled: cancelled || undefined,
-        finishedAt: new Date().toISOString(),
-    };
-    await gs.put(cfg.bucket, `jobs/${spec.id}/result.json`, JSON.stringify(result), "application/json");
-    log("job", spec.id, "exit", exit, JSON.stringify(phases));
+    return publish(exit, cancelled, refusal ?? {});
 }
 
 // Busy = any login session (`who`, or an sshd session process: covers notty sessions such as VS Code Remote-SSH and `gcloud compute ssh --command`) or 1-min load above devcloud-busy-load.
@@ -603,14 +958,15 @@ function interactiveBusy() {
 }
 
 async function suspendSelf() {
+    // Only a GCE workspace can suspend itself; an FS executor has no VM (its idleMin is 0 anyway).
+    if (store.kind !== "gcs") return false;
     if (interactiveBusy()) {
         log("idle timer hit, interactive session or load present -> stay up");
         return false;
     }
     log(`idle ${cfg.idleMin} min -> suspend`);
-    await gs
+    await store
         .put(
-            cfg.bucket,
             `ws/${cfg.ws}/heartbeat`,
             JSON.stringify({ at: new Date().toISOString(), host: cfg.name, state: "suspending" }),
             "application/json",
@@ -622,15 +978,89 @@ async function suspendSelf() {
     ).catch((e) => log("suspend failed", e.message));
 }
 
+// One look at the queue - what main() does every tick and what runOnce() exposes: retire the head entry
+// when the client cancelled or abandoned it, or claim it and run it to a published result. `hooks.claimed`
+// / `hooks.finished` wrap the run (busy marker, heartbeat; see main()). Returns what happened:
+// empty (nothing queued), retired, lost (not readable, or another runner claimed it first), ran.
+async function processNext(hooks = {}) {
+    let items = [];
+    try {
+        items = (await store.list(`ws/${cfg.ws}/queue/`)).sort((a, b) => a.name.localeCompare(b.name));
+    } catch (e) {
+        log("list", e.message);
+    }
+    if (!items.length) return { state: "empty" };
+    const it = items[0];
+    const raw = await store.get(it.name).catch(() => null);
+    // The client cancelled a job that is still QUEUED (2026-12-15): retire it without running it.
+    // The id is read from the queue object NAME rather than the spec body, so a spec the client
+    // could not parse still retires - the marker is the client's instruction either way.
+    const qid = String(it.name)
+        .replace(/\.json$/, "")
+        .split("/")
+        .pop();
+    if (qid && isCancelledJob(await store.get(`jobs/${qid}/cancel`).catch(() => null))) {
+        await store.claim(it);
+        log("cancelled while queued, retired without running", it.name);
+        return { state: "retired", id: qid };
+    }
+    if (raw && isAbandonedSpec(raw)) {
+        // Retire it through the normal path (delete-on-claim, so no second runner can also take
+        // it) and run nothing: the client has already recorded this job as result-less.
+        await store.claim(it);
+        log("abandoned, retired without running", it.name);
+        return { state: "retired", id: qid };
+    }
+    if (!raw || !(await store.claim(it))) return { state: "lost", id: qid };
+    const spec = parseSpec(raw, qid);
+    log("claimed", spec.id, spec.cmd);
+    const ctx = hooks.claimed ? await hooks.claimed(spec) : undefined;
+    let exit;
+    try {
+        exit = await runJob(spec);
+    } finally {
+        if (hooks.finished) await hooks.finished(spec, ctx);
+    }
+    return { state: "ran", id: spec.id, exit };
+}
+
+/**
+ * ONE pass of the runner against `transport` - the real claim / checkout / attest / run / publish code,
+ * without the loop, the heartbeat or any GCE call. For tests and for a local executor that schedules
+ * itself. With an fs transport the checkouts default to <root>/work; `opts` overrides
+ * { work, jobs, tmp, name, ws, cleanKeep }. One runner per process: the configuration is module state.
+ */
+export async function runOnce(transport, opts = {}) {
+    configure(transport, fsConfig(transport, opts));
+    return processNext({ claimed: (spec) => markBusy(spec), finished: (spec) => clearBusy(spec.id) });
+}
+
 async function main() {
-    if (!cfg.bucket || !cfg.ws) throw new Error("metadata devcloud-bucket / devcloud-ws missing");
+    // The transport is chosen by the environment; unset = gcs, which is what every workspace VM runs.
+    const mode = (process.env.DEVCLOUD_TRANSPORT || "gcs").trim().toLowerCase();
+    if (mode === "fs") {
+        if (!process.env.DEVCLOUD_FS_ROOT) throw new Error("DEVCLOUD_TRANSPORT=fs needs DEVCLOUD_FS_ROOT=<dir>");
+        const t = fsTransport(process.env.DEVCLOUD_FS_ROOT);
+        configure(t, fsConfig(t));
+    } else if (mode === "gcs") {
+        const c = await gcsConfig();
+        if (!c.bucket || !c.ws) throw new Error("metadata devcloud-bucket / devcloud-ws missing");
+        configure(gcsTransport(c.bucket), c);
+    } else {
+        throw new Error(`DEVCLOUD_TRANSPORT=${mode}: expected gcs or fs`);
+    }
+    // `--once`: one pass, then exit (a local executor driven by its own scheduler).
+    if (process.argv.includes("--once")) {
+        const r = await processNext({ claimed: (spec) => markBusy(spec), finished: (spec) => clearBusy(spec.id) });
+        log("once", JSON.stringify(r));
+        return;
+    }
     // Windows has no ssh path: publish the tail of the previous run's log (agent-loop.ps1 appends to it), so a
     // hang or crash is diagnosable from gs://<bucket>/ws/<ws>/agent-log-tail.
-    if (isWin) {
+    if (isWin && store.kind === "gcs") {
         try {
             const t = fs.readFileSync("C:\\devcloud\\agent.log");
-            await gs.put(
-                cfg.bucket,
+            await store.put(
                 `ws/${cfg.ws}/agent-log-tail`,
                 t.subarray(Math.max(0, t.length - 65536)),
                 "text/plain; charset=utf-8",
@@ -648,7 +1078,7 @@ async function main() {
     // job, removed only on the happy path), and a kill mid-fetch leaves pack tempfiles behind. Remove
     // our own tmp dirs older than 6 h - nothing else in the system temp is ever touched.
     try {
-        const tdp = os.tmpdir();
+        const tdp = cfg.tmp;
         for (const d of fs.readdirSync(tdp)) {
             if (!/^job-/.test(d)) continue;
             const full = path.join(tdp, d);
@@ -661,6 +1091,7 @@ async function main() {
     log(
         "agent up",
         JSON.stringify({
+            transport: store.kind,
             interactive: cfg.interactive,
             ws: cfg.ws,
             bucket: cfg.bucket,
@@ -696,12 +1127,32 @@ async function main() {
                 idleSec: Math.round((Date.now() - lastWork) / 1000),
                 freeGB: freeGB(),
             });
-            await gs.put(cfg.bucket, `ws/${cfg.ws}/heartbeat`, body, "application/json").catch(() => {});
+            await store.put(`ws/${cfg.ws}/heartbeat`, body, "application/json").catch(() => {});
             // Per-NODE heartbeat (2026-12-17): the shared key above is last-writer-wins, so with several
             // nodes of one repo the autoscaler cannot tell WHICH node is idle - one small object per node
             // lets scale-down and the disk alarm read each node honestly.
-            await gs.put(cfg.bucket, `ws/${cfg.ws}/nodes/${cfg.name}.json`, body, "application/json").catch(() => {});
+            await store.put(`ws/${cfg.ws}/nodes/${cfg.name}.json`, body, "application/json").catch(() => {});
         })();
+    // Around every claimed job: the busy marker for its whole duration, a heartbeat, the turbo token.
+    const jobHooks = {
+        claimed: async (spec) => {
+            await markBusy(spec);
+            await hb("busy");
+            if (!turboToken) await loadTurbo();
+            inJob = true;
+            // The marker's TTL is short (BUSY_TTL_SEC) so a killed agent cannot wedge a peer's heal;
+            // refresh it while the job really runs, or a long job would look like a dead one.
+            const busyTimer = setInterval(() => void markBusy(spec), 60_000);
+            busyTimer.unref();
+            return busyTimer;
+        },
+        finished: async (spec, busyTimer) => {
+            clearInterval(busyTimer);
+            inJob = false;
+            loopAt = Date.now();
+            await clearBusy(spec.id);
+        },
+    };
     for (;;) {
         loopAt = Date.now();
         // a jump in wall time = we were suspended; restart the idle clock and refresh the token
@@ -721,57 +1172,12 @@ async function main() {
             }
         }
         lastTick = Date.now();
-        let items = [];
-        try {
-            items = (await gs.list(cfg.bucket, `ws/${cfg.ws}/queue/`)).sort((a, b) => a.name.localeCompare(b.name));
-        } catch (e) {
-            log("list", e.message);
-        }
-        if (items.length) {
-            const it = items[0];
-            const raw = await gs.get(cfg.bucket, it.name).catch(() => null);
-            // The client cancelled a job that is still QUEUED (2026-12-15): retire it without running it.
-            // The id is read from the queue object NAME rather than the spec body, so a spec the client
-            // could not parse still retires - the marker is the client's instruction either way.
-            const qid = String(it.name)
-                .replace(/\.json$/, "")
-                .split("/")
-                .pop();
-            if (qid && isCancelledJob(await gs.get(cfg.bucket, `jobs/${qid}/cancel`).catch(() => null))) {
-                await gs.claim(cfg.bucket, it.name, it.generation);
-                log("cancelled while queued, retired without running", it.name);
-                continue;
-            }
-            if (raw && isAbandonedSpec(raw)) {
-                // Retire it through the normal path (delete-on-claim, so no second runner can also take
-                // it) and run nothing: the client has already recorded this job as result-less.
-                await gs.claim(cfg.bucket, it.name, it.generation);
-                log("abandoned, retired without running", it.name);
-                continue;
-            }
-            if (raw && (await gs.claim(cfg.bucket, it.name, it.generation))) {
-                const spec = JSON.parse(raw.toString());
-                log("claimed", spec.id, spec.cmd);
-                await markBusy(spec);
-                await hb("busy");
-                if (!turboToken) await loadTurbo();
-                inJob = true;
-                // The marker's TTL is short (BUSY_TTL_SEC) so a killed agent cannot wedge a peer's heal;
-                // refresh it while the job really runs, or a long job would look like a dead one.
-                const busyTimer = setInterval(() => void markBusy(spec), 60_000);
-                busyTimer.unref();
-                try {
-                    await runJob(spec);
-                } finally {
-                    clearInterval(busyTimer);
-                    inJob = false;
-                    loopAt = Date.now();
-                    await clearBusy(spec.id);
-                }
-                lastWork = Date.now();
-                lastTick = Date.now();
-                continue;
-            }
+        const next = await processNext(jobHooks);
+        if (next.state === "retired") continue;
+        if (next.state === "ran") {
+            lastWork = Date.now();
+            lastTick = Date.now();
+            continue;
         }
         if (Date.now() - lastHb > 30_000) {
             lastHb = Date.now();
@@ -789,7 +1195,7 @@ async function main() {
         }
         // Windows has no `gcloud compute ssh` restart path: while idle, adopt a newer agent pushed to metadata by
         // workspace.ps1 -UpdateAgent and exit; the agent-loop.ps1 wrapper starts the new file.
-        if (isWin && Date.now() - lastSelfCheck > 60_000) {
+        if (isWin && store.kind === "gcs" && Date.now() - lastSelfCheck > 60_000) {
             lastSelfCheck = Date.now();
             const fresh = await attr("runner-agent", "");
             const self = process.argv[1];
@@ -811,7 +1217,26 @@ async function main() {
         await new Promise((r) => setTimeout(r, 1000));
     }
 }
-main().catch((e) => {
-    console.error(e);
-    process.exit(1);
-});
+
+// Start the agent ONLY when node runs this file as its program: systemd's ExecStart and the Windows
+// agent-loop.ps1 wrapper both run `node <dir>/runner-agent.mjs`. An import (a test, a local executor calling
+// runOnce) starts nothing. import.meta.main (node >= 24.2) is authoritative; an older node compares the
+// real paths of argv[1] and this module (case-folded on Windows).
+function invokedDirectly() {
+    if (typeof import.meta.main === "boolean") return import.meta.main;
+    const entry = process.argv[1];
+    if (!entry) return false;
+    try {
+        const self = fs.realpathSync(fileURLToPath(import.meta.url));
+        const argv1 = fs.realpathSync(path.resolve(entry));
+        return isWin ? self.toLowerCase() === argv1.toLowerCase() : self === argv1;
+    } catch {
+        return false;
+    }
+}
+if (invokedDirectly()) {
+    main().catch((e) => {
+        console.error(e);
+        process.exit(1);
+    });
+}

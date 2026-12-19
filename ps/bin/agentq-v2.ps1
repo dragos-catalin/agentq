@@ -3077,6 +3077,9 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   $infraCodes[3] = 'the gate never got its turn (timed out in the queue)'
   $infraCodes[7] = 'no slot was free for the gate'
   $infraCodes[64] = 'the runner could not execute the gate at all'
+  # 65 (lane spec v2, 2026-12-19): the runner refused a checkout that was not the submitted sha/delta/tree,
+  # or the client rejected a result.json that was not this submission's - the gate never judged this tree.
+  $infraCodes[65] = 'the lane could not attest the submitted work (refused checkout or a stale result)'
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
   if ($infraCodes.ContainsKey($ExitCode)) { return @{ kind = 'infra'; why = "exit $ExitCode - $($infraCodes[$ExitCode])" } }

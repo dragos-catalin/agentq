@@ -2403,9 +2403,12 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   $rc = $LASTEXITCODE
   # 4 = nothing was submitted; 64 = the runner COULD NOT execute the work at all (EX_USAGE - e.g. a
   # Windows-only build handed to the Linux pool answered 64 in ~10 s having built nothing, 2026-12-01).
-  # Neither is a verdict about the WORK, so run it here instead of failing the caller's hook/commit.
-  # 64 is the same family the land already treats as INFRA (agentq-v2 `$infraCodes[64]`).
-  if ($rc -in 4, 64 -and -not (Test-CloudStrict)) {
+  # 65 = the lane could not attest the submitted work (spec v2: the runner refused a checkout that was not
+  # the submitted sha/delta/tree, or agentq-cloud rejected a result that was not this submission's).
+  # None is a verdict about the WORK, so run it here instead of failing the caller's hook/commit.
+  # 64 is the same family the land already treats as INFRA (agentq-v2 `$infraCodes[64]`, and 65 beside it).
+  # Only 64 is remembered (Set-CloudRefused): it is about the COMMAND; a 65 is about that one submission.
+  if ($rc -in 4, 64, 65 -and -not (Test-CloudStrict)) {
     [Console]::Error.WriteLine("agentq: cloud:$($placement.ws) did not run the work (exit $rc), running locally")
     if ($rc -eq 64) { Set-CloudRefused "$($placement.ws)" $repo ($cmdArgs -join ' ') $rc }
     Write-Journal @{ event = 'placement'; resource = 'cloud-fallback'; repo = $(if ($repo) { $repo.Name } else { '' }); where = 'local'; ws = "$($placement.ws)"; reason = "cloud did not run the work (exit $rc), fell back to local"; purpose = $Purpose }

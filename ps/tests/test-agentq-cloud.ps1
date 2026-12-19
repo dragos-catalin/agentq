@@ -268,6 +268,59 @@ Check 'the submit path calls Get-PatchDecision' ($patchTxt -match 'Get-PatchDeci
 Check 'the skip prints one line with the existing [agentq-cloud] patch shape' ($patchTxt -match '\[agentq-cloud\] patch none \(clean tree; git status --porcelain empty, build skipped\)') ''
 Check 'the build still emits its original patch line' ($patchTxt -match "\[agentq-cloud\] patch \{0\}") ''
 
+# 7c. Lane spec v2 attribution (2026-12-19). Every result is bound to the job id + exact sha + delta digest
+# (+ tree); a result.json that is not THIS submission's is rejected (cloud-stale-result, exit 65), and one
+# from a runner older than v2 (no sha) is accepted but journalled as unattributed. The helpers are pure and
+# driven from the PRODUCTION text; the wiring that only reads the file is pinned below them.
+$mDig = [regex]::Match($patchTxt, '(?ms)^function Get-CloudDeltaDigest.*?\r?\n\}')
+$mAtt = [regex]::Match($patchTxt, '(?ms)^function Test-CloudResultAttribution.*?\r?\n\}')
+Check 'Get-CloudDeltaDigest is defined in agentq-cloud.ps1' $mDig.Success ''
+Check 'Test-CloudResultAttribution is defined in agentq-cloud.ps1' $mAtt.Success ''
+if ($mDig.Success) { . ([scriptblock]::Create($mDig.Value)) }
+if ($mAtt.Success) { . ([scriptblock]::Create($mAtt.Value)) }
+if ((Get-Command Get-CloudDeltaDigest -ErrorAction SilentlyContinue) -and (Get-Command Test-CloudResultAttribution -ErrorAction SilentlyContinue)) {
+  $emptySha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  Check 'no patch = sha256 of empty input (what a runner computes for a spec without one)' ((Get-CloudDeltaDigest '') -eq $emptySha) (Get-CloudDeltaDigest '')
+  Check 'a missing patch file = sha256 of empty input' ((Get-CloudDeltaDigest (Join-Path $tmp 'no-such.patch')) -eq $emptySha) ''
+  $pfx = Join-Path $tmp 'digest.patch'
+  [IO.File]::WriteAllBytes($pfx, [Text.Encoding]::ASCII.GetBytes("abc"))
+  Check 'the digest is the lowercase sha256 of the exact bytes' ((Get-CloudDeltaDigest $pfx) -ceq 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') (Get-CloudDeltaDigest $pfx)
+  $sha = 'a' * 40; $dg = 'b' * 64
+  $res = { param($h) [pscustomobject]$h }
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 0; sha = $sha; deltaDigest = $dg; tree = 'c' * 40 }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
+  Check 'a result bound to this id + sha + digest is accepted and verified' ($a.ok -and $a.attribution -eq 'verified') ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-0'; exit = 0; sha = $sha; deltaDigest = $dg }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
+  Check 'another job id is rejected as stale' (-not $a.ok -and $a.attribution -eq 'stale' -and $a.why -match 'job-0') ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'JOB-1'; exit = 0 }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
+  Check 'the id comparison is exact (case-sensitive)' (-not $a.ok) ''
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 0; sha = 'd' * 40; deltaDigest = $dg }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
+  Check 'another sha is rejected as stale (a GREEN exit does not rescue it)' (-not $a.ok -and $a.why -match 'result\.sha') ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 65; sha = $sha; deltaDigest = 'e' * 64; reason = 'delta digest mismatch' }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
+  Check 'another delta digest is rejected, carrying the runner''s own reason' (-not $a.ok -and $a.why -match 'deltaDigest' -and $a.why -match 'delta digest mismatch') ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; v = 1; exit = 0; durSec = 3 }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
+  Check 'an old runner''s result (no sha) is accepted on its id, as unattributed' ($a.ok -and $a.attribution -eq 'unattributed' -and $a.why -match 'older than spec v2') ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 64; specV = 9; sha = $null; deltaDigest = $null; reason = 'unsupported spec version' }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
+  Check 'a v2 runner that stopped before the checkout (sha null) is accepted as unattributed' ($a.ok -and $a.attribution -eq 'unattributed' -and $a.why -match 'before the checkout') ($a | ConvertTo-Json -Compress)
+  # mutation: a check that cannot fail pins nothing - drop the sha comparison and the stale sha must pass
+  $mutAtt = $mAtt.Value.Replace('if ($gotSha -and $Sha -and $gotSha -ne $Sha)', 'if ($false)')
+  Check 'mutation changed Test-CloudResultAttribution' ($mutAtt -ne $mAtt.Value)
+  if ($mutAtt -ne $mAtt.Value) {
+    . ([scriptblock]::Create($mutAtt))
+    Check 'mutant caught (a stale sha slips through)' ((Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 0; sha = 'd' * 40 }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg).ok)
+    . ([scriptblock]::Create($mAtt.Value))   # restore
+  }
+} else { Check 'the attribution helpers could be loaded' $false '' }
+# wiring: ONE read of HEAD feeds the patch, the bundle is proven to carry it, the spec is v2 with both
+# fields, and the result is judged before it decides anything
+Check 'the patch is built against the sha read once ($head), not a live HEAD' ($patchTxt.Contains('& git -C $top read-tree $head') -and $patchTxt.Contains('--output=$pf $head') -and -not $patchTxt.Contains('& git -C $top read-tree HEAD')) ''
+Check 'the bundle is checked to carry $head (list-heads + ancestry)' ($patchTxt.Contains('bundle list-heads $bf') -and $patchTxt.Contains('merge-base --is-ancestor $head $bundleHead')) ''
+Check 'expectTree comes from the same temp index (write-tree), or $head^{tree} without a patch' ($patchTxt.Contains('& git -C $top write-tree') -and $patchTxt.Contains('rev-parse "$head^{tree}"')) ''
+Check 'the spec is v2 and carries deltaDigest (+ expectTree when computed)' ($patchTxt.Contains('$spec = [ordered]@{ v = 2;') -and $patchTxt.Contains('deltaDigest = $deltaDigest }') -and $patchTxt.Contains('$spec.expectTree = $expectTree')) ''
+Check 'the result is judged by Test-CloudResultAttribution before it decides the exit' ($patchTxt.Contains('$att = Test-CloudResultAttribution -Result $result -JobId $id -Sha $head -DeltaDigest $deltaDigest') -and $patchTxt.Contains('exit $exitCode')) ''
+Check 'a rejected result journals cloud-stale-result and exits 65' ($patchTxt.Contains("event = 'cloud-stale-result'") -and $patchTxt.Contains('$exitCode = if ($att.ok) { [int]$result.exit } else { 65 }')) ''
+Check 'every cloud-done/cloud-fail row says how it was attributed' ($patchTxt.Contains('attribution = $att.attribution')) ''
+Check 'a HEAD that moved under the submit never marks the workspace down' ($patchTxt.Contains("`$reason -match '^HEAD moved from '")) ''
+
 # 12. The 2026-12-05 exit-64 tax: with `cloudDefaultWhere: cloud` a command naming this Windows machine
 # (`pwsh -File 'C:\Users\...\deploy-clean.ps1'`) was uploaded to the Linux pool, refused with 64 and only
 # then run here. Such a command now stays local without calling the tool; a 64 for any other command is

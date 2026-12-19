@@ -30,6 +30,25 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- **Cloud lane spec v2: every result is bound to the exact work, and a local FS transport runs the real
+  runner without GCP (2026-12-19).** `cloud/runner-agent.mjs` now refuses a spec version it does not know
+  (exit 64, a result, nothing run), attests every checkout (`sha`, `deltaDigest` = sha256 of the delta
+  bytes, `tree` from a throwaway index + object dir that never touches the checkout's own, warm caches
+  excluded with the clean's own keep list) and, for v2, REFUSES a delta or tree the client did not send
+  (exit 65, the command never runs). `result.json` is create-only (GCS `ifGenerationMatch=0`, FS `'wx'`):
+  a duplicate or late writer cannot replace it. Storage goes through a transport - `gcs` (unchanged, the
+  VMs' default) or `fs` (`DEVCLOUD_TRANSPORT=fs DEVCLOUD_FS_ROOT=<dir>`), whose claim is an exclusive
+  create because a rename is not exclusive on Windows (measured: 8 of 8 concurrent renames of one queue
+  file "succeeded"). Importing the module starts nothing (`import.meta.main`, real-path fallback);
+  `runOnce(transport, opts)` and `--once` run one pass. `ps/bin/agentq-cloud.ps1` reads HEAD once for the
+  bundle (checked with `bundle list-heads`), the patch and the spec, sends v2 (`deltaDigest`,
+  `expectTree`), rejects a result whose id/sha/deltaDigest is not its own (`cloud-stale-result`, exit 65),
+  journals `attribution` (an old runner's result is `unattributed`), and no longer reads a fractional run
+  phase (`48.1`) as "never ran". `agentq run` falls back to local on 65 and the land gate classifies it as
+  infra. No new runner sibling module, so the VM metadata keys are unchanged. Contract: `spec/job.md`;
+  suites `test/runner-agent-fs.test.ts` (12, FS end to end on a real git repo), `land failure kind`,
+  `cloud place`.
+
 - **A registry that stopped conforming can no longer enter history.** `agentq commit` validates the
   repo's `.agentq/trackers.json` against `spec/tracker.schema.json` before the commit object exists, so
   the refusal happens BEFORE staging (`git add` never runs) and leaves the index exactly as it was.

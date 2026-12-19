@@ -47,7 +47,7 @@ Check 'A: exit 1 after 240s with no member -> red' ($r.kind -eq 'red') "got: $($
 $r = K 1 3 @() ''
 Check 'A: a PLAIN exit 1 stays red even in 3s (the fake gate fails fast on real content)' ($r.kind -eq 'red') "got: $($r.kind)"
 
-foreach ($code in @(2, 3, 7, 64, 124, 137)) {
+foreach ($code in @(2, 3, 7, 64, 65, 124, 137)) {
   $r = K $code 600 @() ''
   Check "A: exit $code is infra at ANY duration" ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
 }
@@ -95,6 +95,27 @@ foreach ($ph in @($null, ([pscustomobject]@{}))) {
   Check "B: phases=$($ph -eq $null ? 'null' : 'empty') -> still a sentence, never empty" ($s.Trim().Length -gt 0) "got: '$s'"
   Check 'B: and it names the command never completing' ($s -match 'never reached the run phase') "$s"
 }
+
+# The runner reports TENTHS of a second (Math.round(ms / 100) / 10). The old '^\d+$' test read every such
+# run - 48.1 s of a real command - as "never reached the run phase, the machine" (2026-12-19). Both shapes
+# the client really sees: a number in a pscustomobject, and the phases parsed out of result.json.
+$s = Get-CloudFailReason -Exit 1 -Phases ([pscustomobject]@{ sync = 0.4; install = 0; run = 48.1 })
+Check 'B: a fractional run phase (48.1 s) -> "the command ran"' ($s -match 'command ran' -and $s -match 'run 48\.1s') "got: $s"
+$s = Get-CloudFailReason -Exit 1 -Phases ('{"sync":0.4,"install":12.7,"run":0.3}' | ConvertFrom-Json)
+Check 'B: phases parsed from result.json with a fractional run -> "the command ran"' ($s -match 'command ran' -and $s -match 'run 0\.3s') "got: $s"
+$s = Get-CloudFailReason -Exit 1 -Phases ('{"sync":0.4,"install":0,"run":0.0}' | ConvertFrom-Json)
+Check 'B: a run phase of 0.0 still reads as never ran' ($s -match 'never reached the run phase') "got: $s"
+# mutation: the OLD integer-only test must fail the fractional case, or the case pins nothing
+$oldB = $fnB.Replace('''^\d+(\.\d+)?$'' -and [double]$run', '''^\d+$'' -and [int]$run')
+Check 'B: mutation (integer-only regex) applied' ($oldB -ne $fnB)
+if ($oldB -ne $fnB) {
+  Invoke-Expression $oldB
+  Check 'B: mutant caught (48.1 s misread as never ran)' ((Get-CloudFailReason -Exit 1 -Phases ([pscustomobject]@{ run = 48.1 })) -match 'never reached the run phase')
+  Invoke-Expression $fnB
+}
+# A refusal (the runner refused the checkout, or the client rejected a stale result) names itself.
+$s = Get-CloudFailReason -Exit 65 -Phases ([pscustomobject]@{ sync = 1.2 }) -Refusal 'the runner refused the job: tree mismatch'
+Check 'B: a refusal names the refusal and the exit' ($s -match 'tree mismatch' -and $s -match 'exit 65' -and $s -match 'never ran') "got: $s"
 
 # ------------------------------------------------------------------ part C: the wiring is pinned
 Write-Host ''
