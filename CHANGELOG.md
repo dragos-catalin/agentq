@@ -41,6 +41,19 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 - **`agentq lease -Branch` blamed "another worktree" for every refused checkout (2026-12-19).** A ref D/F
   conflict (a branch `consolidate` makes `consolidate/<x>` impossible) now reports git's own reason.
 
+- **A red agentq land gate was read as "infra" and run a second time in the queue (2026-12-19).**
+  `Get-GateFailureKind` recognised only the platform gate's member lines. The summary of agentq's own gate
+  (`run-all.ps1`: `FAILED: <suites>`) fell through to the log signatures, and a healthy suite that printed
+  "timed out" turned it into infra. The land then repeated the 21-minute gate in the queue on the same
+  tree. That summary is now a red verdict.
+
+- **Five suites were red or blind only under the Copilot app's shell (2026-12-19).** That shell sets
+  `COPILOT_AGENT_SESSION_ID`, which `session key` did not clear, and `safe.bareRepository=explicit` (through
+  `GIT_CONFIG_*`), under which `git -C <bare>` refuses. `shared janitor` then counted 0 refs on its origin:
+  section A went red, and its "nothing was published" checks passed without looking. The suites clear every
+  session variable and read bare repositories with `--git-dir`. Three more suites had the same bare read:
+  `commit fast`, `land changelog` and `land reap`.
+
 - **`agentq recover -Apply` silently reverted upstream work when the target slot sat on a newer base
   (2026-12-19).** A file snapshot (`agentq backup <repo>/<slot>: ...`) is the slot's HEAD at backup time plus
   the unsaved work, and `-Apply` restored it with `git checkout <sha> -- .` - the snapshot's WHOLE tree. On a
