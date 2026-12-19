@@ -74,7 +74,7 @@ try {
   Check '4 agent-3 pushed too (lost the ref race and retried)' ($p3.ExitCode -eq 0) "exit=$($p3.ExitCode)"
   $log = @(& git -C $repo log --oneline -3 2>$null | ForEach-Object { "$_" }) -join ' | '
   Check '4 all three commits are in history' ($log -match 'test:one' -and $log -match 'test:two' -and $log -match 'test:three') $log
-  $remote = @(& git -C $bare log --oneline -5 2>$null | ForEach-Object { "$_" }) -join ' | '
+  $remote = @(& git --git-dir=$bare log --oneline -5 2>$null | ForEach-Object { "$_" }) -join ' | '
   Check '4 origin has both pushed commits' ($remote -match 'test:one' -and $remote -match 'test:three') $remote
   $jr = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ })
   $qpj = @($jr | Where-Object { $_.event -eq 'queued' -and $_.resource -eq 'push:repo' })

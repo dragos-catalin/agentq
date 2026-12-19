@@ -70,10 +70,13 @@ function RunJ([string[]]$x) {
 # The unary comma matters: a function that emits an empty @() actually returns $null (the pipeline drops
 # an empty array), so `(Dirty $r).Count` would throw under StrictMode. `,@(...)` keeps it an array.
 function Dirty([string]$p) { ,@(git -C $p -c core.quotepath=off status --porcelain -uall 2>$null | ForEach-Object { "$_" }) }
-function PublishRefs([string]$o) { ,@(git -C $o for-each-ref --format='%(refname)' refs/heads/publish 2>$null | ForEach-Object { "$_" }) }
-function SalvageRefs([string]$o) { ,@(git -C $o for-each-ref --format='%(refname)' refs/heads/salvage 2>$null | ForEach-Object { "$_" }) }
+# The bare origin is read with --git-dir, never `git -C`: under safe.bareRepository=explicit (the Copilot
+# app's shell sets it through GIT_CONFIG_*) `git -C <bare>` refuses, so every count read 0. Section A then
+# went red, and every "nothing was published" check passed without looking (2026-12-19).
+function PublishRefs([string]$o) { ,@(git --git-dir=$o for-each-ref --format='%(refname)' refs/heads/publish 2>$null | ForEach-Object { "$_" }) }
+function SalvageRefs([string]$o) { ,@(git --git-dir=$o for-each-ref --format='%(refname)' refs/heads/salvage 2>$null | ForEach-Object { "$_" }) }
 function ParkManifests([string]$leaf) { ,@(Get-ChildItem -LiteralPath (Join-Path $env:SHARED_CLONE_JANITOR_PARK $leaf) -Recurse -Filter 'SALVAGE.json' -ErrorAction SilentlyContinue) }
-function InRef([string]$p, [string]$ref, [string]$file) { (@(& git -C $p show "${ref}:${file}" 2>$null) -join "`n") }
+function InRef([string]$o, [string]$ref, [string]$file) { (@(& git --git-dir=$o show "${ref}:${file}" 2>$null) -join "`n") }
 function Stashes([string]$p) { ,@(git -C $p stash list 2>$null | ForEach-Object { "$_" }) }
 function Backups([string]$leaf) { ,@(Get-ChildItem -LiteralPath (Join-Path $env:SHARED_CLONE_JANITOR_BACKUP $leaf) -Recurse -Filter manifest.json -ErrorAction SilentlyContinue) }
 function JEvents([string]$name) {

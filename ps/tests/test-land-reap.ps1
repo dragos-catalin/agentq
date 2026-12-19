@@ -89,7 +89,7 @@ function RunLand([string]$session, [string]$branch) {
 }
 # `@(...) -match 'x'` returns the MATCHING ELEMENTS (an array), and Check's [bool] parameter refuses an
 # array: the assertion has to be a real boolean.
-function DevHas([string]$pattern) { [bool]@(git -C $bare log --format=%s dev | Where-Object { "$_" -match $pattern }).Count }
+function DevHas([string]$pattern) { [bool]@(git --git-dir=$bare log --format=%s dev | Where-Object { "$_" -match $pattern }).Count }
 try {
   Topic 'w1' 'w1.txt'; Topic 'w2' 'w2.txt'; Topic 'w3' 'w3.txt'
   Topic 'w4' 'w4.txt'

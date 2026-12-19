@@ -104,7 +104,7 @@ try {
   $fixture += @(& git -C $repo add packages 2>&1 | ForEach-Object { "$_" })
   $fixture += @(& git -C $repo commit -qm 'small package changelog on dev' 2>&1 | ForEach-Object { "$_" })
   $fixture += @(& git -C $repo push origin dev 2>&1 | ForEach-Object { "$_" })
-  Check 'small CHANGELOG: the fixture commit reached origin' ((git -C $bare rev-parse dev) -eq (git -C $repo rev-parse HEAD)) ($fixture -join ' | ')
+  Check 'small CHANGELOG: the fixture commit reached origin' ((git --git-dir=$bare rev-parse dev) -eq (git -C $repo rev-parse HEAD)) ($fixture -join ' | ')
   git -C $tw fetch -q origin
   $co = @(& git -C $tw checkout -q -B topic4 origin/dev 2>&1 | ForEach-Object { "$_" }) -join ' '
   $sp = Join-Path $tw 'packages\webhooks\CHANGELOG.md'

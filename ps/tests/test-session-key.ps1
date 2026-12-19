@@ -65,7 +65,11 @@ $script:AgentHostPidCache = $null
 $s1 = Get-SessionId
 Write-Output ("explicit=" + $s1)
 # 2. no explicit session, and no agent host in this process's ancestry
-Remove-Item Env:AGENTQ_SESSION -ErrorAction SilentlyContinue
+# Every variable Get-SessionId reads goes, not only AGENTQ_SESSION: a run under the Copilot app or CLI
+# carries COPILOT_AGENT_SESSION_ID, which then won and turned three checks red (2026-12-19 land gate).
+foreach ($v in 'AGENTQ_SESSION', 'COPILOT_SESSION_ID', 'COPILOT_AGENT_SESSION_ID', 'CLAUDE_SESSION_ID', 'CODEX_SESSION_ID') {
+  Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+}
 # The probe is a child of VS Code on this machine, so the REAL ancestry always contains an agent host and
 # the fallback would never run. The host list is the INPUT that decides "found", so it is injected: a
 # name that cannot match. That is the honest way to test the fallback without faking the process tree.
