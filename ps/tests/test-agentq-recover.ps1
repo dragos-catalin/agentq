@@ -6,7 +6,9 @@
 #   1. the take-over prints a note naming the ref+sha and how to restore,
 #   2. it is journalled (lease-takeover) and the previous holder is NOTIFIED (its next call shows it),
 #   3. the slot history survives the lease record (a later take-over can still name the holder),
-#   4. `agentq recover` lists and restores, refuses the shared clone, and never writes another session's slot.
+#   4. `agentq recover` lists and restores, refuses the shared clone, and never writes another session's slot,
+#   5. `recover -Apply` writes ONLY the backup's own change, 3-way (2026-12-19): a slot at a NEWER base keeps
+#      the upstream work, a conflict exits 5 naming the path, and the old whole-tree write is -WholeTree only.
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
@@ -52,6 +54,7 @@ try {
   Check '1 note names the ref' ($out -match 'refs/backup/wt/repo/task-1/') $out
   Check '1 note names the previous holder' ($out -match 'last holder: owner-A') $out
   Check '1 note says how to restore' ($out -match 'agentq recover') $out
+  Check '1 note gives the 3-way restore, not the whole-tree checkout' ($out -match '3-way' -and $out -match 'cherry-pick --no-commit') $out
   $ref = ([regex]::Match($out, 'refs/backup/wt/repo/task-1/\S+')).Value
   Check '1 ref captured' ([bool]$ref) $out
 
@@ -140,6 +143,119 @@ try {
   Check '6 recover names the salvaged path' ($sal -match 'vanished\.md') $sal
   $res = AQ recover -Repo repo -Ref "refs/heads/salvage/repo/$ts"
   Check '6 recover resolves the salvage ref (fetches the namespace)' ($script:code -eq 0 -and $res -match 'vanished') $res
+
+  # ---- 7. `recover -Apply` writes ONLY the snapshot's own change, 3-way (2026-12-19). A file snapshot is the
+  # slot's HEAD at backup time + the work; the old -Apply wrote its WHOLE tree (`checkout <sha> -- .`), so on
+  # a slot at a NEWER base every file the work never touched went back to its old version - a silent revert of
+  # upstream work. Fixture: base P (w/gone/c/up), the work on P = modify w + c, delete gone, add an UNTRACKED
+  # new.txt; upstream after the backup: U1 = P + up changed, U2 = U1 + c changed (conflicts with the work).
+  function Norm([string]$p) { if (Test-Path -LiteralPath $p) { ([IO.File]::ReadAllText($p)).Replace("`r`n", "`n") } else { '<absent>' } }
+  function LastJson([string]$s) { @($s -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1) | ConvertFrom-Json }
+  function Porcelain([string]$dir) { @(git -C $dir status --porcelain --untracked-files=all | Where-Object { $_ }) }
+  function Staged([string]$dir) { @(git -C $dir diff --cached --name-only | Where-Object { $_ }) }
+  function Reset-To([string]$dir, [string]$sha) { git -C $dir reset -q --hard; git -C $dir clean -fdq; git -C $dir checkout -q --detach $sha }
+  # The tree of the WORKING TREE (tracked + untracked, not ignored), built in a throwaway index.
+  function WtTree([string]$dir) {
+    $ti = Join-Path $tmp ('wt-' + [guid]::NewGuid().ToString('N')); $prevIdx = $env:GIT_INDEX_FILE
+    try { $env:GIT_INDEX_FILE = $ti; git -C $dir read-tree HEAD; git -C $dir add -A 2>$null; "$(git -C $dir write-tree)".Trim() }
+    finally { if ($prevIdx) { $env:GIT_INDEX_FILE = $prevIdx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }; Remove-Item -LiteralPath $ti -Force -ErrorAction SilentlyContinue }
+  }
+  $env:AGENTQ_SESSION = 'owner-F'
+  $up = Join-Path $tmp 'up'
+  git clone -q $bare $up 2>$null
+  foreach ($n in 'w', 'gone', 'c', 'up') { [IO.File]::WriteAllText("$up\$n.txt", "$n 1`n$n 2`n$n 3`n") }
+  git -C $up add -A; git -C $up commit -qm 'base for the 3-way cases'; git -C $up push -q origin main 2>$null
+  $P = "$(git -C $up rev-parse HEAD)".Trim()
+  $lwOut = AQ lease -Purpose 'wip source' -Ref $P -Json
+  $lw = LastJson $lwOut
+  $ok7 = [bool]($lw -and $lw.path -and (Test-Path -LiteralPath $lw.path) -and "$(git -C $lw.path rev-parse HEAD)".Trim() -eq $P)
+  Check '7 the work slot is leased at the base' $ok7 $lwOut
+  if ($ok7) {
+    $wip = @{ 'w.txt' = "w 1`nw WIP`nw 3`n"; 'c.txt' = "c 1`nc WIP`nc 3`n"; 'new.txt' = "untracked WIP file`n" }
+    foreach ($k in $wip.Keys) { [IO.File]::WriteAllText((Join-Path $lw.path $k), $wip[$k]) }
+    Remove-Item -LiteralPath (Join-Path $lw.path 'gone.txt')
+    $ul = AQ unlease -Repo $lw.path -LeaseId $lw.leaseId
+    $snapRef = ([regex]::Match($ul, 'refs/backup/wt/repo/[^\s)]+')).Value
+    $snap = if ($snapRef) { "$(git -C $repo rev-parse --verify -q $snapRef)".Trim() } else { '' }
+    Check '7 the release backed the work up, parent = the base' ($snap -and "$(git -C $repo rev-parse "$snap^1")".Trim() -eq $P) $ul
+    [IO.File]::WriteAllText("$up\up.txt", "up 1`nup UPSTREAM`nup 3`n"); git -C $up commit -qam 'upstream: up'
+    $U1 = "$(git -C $up rev-parse HEAD)".Trim()
+    [IO.File]::WriteAllText("$up\c.txt", "c 1`nc UPSTREAM`nc 3`n"); git -C $up commit -qam 'upstream: c'
+    $U2 = "$(git -C $up rev-parse HEAD)".Trim()
+    git -C $up push -q origin main 2>$null
+    $tgOut = AQ lease -Role scratch -Purpose 'recover target 3-way' -Ref $P -Json
+    $tg = LastJson $tgOut
+    $tgt = if ($tg -and $tg.path -and (Test-Path -LiteralPath $tg.path)) { $tg.path } else { '' }
+    if ($tgt) { git -C $tgt fetch -q origin 2>$null }
+    Check '7 the target slot is leased at the base' ($snap -and $tgt -and "$(git -C $tgt rev-parse HEAD)".Trim() -eq $P) $tgOut
+  }
+  if ($ok7 -and $snap -and $tgt) {
+    # 7a the dry run names the 3-way by-hand form, never the whole-tree checkout
+    $dr = AQ recover -Repo repo -Ref $snapRef
+    Check '7a dry run gives the 3-way restore' ($dr -match '3-way' -and $dr -match 'cherry-pick --no-commit') $dr
+
+    # 7b the target is AT the snapshot's parent: the restore is EXACT (untracked file included), left unstaged
+    $snapTree = "$(git -C $repo rev-parse "$snap^{tree}")".Trim()
+    $ap = AQ recover -Repo repo -Ref $snapRef -To $tgt -Apply
+    Check '7b at the parent: exit 0' ($script:code -eq 0) "exit=$($script:code) $ap"
+    Check '7b at the parent: the work tree IS the snapshot' ((WtTree $tgt) -eq $snapTree) "$ap`n$((Porcelain $tgt) -join ' | ')"
+    Check '7b the untracked file is back, still untracked' ((Norm "$tgt\new.txt") -eq $wip['new.txt'] -and ((Porcelain $tgt) -contains '?? new.txt')) ((Porcelain $tgt) -join ' | ')
+    Check '7b the deletion is applied' (-not (Test-Path -LiteralPath "$tgt\gone.txt")) ((Porcelain $tgt) -join ' | ')
+    Check '7b the result is left unstaged (index == HEAD)' ((Staged $tgt).Count -eq 0) ((Staged $tgt) -join ', ')
+
+    # 7c -WholeTree on a clean slot exactly at the parent gives the same result (deletion included)
+    Reset-To $tgt $P
+    $wt = AQ recover -Repo repo -Ref $snapRef -To $tgt -Apply -WholeTree
+    Check '7c -WholeTree at the parent: the same tree, unstaged' ($script:code -eq 0 -and (WtTree $tgt) -eq $snapTree -and (Staged $tgt).Count -eq 0 -and -not (Test-Path -LiteralPath "$tgt\gone.txt")) "exit=$($script:code) $wt`n$((Porcelain $tgt) -join ' | ')"
+
+    # 7d the target is at a NEWER base (U1: up.txt changed upstream after the backup)
+    Reset-To $tgt $U1
+    $upU1 = "up 1`nup UPSTREAM`nup 3`n"
+    $pv = AQ recover -Repo repo -Ref $snapRef -To $tgt
+    Check '7d the dry run on a newer base explains it and writes nothing' ($pv -match 'dry run' -and $pv -match "ONLY the backup's own change" -and (Porcelain $tgt).Count -eq 0) $pv
+    $wr = AQ recover -Repo repo -Ref $snapRef -To $tgt -Apply -WholeTree
+    Check '7d -WholeTree off the parent is REFUSED, nothing written' ($script:code -ne 0 -and $wr -match 'WholeTree REFUSED' -and (Porcelain $tgt).Count -eq 0 -and (Norm "$tgt\up.txt") -eq $upU1) "exit=$($script:code) $wr"
+    [IO.File]::WriteAllText("$tgt\up.txt", "staged by the holder`n"); git -C $tgt add up.txt
+    $sr = AQ recover -Repo repo -Ref $snapRef -To $tgt -Apply
+    Check '7d a target with STAGED paths is refused, nothing written' ($script:code -ne 0 -and $sr -match 'STAGED' -and -not (Test-Path -LiteralPath "$tgt\new.txt") -and (Norm "$tgt\w.txt") -eq "w 1`nw 2`nw 3`n") "exit=$($script:code) $sr"
+    Reset-To $tgt $U1
+    [IO.File]::WriteAllText("$tgt\w.txt", "my local edit`n")
+    $lr = AQ recover -Repo repo -Ref $snapRef -To $tgt -Apply
+    Check '7d a local edit on a path the work touches: refused, nothing written' ($script:code -ne 0 -and $lr -match 'nothing written' -and (Norm "$tgt\w.txt") -eq "my local edit`n" -and -not (Test-Path -LiteralPath "$tgt\new.txt") -and (Porcelain $tgt).Count -eq 1) "exit=$($script:code) $lr`n$((Porcelain $tgt) -join ' | ')"
+    Reset-To $tgt $U1
+    $b = AQ recover -Repo repo -Ref $snapRef -To $tgt -Apply
+    Check '7d newer base: exit 0' ($script:code -eq 0) "exit=$($script:code) $b"
+    Check '7d newer base: the UPSTREAM change is kept, not reverted to the parent' ((Norm "$tgt\up.txt") -eq $upU1) (Norm "$tgt\up.txt")
+    Check '7d newer base: the work is applied, untracked file included' ((Norm "$tgt\w.txt") -eq $wip['w.txt'] -and (Norm "$tgt\c.txt") -eq $wip['c.txt'] -and (Norm "$tgt\new.txt") -eq $wip['new.txt'] -and -not (Test-Path -LiteralPath "$tgt\gone.txt")) ((Porcelain $tgt) -join ' | ')
+    Check '7d newer base: HEAD kept, only the 4 paths of the work changed, unstaged' ("$(git -C $tgt rev-parse HEAD)".Trim() -eq $U1 -and (Staged $tgt).Count -eq 0 -and (Porcelain $tgt).Count -eq 4 -and ((Porcelain $tgt) -contains '?? new.txt')) ((Porcelain $tgt) -join ' | ')
+
+    # 7e a CONFLICTING upstream change (U2 also changed c.txt): exit 5, the path named, the half-applied state
+    # said out loud, journalled - and the printed undo puts the slot back
+    Reset-To $tgt $U2
+    $cf = AQ recover -Repo repo -Ref $snapRef -To $tgt -Apply
+    Check '7e conflict exits 5' ($script:code -eq 5) "exit=$($script:code) $cf"
+    Check '7e conflict names the path and says HALF-APPLIED' ($cf -match 'CONFLICT' -and $cf -match 'HALF-APPLIED' -and $cf -match '(?m)^\s+c\.txt\s*$' -and $cf -match 'reset --merge') $cf
+    Check '7e the conflicted file is unmerged and holds markers' (@(git -C $tgt ls-files -u -- c.txt).Count -ge 2 -and (Norm "$tgt\c.txt") -match '<<<<<<<') (Norm "$tgt\c.txt")
+    Check '7e the clean part of the work is applied' ((Norm "$tgt\w.txt") -eq $wip['w.txt'] -and (Norm "$tgt\new.txt") -eq $wip['new.txt']) ((Porcelain $tgt) -join ' | ')
+    $jc = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ -and $_.event -eq 'recover-conflict' })
+    Check '7e journalled recover-conflict naming the path' ($jc.Count -ge 1 -and @($jc[-1].conflicts) -contains 'c.txt') ($jc | ConvertTo-Json -Depth 4)
+    git -C $tgt reset --merge 2>$null
+    Check '7e the printed undo (reset --merge) puts the slot back' ((Porcelain $tgt).Count -eq 0 -and "$(git -C $tgt rev-parse HEAD)".Trim() -eq $U2) ((Porcelain $tgt) -join ' | ')
+
+    # 7f the backup's parent carries a commit on NO remote (the previous holder's unpushed commit): -Apply
+    # restores the work made on top of it and says BY NAME that the commit itself is not restored
+    $src = Join-Path $tmp 'unpushed-src'
+    git -C $repo worktree add -q --detach $src $P 2>$null
+    [IO.File]::WriteAllText("$src\local-only.txt", "committed, never pushed`n"); git -C $src add local-only.txt; git -C $src commit -qm 'local only C1'
+    [IO.File]::WriteAllText("$src\w.txt", "w 1`nw WIP on C1`nw 3`n")
+    $bk = AQ backup -Path $src -Slot unpushed-src -Reason 'unpushed parent case'
+    $uRef = ([regex]::Match($bk, 'refs/backup/wt/\S+')).Value
+    $ud = AQ recover -Repo repo -Ref $uRef
+    Check '7f the dry run names the unpushed commit' ([bool]$uRef -and $ud -match 'UNPUSHED' -and $ud -match 'local only C1') "ref='$uRef' $bk`n$ud"
+    Reset-To $tgt $U1
+    $ua = AQ recover -Repo repo -Ref $uRef -To $tgt -Apply
+    Check '7f -Apply restores the work and says the unpushed commit is NOT restored' ($script:code -eq 0 -and $ua -match 'UNPUSHED' -and $ua -match 'local only C1' -and (Norm "$tgt\w.txt") -eq "w 1`nw WIP on C1`nw 3`n" -and -not (Test-Path -LiteralPath "$tgt\local-only.txt")) "exit=$($script:code) $ua"
+  }
 } finally { Pop-Location; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 }
 Write-Host 'ALL OK'
