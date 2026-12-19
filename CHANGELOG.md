@@ -32,6 +32,17 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   Mutation-proven: the old whole-tree checkout, no unstage, an overlay `-WholeTree`, no staged guard, no
   unpushed warning and a take-over note without the 3-way form each turn named checks red.
 
+- **The cloud runner crashed on a cancel that landed between two steps, and refused every delta that
+  re-adds a file a previous job left under a kept path (2026-12-19).** With no step running, the cancel
+  watcher called `killTree(null)`: an unhandled rejection that takes the whole agent down mid-job, and the
+  job ran on regardless. `killTree` now ignores a missing child and `step()` refuses to start once the job
+  is cancelled (exit 125, `cancelled: true`, a published result). `git clean` keeps the warm-cache paths,
+  so a previous job's copy of a delta-added file (e.g. `target/gen.txt`) made `git apply` refuse the whole
+  delta ("already exists in working directory") until someone wiped the workspace; the runner now stages
+  the delta on its throwaway view first and removes exactly those files - never the rest of the cache,
+  never through a symbolic link. Both pinned in `test/runner-agent-fs.test.ts`, each failing on the
+  previous runner.
+
 - **`agentq publish` could silently delete a record a sibling had already landed (2026-12-15).** `publish`
   sends the whole file for each `-Paths` entry, so an agent whose worktree copy of an `*.ledger.jsonl` (the
   union-merged Codwen ledger) predated a sibling's append reverted it - and the existing revert guard could
@@ -71,9 +82,12 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   `expectTree`), rejects a result whose id/sha/deltaDigest is not its own (`cloud-stale-result`, exit 65),
   journals `attribution` (an old runner's result is `unattributed`), and no longer reads a fractional run
   phase (`48.1`) as "never ran". `agentq run` falls back to local on 65 and the land gate classifies it as
-  infra. No new runner sibling module, so the VM metadata keys are unchanged. Contract: `spec/job.md`;
-  suites `test/runner-agent-fs.test.ts` (12, FS end to end on a real git repo), `land failure kind`,
-  `cloud place`.
+  infra. Per-JOB liveness: `jobs/<id>/alive` = `{at, host, pid, intervalSec}`, written when a spec is
+  accepted and every `DEVCLOUD_ALIVE_SEC` / metadata `devcloud-alive-sec` seconds (default 10) until the
+  result, then deleted - never for a refused spec - so a client can tell a dead runner from a quiet job
+  (stale after 3 x `intervalSec`: resubmit under a new id). No new runner sibling module, so the VM metadata
+  keys are unchanged (`devcloud-alive-sec` is optional). Contract: `spec/job.md`; suites
+  `test/runner-agent-fs.test.ts` (15, FS end to end on a real git repo), `land failure kind`, `cloud place`.
 
 - **A registry that stopped conforming can no longer enter history.** `agentq commit` validates the
   repo's `.agentq/trackers.json` against `spec/tracker.schema.json` before the commit object exists, so

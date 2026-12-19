@@ -21,6 +21,10 @@ export interface RunOnceOptions {
     name?: string;
     ws?: string;
     cleanKeep?: string[];
+    /** How often a running job polls jobs/<id>/cancel, in ms (default 5000). */
+    cancelPollMs?: number;
+    /** How often jobs/<id>/alive is refreshed, in seconds (default 10, env DEVCLOUD_ALIVE_SEC). */
+    aliveSec?: number;
 }
 export interface RunOnceOutcome {
     state: "empty" | "retired" | "lost" | "ran";

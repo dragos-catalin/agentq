@@ -14,6 +14,7 @@ after 7 days (bucket lifecycle).
 | `jobs/<id>/patch`           | client | before the spec          | `git diff --cached --binary <sha>` of the working tree, untracked included, built in a temp index                                                                                                                                                                                   |
 | `ws/<ws>/queue/<id>.json`   | client | **last**                 | the spec (below); its arrival makes the job claimable                                                                                                                                                                                                                               |
 | `jobs/<id>/claimed`         | runner | on claim                 | `{at, host}`                                                                                                                                                                                                                                                                        |
+| `jobs/<id>/alive`           | runner | on claim, every ~10 s    | `{at, host, pid, intervalSec}` while an ACCEPTED job runs (never for a refused spec), rewritten every `intervalSec` (default 10); deleted once `result.json` is published - see [Liveness](#liveness)                                                                               |
 | `jobs/<id>/log`             | runner | every ~2 s               | the whole log so far (rewritten, not appended)                                                                                                                                                                                                                                      |
 | `jobs/<id>/result.json`     | runner | **last**, create-only    | see [Result](#result); written once, never overwritten                                                                                                                                                                                                                              |
 | `jobs/<id>/cancel`          | client | any time                 | any non-empty body: a queued job is retired unrun, a running one is killed (exit 125)                                                                                                                                                                                               |
@@ -73,27 +74,36 @@ runners can share one queue. FS: see [Transports](#transports) - same guarantee,
 
 1. Refuse a spec whose `v` this runner does not run (today `1` and `2`; a missing `v` or a body that is not
    JSON included): publish a result with exit `64` and `reason` (`unsupported spec version` /
-   `unreadable spec`), touch nothing, run nothing.
+   `unreadable spec`), touch nothing, run nothing. An accepted spec starts its `jobs/<id>/alive`
+   ([Liveness](#liveness)).
 2. `git init` the checkout once (`/work/<repo>`); `git fetch <bundle> HEAD:refs/devcloud/in/<id>`.
 3. `git checkout -f --detach <sha>`; `git clean -ffdx` keeping `node_modules .turbo target .gradle .pnpm-store`
    plus metadata `devcloud-clean-keep`.
 4. Fetch the patch and compute its sha256. v2 with `deltaDigest`: a different digest is REFUSED here (exit
-   `65`) - the patch is never applied. Then `git apply --binary <patch>`.
+   `65`) - the patch is never applied. Then stage it on a throwaway view (step 5) and remove every file the
+   patch ADDS that is already on the disk: the clean keeps the warm-cache paths, so a previous job's copy of
+   a delta-added file (e.g. under `target/`) survives there, and `git apply` would refuse the whole delta
+   ("already exists in working directory"). Only those exact files go - never the rest of the cache, never a
+   path reached through a symbolic link. Then `git apply --binary <patch>`.
 5. Attest the tree (every version): a throwaway index seeded from the checkout's own (stat cache; mtime
-   kept for git's racy-entry check), `read-tree --reset <sha>`, `apply --cached <patch>`, `add -u`,
-   `write-tree`, with a throwaway object directory that borrows the checkout's as an alternate - the
-   checkout's index and objects are never written. The warm caches never enter it (they are untracked and
-   `add -u` adds no untracked path), even in a repo that does not gitignore them; a file the patch ADDS is
-   in it even under a kept path. `ls-files --others -x <the clean's keep list>` names what the clean should
-   have removed and did not. v2 with `expectTree`: a different tree, a tree that could not be computed, or
-   any such leftover is REFUSED (exit `65`, `mismatch` details) - the command never runs.
+   kept for git's racy-entry check), `read-tree --reset <sha>`, `apply --cached <patch>`, then - after the
+   real apply - `add -u` and `write-tree`, with a throwaway object directory that borrows the checkout's as
+   an alternate - the checkout's index and objects are never written. The warm caches never enter it (they
+   are untracked and `add -u` adds no untracked path), even in a repo that does not gitignore them; a file
+   the patch ADDS is in it even under a kept path. `ls-files --others -x <the clean's keep list>` names what
+   the clean should have removed and did not. v2 with `expectTree`: a different tree, a tree that could not
+   be computed, or any such leftover is REFUSED (exit `65`, `mismatch` details) - the command never runs.
 6. Publish the known shas list.
 7. `pnpm install --frozen-lockfile --prefer-offline` only when the sha256 of `pnpm-lock.yaml`
    differs from the last install in that checkout (skipped with `noInstall`).
 8. Run `cmd` with the timeout (process group killed, exit 124).
-9. Flush the log, publish `result.json`.
+9. Flush the log, publish `result.json`, delete `jobs/<id>/alive`.
 
 A v1 spec runs exactly as before: v2 fields on it are ignored (the attestation is still reported).
+
+Cancel: the runner polls `jobs/<id>/cancel` every 5 s while a job runs. A step that is running is killed
+with its process tree; a cancel that lands BETWEEN two steps (nothing to kill) stops the next step from
+starting. Either way the job ends with exit `125`, `cancelled: true` and a published result.
 
 ## Result
 
@@ -128,6 +138,25 @@ The client accepts a result only when `result.id` is the job id and, when presen
 run FAILS with `65` (its exit belongs to other work). A result with no `sha` (a runner older than v2, or one
 that stopped before the checkout) is accepted on its id and journalled with `attribution: unattributed`.
 
+## Liveness
+
+`jobs/<id>/alive` = `{at, host, pid, intervalSec}` is the per-JOB signal that a runner is still working on
+it. Written when the runner accepts the claimed spec, rewritten every `intervalSec` seconds (FS:
+`DEVCLOUD_ALIVE_SEC`; GCS: optional metadata `devcloud-alive-sec`; default 10) whether or not the job
+prints anything, and deleted (best effort) once `result.json` is published. A refused spec (exit `64`) never
+writes it; a failed write is logged, never fatal. Nothing else answers the question: the log is flushed
+only on output, `nodes/<host>.json` is not refreshed during a job, and `busy` is one shared last-writer-wins
+key (in FS mode every runner on the root shares it).
+
+- A client MAY treat a claimed job (no `result.json`) whose `alive.at` is older than 3 x `intervalSec` as
+  lost, and resubmit the work under a NEW id. The old id's late result, if one ever comes, stays create-only
+  under the old id and is never accepted for the new one (the client checks `result.id`). `at` is the
+  runner's clock: on GCS the object's own `updated` time is the skew-free alternative.
+- A runner that cannot publish its result stops refreshing and leaves its last `alive` behind: it goes
+  stale, the same signal as a dead runner.
+- A runner older than this object never writes it: a claimed job with no `alive` at all says nothing about
+  liveness, and the client falls back to its own timeout.
+
 ## Transports
 
 `DEVCLOUD_TRANSPORT` selects the runner's storage; unset = `gcs`, what every workspace VM runs.
@@ -137,7 +166,7 @@ that stopped before the checkout) is accepted on its id and journalled with `att
   GCP. Workspace-scoped keys drop `ws/<ws>/`: `queue/<id>.json`, `claimed/<id>.json`, `jobs/<id>/...`,
   `heartbeat`, `busy`, `nodes/<host>.json`, `repos/<repo>.json`. No metadata, no secret, no suspend
   (idle never suspends; there is no VM). Optional: `DEVCLOUD_WS`, `DEVCLOUD_HOST`, `DEVCLOUD_WORK`,
-  `DEVCLOUD_JOBS_DIR` (default `<root>/work`), `DEVCLOUD_TMP`, `DEVCLOUD_CLEAN_KEEP`.
+  `DEVCLOUD_JOBS_DIR` (default `<root>/work`), `DEVCLOUD_TMP`, `DEVCLOUD_CLEAN_KEEP`, `DEVCLOUD_ALIVE_SEC`.
   - A client writes every object, the spec LAST, under a dot-name and renames it in (dot-names are never
     listed): a reader never sees half a file.
   - Claim = an EXCLUSIVE create (`'wx'`) of `claimed/<id>.json` with the entry's bytes, then the queue entry

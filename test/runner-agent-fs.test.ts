@@ -49,6 +49,7 @@ interface Result {
     deltaDigest: string | null;
     tree: string | null;
     host: string;
+    cancelled?: boolean;
     reason?: string;
     mismatch?: {
         tree?: { expected: string; actual: string | null };
@@ -324,6 +325,151 @@ describe("runner-agent on the fs transport (lane spec v2)", () => {
         expect(r).toMatchObject({ exit: 7, specV: 1, sha: job.sha, deltaDigest: job.digest, tree: job.tree });
         expect(fs.readFileSync(job.marker, "utf8")).toBe("patched by the client\n");
     });
+
+    it(
+        "applies a delta that ADDS a file a previous job left under a kept path, and keeps the rest of the cache",
+        { timeout: 180_000 },
+        async () => {
+            // `git clean` keeps target/, so the copy of target/gen.txt the FIRST job's delta created is still on the
+            // disk when the second delta adds the same path again: `git apply` refused the whole delta (exit 1).
+            const L = lane("kept");
+            const client = clientRepo(path.join(L.base, "client"));
+            const first = submit(L.fsRoot, client);
+            expect((await runOnce(L.transport, L.opts)).exit).toBe(7);
+            expect(readResult(L.fsRoot, first.id).tree).toBe(first.tree);
+            const checkout = path.join(L.opts.jobs, "demo");
+            expect(fs.existsSync(path.join(checkout, "target", "gen.txt"))).toBe(true);
+            // the first job's build output under the same kept path: the warm cache that must survive
+            fs.mkdirSync(path.join(checkout, "target", "debug"), { recursive: true });
+            fs.writeFileSync(path.join(checkout, "target", "debug", "app.bin"), "warm\n");
+            // the client edits the file, still untracked: the next delta adds it again, with other content
+            fs.writeFileSync(path.join(client, "target", "gen.txt"), "generated again, differently\n");
+            const second = submit(L.fsRoot, client, {
+                cmd: 'cat target/gen.txt >> "$DEVCLOUD_TEST_MARKER" && exit 7',
+                argv: [
+                    "Get-Content -Raw target/gen.txt | Add-Content -LiteralPath $env:DEVCLOUD_TEST_MARKER -NoNewline; exit 7",
+                ],
+            });
+            expect(second.tree).not.toBe(first.tree);
+            expect(await runOnce(L.transport, L.opts)).toEqual({ state: "ran", id: second.id, exit: 7 });
+            const r = readResult(L.fsRoot, second.id);
+            expect(r).toMatchObject({ exit: 7, sha: second.sha, deltaDigest: second.digest, tree: second.tree });
+            expect(fs.readFileSync(second.marker, "utf8")).toBe("generated again, differently\n");
+            expect(fs.readFileSync(path.join(checkout, "target", "debug", "app.bin"), "utf8")).toBe("warm\n");
+            expect(readLog(L.fsRoot, second.id)).toContain("removed 1 stale copy(ies) of path(s) this delta adds");
+        },
+    );
+
+    it(
+        "ends with 125 and starts nothing more when a cancel lands between two steps",
+        { timeout: 120_000 },
+        async () => {
+            // While the runner fetches the delta no child runs, so the cancel watcher has nothing to kill: it used
+            // to throw on killTree(null) - an unhandled rejection that takes the agent down - and the job ran on.
+            const L = lane("cancel");
+            const client = clientRepo(path.join(L.base, "client"));
+            const job = submit(L.fsRoot, client);
+            const logFile = path.join(L.fsRoot, "jobs", job.id, "log");
+            const watcherFired = () =>
+                fs.existsSync(logFile) && readLog(L.fsRoot, job.id).includes("cancelled by the client");
+            const transport = {
+                ...L.transport,
+                get: async (key: string) => {
+                    if (key === `jobs/${job.id}/patch`) {
+                        // the client cancels after `git clean`, before `git apply`: hold the runner there until
+                        // its cancel watcher has seen the marker
+                        fs.writeFileSync(path.join(L.fsRoot, "jobs", job.id, "cancel"), "cancelled by the test\n");
+                        const until = Date.now() + 20_000;
+                        while (!watcherFired() && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+                    }
+                    return L.transport.get(key);
+                },
+            };
+            const rejections: unknown[] = [];
+            const onRejection = (e: unknown) => rejections.push(e);
+            process.on("unhandledRejection", onRejection);
+            try {
+                const out = await runOnce(transport, { ...L.opts, cancelPollMs: 50 });
+                await new Promise((r) => setTimeout(r, 200));
+                expect(out).toEqual({ state: "ran", id: job.id, exit: 125 });
+            } finally {
+                process.off("unhandledRejection", onRejection);
+            }
+            expect(rejections).toEqual([]);
+            expect(readResult(L.fsRoot, job.id)).toMatchObject({ exit: 125, cancelled: true, sha: job.sha });
+            expect(fs.existsSync(job.marker)).toBe(false);
+            const log = readLog(L.fsRoot, job.id);
+            expect(log).toContain("cancelled by the client - not starting: git apply");
+            expect(log).not.toContain("[devcloud] run on");
+        },
+    );
+
+    it(
+        "keeps jobs/<id>/alive fresh while a job runs, removes it after the result, never writes it for a refusal",
+        { timeout: 120_000 },
+        async () => {
+            const L = lane("alive");
+            const client = clientRepo(path.join(L.base, "client"));
+            const aliveKeys: string[] = [];
+            const transport = {
+                ...L.transport,
+                put: (key: string, body: string | Uint8Array, type?: string) => {
+                    if (key.endsWith("/alive")) aliveKeys.push(key);
+                    return L.transport.put(key, body, type);
+                },
+            };
+            // a refused spec is not a job anybody runs: it never says it is alive
+            const refused = submit(L.fsRoot, client, { v: 3 });
+            expect((await runOnce(transport, { ...L.opts, aliveSec: 1 })).exit).toBe(64);
+            expect(aliveKeys).toEqual([]);
+            expect(fs.existsSync(path.join(L.fsRoot, "jobs", refused.id, "alive"))).toBe(false);
+            // a quiet job (no output for 3.5 s) that sleeps through more than two refresh intervals
+            const job = submit(L.fsRoot, client, {
+                cmd: "sleep 3.5; exit 0",
+                argv: ["Start-Sleep -Milliseconds 3500; exit 0"],
+            });
+            const aliveFile = path.join(L.fsRoot, "jobs", job.id, "alive");
+            const seen = new Set<string>();
+            const bad: unknown[] = [];
+            let sampling = true;
+            const sampler = (async () => {
+                while (sampling) {
+                    try {
+                        const a = JSON.parse(fs.readFileSync(aliveFile, "utf8")) as {
+                            at: string;
+                            host: string;
+                            pid: number;
+                            intervalSec: number;
+                        };
+                        if (
+                            a.host !== L.opts.name ||
+                            a.pid !== process.pid ||
+                            a.intervalSec !== 1 ||
+                            Number.isNaN(Date.parse(a.at))
+                        )
+                            bad.push(a);
+                        seen.add(a.at);
+                    } catch {
+                        // not written yet, or already removed
+                    }
+                    await new Promise((r) => setTimeout(r, 50));
+                }
+            })();
+            let out;
+            try {
+                out = await runOnce(transport, { ...L.opts, aliveSec: 1 });
+            } finally {
+                sampling = false;
+                await sampler;
+            }
+            expect(out).toEqual({ state: "ran", id: job.id, exit: 0 });
+            expect(bad).toEqual([]);
+            // written when the job was accepted, then refreshed at least twice while the command slept
+            expect(seen.size).toBeGreaterThanOrEqual(3);
+            expect(fs.existsSync(aliveFile)).toBe(false);
+            expect(readResult(L.fsRoot, job.id).exit).toBe(0);
+        },
+    );
 
     it("lets exactly one of two concurrent runners claim and run a job", { timeout: 180_000 }, async () => {
         const L = lane("race");
