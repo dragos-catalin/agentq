@@ -405,6 +405,41 @@ describe("runner-agent on the fs transport (lane spec v2)", () => {
     );
 
     it(
+        "publishes exit 125 for a running job killed by a cancel, whatever the killed process answered",
+        { timeout: 120_000 },
+        async () => {
+            // SIGKILL leaves no exit code (read as 1) and taskkill /F reports 1: a killed job was published as
+            // `exit: 1, cancelled: true` - a red suite's code (codai e2e, cloud job 20261219-093940-7b7fa3).
+            const L = lane("cancel-run");
+            const client = clientRepo(path.join(L.base, "client"));
+            const out = path.join(L.base, "cmd-out");
+            fs.mkdirSync(out, { recursive: true });
+            const job = submit(L.fsRoot, client, {
+                cmd: 'echo started > "$DEVCLOUD_TEST_DIR/started"; sleep 60; echo finished > "$DEVCLOUD_TEST_DIR/finished"',
+                argv: [
+                    "Set-Content -LiteralPath (Join-Path $env:DEVCLOUD_TEST_DIR started) -Value started; Start-Sleep -Seconds 60; Set-Content -LiteralPath (Join-Path $env:DEVCLOUD_TEST_DIR finished) -Value finished",
+                ],
+                env: { DEVCLOUD_TEST_DIR: out },
+            });
+            const run = runOnce(L.transport, { ...L.opts, cancelPollMs: 50 });
+            const until = Date.now() + 60_000;
+            while (!fs.existsSync(path.join(out, "started")) && Date.now() < until)
+                await new Promise((r) => setTimeout(r, 25));
+            expect(fs.existsSync(path.join(out, "started"))).toBe(true);
+            fs.writeFileSync(path.join(L.fsRoot, "jobs", job.id, "cancel"), "cancelled by the test\n");
+            const t0 = Date.now();
+            expect(await run).toEqual({ state: "ran", id: job.id, exit: 125 });
+            // killed, not waited for: the command would have slept for a minute
+            expect(Date.now() - t0).toBeLessThan(30_000);
+            expect(fs.existsSync(path.join(out, "finished"))).toBe(false);
+            expect(readResult(L.fsRoot, job.id)).toMatchObject({ exit: 125, cancelled: true, sha: job.sha });
+            const log = readLog(L.fsRoot, job.id);
+            expect(log).toContain("cancelled by the client, killing the job");
+            expect(log).toContain("[devcloud] exit 125 (cancelled by the client)");
+        },
+    );
+
+    it(
         "keeps jobs/<id>/alive fresh while a job runs, removes it after the result, never writes it for a refusal",
         { timeout: 120_000 },
         async () => {
