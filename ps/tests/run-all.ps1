@@ -458,6 +458,9 @@ $suites = [ordered]@{
   'breakable liveness' = @('-File', (Join-Path $PSScriptRoot 'test-breakable-liveness.ps1'))
   'build orphan lock' = @('-File', (Join-Path $PSScriptRoot 'test-build-orphan-lock.ps1'))
   'cloud queue report' = @('-File', (Join-Path $PSScriptRoot 'test-cloud-queue-report.ps1'))
+  # 2026-12-19: the AXIOM daemon keeper exited 0 in silence while the gate was dead for days, and it
+  # killed whatever process reused a dead daemon's pid. The suite runs the real script in a sandbox.
+  'axiom ensure'    = @('-File', (Join-Path $PSScriptRoot 'test-axiom-daemon-ensure.ps1'))
 }
 $names = @($suites.Keys)
 # -RepoSuites: the suites THIS repo's gate runs, from bin/agentq-config.json -> gateSuites.<repo>
