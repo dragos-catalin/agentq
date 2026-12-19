@@ -63,8 +63,8 @@ with `if (-not $script:LastHookTimedOut) { ... }` and the suite continues.
   Code spawns; the config gate now runs the Stop suite under both.
 - **Never pipe a git blob through PowerShell** for a content proof (re-encoding makes it lie): use
   `git hash-object --path <rel> -- <file>` against `git rev-parse origin/main:<rel>`.
-- **No literal fence inside a double-quoted string.** In `` "```text" `` PowerShell reads a backtick,
-  then `` `t `` (a TAB), then `ext`. Single-quote it (`` '```text' ``); the reason-rendering case proves it.
+- **No literal fence inside a double-quoted string.** In `"```text"` PowerShell reads a backtick,
+  then `` `t `` (a TAB), then `ext`. Single-quote it (`'```text'`); the reason-rendering case proves it.
 
 ## Evidence (2026-11-30)
 
@@ -110,11 +110,11 @@ string on a display surface.
 One VS Code ending, reported by the owner with a screenshot, showed three defects.
 
 **1. The block text was corrupted.** Five reasons in `lib/StopClassifier.psm1` (`status` twice,
-`closure`, `prompt`, `handoff`) wrote `` ```text `` inside a **double-quoted** string, which PowerShell
+`closure`, `prompt`, `handoff`) wrote ` ```text ` inside a **double-quoted** string, which PowerShell
 reads as a literal backtick, a TAB and `ext`. Agents were told to ship a "fenced `<TAB>ext prompt" and
-never saw the fence tag the classifier requires (`^\s*` + fence + `\s*text\s*$`). Every such literal is
+never saw the fence tag the classifier requires: `^\s*`, then the fence, then `\s*text\s*$`. Every such literal is
 now single-quoted; the suite renders the reason of **every** kind and asserts no control character and
-an intact `` ```text ``, and a mutant that turns one back into a double-quoted string is killed.
+an intact ` ```text `, and a mutant that turns one back into a double-quoted string is killed.
 
 **2. DONE accepted the user's own choice as the "next prompt".** He picked _integration + real
 benchmark, 100 USD_ in `vscode_askQuestions`, no tool ran after the answer, and the turn closed
