@@ -197,7 +197,9 @@ $RunId = $null; $OwnerPid = 0; $LeaseId = $null; $Also = @(); $Base = $null; $Do
 # reset tree as "a step reverted my files". Two keys because the two situations have different costs.
 $ForceLive = $false
 # recover (2026-11-21): -To = target worktree for a restore (dry run unless -Apply is also given).
-$To = $null; $Apply = $false
+# -WholeTree (2026-12-19): write the snapshot's WHOLE tree instead of the default 3-way apply of its own
+# change; honoured only on a clean target exactly at the snapshot's parent (Invoke-Recover).
+$To = $null; $Apply = $false; $WholeTree = $false
 # v3 (devcloud F1): lanes, priority, overrides, watchdog, metrics.
 $Lane = $null; $Priority = 0; $By = 0; $Minutes = 30; $TimeoutGiven = $false
 # perf (agentq-perf.ps1): the report's own flags. Every one MUST be initialised here - Show-Perf reads
@@ -344,6 +346,7 @@ while ($i -lt $argv.Count) {
     'forcelive' { $ForceLive = $true }
     'to' { $To = & $next }
     'apply' { $Apply = $true }
+    'wholetree' { $WholeTree = $true }
     'ws' { $Ws = & $next }
     'name' { $WsName = & $next }
     'whatif' { $WhatIf = $true }
@@ -3648,7 +3651,7 @@ $script:AqHelp = [ordered]@{
   'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)'; e = 'agentq claim -LeaseId 489096df -Claims "ps/bin/**,ps/tests/**"' }
   'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."] [-ForceLive -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force; -Force is refused while the owner PROCESS is still alive - stealing a live one needs -ForceLive -Reason (journalled as lease-forcelive)'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)'; e = 'agentq renew -LeaseId 489096df' }
-  'recover' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'recover [-Repo r] [-Slot s] [-Ref <ref|sha|slot/stamp>] [-To <my slot path>] [-Apply]'; d = 'list the backups taken before a slot was reset / restore one; a take-over also notifies the previous holder'; e = 'agentq recover -Repo codai -Slot task-3' }
+  'recover' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'recover [-Repo r] [-Slot s] [-Ref <ref|sha|slot/stamp>] [-To <my slot path>] [-Apply [-WholeTree]]'; d = 'list the backups taken before a slot was reset / restore one: -Apply writes ONLY the backup''s own change, 3-way, onto your slot (work that landed since the backup is kept; result left unstaged; a conflict exits 5 naming the paths); -WholeTree writes the whole snapshot tree, only into a clean slot exactly at the backup''s parent; a take-over also notifies the previous holder'; e = 'agentq recover -Repo codai -Ref task-3/20261219-143012-ab12 -To "<path of your slot>" -Apply' }
   'sweep' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'sweep [-WhatIf] [-Json]'; d = 'reap dead/stale tickets and leases, rotate the journal, prune state'; e = 'agentq sweep -WhatIf' }
   'reap' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'reap [<repo>] [-All] [-Apply] [-Force [-Reason "..."] ] [-Json]'; d = 'release the REAPABLE leases (stale, or with -All idle past the idle bound) in one step, LOSSLESSLY (backup first, fails closed); dry run unless -Apply'; e = 'agentq reap -All -Apply -Reason "idle slots"  |  agentq reap  (dry run)' }
   'who' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'who [<repo>] [-Json]'; d = 'one line per lease: is this slot really in use, by whom, is the holder alive'; e = 'agentq who codai' }
@@ -3811,7 +3814,7 @@ function Show-AgentqHelp([string]$For) {
   }
   Write-Output ''
   Write-Output 'READ-ONLY (never queue, never reap): status log since who metrics slo scale flakes doctor probe eval'
-  Write-Output 'EXIT: 0 ok | 2 usage | 3 frozen/blocked/timeout | 4 release superseded | 5 land conflict | 6 land pre-gate | 7 lease -Wait bound expired'
+  Write-Output 'EXIT: 0 ok | 2 usage | 3 frozen/blocked/timeout | 4 release superseded | 5 land/recover conflict | 6 land pre-gate | 7 lease -Wait bound expired'
   Write-Output 'DESIGN: 4 ADRs in docs/adr (0001 slots/leases/land, 0002 v3 scheduler, 0007 system store, 0009 orchestrator)'
 }
 
