@@ -62,7 +62,19 @@ Wait-ForWaiting 'urgent' 60 | Out-Null
 New-Item -ItemType File -Path $release -Force | Out-Null
 $h, $b, $g | ForEach-Object { $_.WaitForExit(90000) | Out-Null }
 $o = @(Get-Content $order -ErrorAction SilentlyContinue)
-Check 'higher priority waiter goes first' ($o.Count -eq 2 -and $o[0] -eq 'heavy') ($o -join ',')
+# The assertion is about ORDER, never about speed: inside the land gate the machine is shared 4 ways, so a waiter
+# can start long after 90 s (measured 2026-12-16: this check was RED in a real gate with the detail 'heavy', i.e.
+# only the heavy line had been written when the processes were reaped). Wait for both lines with a bounded window,
+# stop as soon as both processes have exited (nothing more can appear), and put their states in the detail so a
+# genuine start failure stays distinguishable from a slow one.
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while ($o.Count -lt 2 -and $sw.Elapsed.TotalSeconds -lt 150) {
+  if ($b.HasExited -and $g.HasExited) { break }
+  Start-Sleep -Milliseconds 500
+  $o = @(Get-Content $order -ErrorAction SilentlyContinue)
+}
+$st = "batchy exited=$($b.HasExited)$(if ($b.HasExited) { " code=$($b.ExitCode)" }) urgent exited=$($g.HasExited)$(if ($g.HasExited) { " code=$($g.ExitCode)" }) waited=$([int]$sw.Elapsed.TotalSeconds)s"
+Check 'higher priority waiter goes first' ($o.Count -eq 2 -and $o[0] -eq 'heavy') (($o -join ',') + ' :: ' + $st)
 
 # 2. no repo hold while waiting for the machine: a run in repo A waiting for build:machine must not hold build:repo.
 Remove-Item $order -ErrorAction SilentlyContinue
