@@ -1,0 +1,35 @@
+/** Types for `runner-agent.mjs` (the devcloud runner), for the tests that drive it through runOnce. */
+export interface QueueItem {
+    name: string;
+    generation?: string | number;
+}
+/** Where the runner reads and writes every object, keyed by bucket object name: the job bucket or a directory. */
+export interface Transport {
+    readonly kind: "gcs" | "fs";
+    readonly root?: string;
+    list(prefix: string): Promise<QueueItem[]>;
+    get(key: string): Promise<Buffer | null>;
+    put(key: string, body: string | Uint8Array, type?: string): Promise<unknown>;
+    del(key: string): Promise<unknown>;
+    claim(item: QueueItem): Promise<boolean>;
+    create(key: string, body: string | Uint8Array, type?: string): Promise<boolean>;
+}
+export interface RunOnceOptions {
+    work?: string;
+    jobs?: string;
+    tmp?: string;
+    name?: string;
+    ws?: string;
+    cleanKeep?: string[];
+}
+export interface RunOnceOutcome {
+    state: "empty" | "retired" | "lost" | "ran";
+    id?: string;
+    exit?: number;
+}
+/** The filesystem transport: queue/, claimed/ and jobs/<id>/... under one root (spec/job.md). */
+export declare function fsTransport(root: string): Transport & { readonly kind: "fs"; readonly root: string };
+/** One pass of the runner against a transport: retire, or claim + run + publish one queued job. */
+export declare function runOnce(transport: Transport, opts?: RunOnceOptions): Promise<RunOnceOutcome>;
+/** Spec versions this runner executes; anything else is refused with exit 64. */
+export declare const SPEC_VERSIONS: readonly number[];

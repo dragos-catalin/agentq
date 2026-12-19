@@ -1,5 +1,5 @@
 <#
-agentq-cloud — run one command on a devcloud warm workspace (DC-037). Job contract: spec/job.md (v1).
+agentq-cloud — run one command on a devcloud warm workspace (DC-037). Job contract: spec/job.md (spec v2).
 
   agentq-cloud.ps1 -Ws codai -Purpose 'why' [-Lane gate] [-TimeoutMin 60] [-Repo <dir>] [-NoPatch] -- pnpm --filter @codai/common typecheck
   agentq-cloud.ps1 -Ws codai -Status          VM state + heartbeat + known shas
@@ -10,15 +10,24 @@ agentq-cloud — run one command on a devcloud warm workspace (DC-037). Job cont
           in bin/agentq-config.json. Default OFF = the wake is awaited before the bundle, exactly as before.
 
 WHAT TRAVELS (git delta, never the whole tree)
-  base  = HEAD of the local repo. The workspace publishes the shas it has (ws/<ws>/repos/<repo>.json);
+  base  = HEAD of the local repo, read ONCE ($head): the bundle, the patch and the spec all name that sha,
+          so a commit or an autosync that moves HEAD mid-submit cannot mix two states into one job (the
+          bundle is checked to carry $head; a HEAD moved sideways submits nothing). The workspace publishes
+          the shas it has (ws/<ws>/repos/<repo>.json);
           the newest one that is an ancestor of HEAD is the bundle prerequisite, so only the commits it
           lacks travel (`git bundle create <id> <known>..HEAD`). No usable known sha -> full HEAD bundle.
           That claim is a CACHE, never data: a workspace recreated, rebaked or reset keeps a checkout with
           FEWER commits than the claim still names, so the thin bundle cannot apply and the runner dies in
           its sync step with "Repository lacks these prerequisite commits: <sha>". -FullBundle ignores the
           claim and ships the whole history - the manual remedy, and what the automatic retry below uses.
-  patch = working tree vs HEAD, untracked included, built in a TEMP index (GIT_INDEX_FILE) so the
-          shared index is never touched: read-tree HEAD; add -A; diff --cached --binary HEAD.
+  patch = working tree vs $head, untracked included, built in a TEMP index (GIT_INDEX_FILE) so the
+          shared index is never touched: read-tree $head; add -A; diff --cached --binary $head.
+  ATTRIBUTION (spec v2) the spec carries deltaDigest (sha256 of the exact patch bytes uploaded; of empty
+          input when none) and expectTree (write-tree of that same temp index; $head^{tree} without a
+          patch). A v2 runner refuses a checkout that does not match (exit 65, the command never runs) and
+          binds result.json to id + sha + deltaDigest + tree. A result whose id, sha or deltaDigest is not
+          this submission's is REJECTED (journal cloud-stale-result, exit 65); one from a runner older than
+          v2 (no sha) is accepted on its id and journalled attribution=unattributed.
 RETRY The unusable-base failure is recovered from, not reported: the claim loses the one sha this run
   proved unapplicable and the job is re-submitted ONCE with a FULL bundle (see the RETRY note at the
   failure path). -FullBundle asks for the same thing up front, without spending the failed attempt.
@@ -60,7 +69,9 @@ EVIDENCE  a run that reached the workspace also leaves VERSIONED evidence in the
       table in it, gets the log and a printed notice instead of a file its conventions never asked for.
 EXIT  remote exit code; 3 = timed out waiting after submit; 4 = workspace unavailable, NOTHING
   submitted (agentq falls back to local and skips this workspace until cloud-down/<ws>.json
-  expires); 2 = usage.
+  expires); 2 = usage. From the runner: 64 = it could not execute the work (e.g. an unsupported spec
+  version); 65 = it refused a checkout that was not the submitted sha/delta/tree. 65 is also this
+  client's own exit for a result.json that is not this submission's (see ATTRIBUTION).
 #>
 $Ws = 'codai'; $Purpose = $null; $Lane = 'gate'; $TimeoutMin = 60; $RepoArg = $null; $NoPatch = $false
 $Status = $false; $Suspend = $false; $Json = $false; $Project = $null; $Zone = $null; $CtlProject = 'dragos-devcloud'; $NoInstall = $false
@@ -253,13 +264,51 @@ function Get-CloudStallAbortReason {
 # failed - the two need opposite responses (retry the machine vs fix the branch). The runner already
 # reports the phase timings, so the class is derivable: a run phase that never reached a positive duration
 # means the failure was the MACHINE, not the command. Pure, so the suite can drive it with the real shapes.
-function Get-CloudFailReason([int]$Exit, $Phases) {
+function Get-CloudFailReason([int]$Exit, $Phases, [string]$Refusal = '') {
+  # A run the runner REFUSED (exit 64/65 with result.reason) or a result this client rejected never ran the
+  # command, so the sentence names that instead of guessing from the phases.
+  if ($Refusal) { return "$Refusal (exit $Exit) - the command never ran on the submitted work, so this is the lane, not the command" }
   $ph = { param($n) if ($Phases -and $Phases.PSObject -and $Phases.PSObject.Properties[$n]) { "$($Phases.$n)" } else { '' } }
   $syn = & $ph 'sync'; $ins = & $ph 'install'; $run = & $ph 'run'
-  if ($run -match '^\d+$' -and [int]$run -gt 0) { return "the command ran and exited $Exit (sync $syn, install $ins, run ${run}s)" }
+  # The runner reports tenths of a second (48.1): an integer-only test read every such run as "never ran".
+  if ($run -match '^\d+(\.\d+)?$' -and [double]$run -gt 0) { return "the command ran and exited $Exit (sync $syn, install $ins, run ${run}s)" }
   $parts = @(); if ($syn) { $parts += "sync $syn" }; if ($ins) { $parts += "install $ins" }; if ($run) { $parts += "run $run" }
   $detail = if ($parts.Count) { " ($($parts -join ', '))" } else { '' }
   "the command never reached the run phase$detail - the failure was the machine, not the command (exit $Exit)"
+}
+# Lane spec v2 attribution (2026-12-19). Pure, so the suite drives them: the sha256 (lowercase hex) of the
+# EXACT delta bytes uploaded as jobs/<id>/patch - of empty input when no patch travels, which is what a
+# runner computes for a spec without one - and the verdict on a result.json read back.
+function Get-CloudDeltaDigest([string]$PatchFile) {
+  $bytes = [byte[]]@()
+  if ($PatchFile -and (Test-Path -LiteralPath $PatchFile)) { $bytes = [IO.File]::ReadAllBytes($PatchFile) }
+  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+function Test-CloudResultAttribution {
+  # May this result.json be counted as THIS submission's outcome? Its id must be the job id; its sha and
+  # deltaDigest, when it carries them, must be the ones submitted. A result without sha comes from a runner
+  # older than spec v2: accepted on the id alone, reported as unattributed. A runner that refused a
+  # mismatching checkout reports what it FOUND, so its refusal fails here too - with the runner's reason.
+  param($Result, [string]$JobId, [string]$Sha, [string]$DeltaDigest)
+  $field = { param($n) $p = $Result.PSObject.Properties[$n]; if ($p -and $null -ne $p.Value) { "$($p.Value)" } else { '' } }
+  $rid = & $field 'id'
+  if ($rid -cne $JobId) { return [pscustomobject]@{ ok = $false; attribution = 'stale'; why = "result.id '$rid' is not job '$JobId'" } }
+  $bad = @()
+  $gotSha = & $field 'sha'
+  if ($gotSha -and $Sha -and $gotSha -ne $Sha) { $bad += "result.sha $gotSha is not the submitted $Sha" }
+  $gotDigest = & $field 'deltaDigest'
+  if ($gotDigest -and $DeltaDigest -and $gotDigest -ne $DeltaDigest) { $bad += "result.deltaDigest $gotDigest is not the submitted $DeltaDigest" }
+  if ($bad.Count) {
+    $why = $bad -join '; '
+    $reason = & $field 'reason'
+    if ($reason) { $why += " (the runner: $reason)" }
+    return [pscustomobject]@{ ok = $false; attribution = 'stale'; why = $why }
+  }
+  if (-not $gotSha) {
+    $why = if ($Result.PSObject.Properties['sha']) { 'result.sha is empty (the runner stopped before the checkout): accepted on the job id alone' } else { 'result.json carries no sha (a runner older than spec v2): accepted on the job id alone' }
+    return [pscustomobject]@{ ok = $true; attribution = 'unattributed'; why = $why }
+  }
+  [pscustomobject]@{ ok = $true; attribution = 'verified'; why = '' }
 }
 function Write-Journal([hashtable]$e) {
   # `ts` MUST be ISO-8601 UTC: ONE non-ISO value poisons every reader (2026-11-29). This writer stamps
@@ -920,16 +969,32 @@ try {
     if ($base) { & git -C $top bundle create -q $bf HEAD "^$base" 2>&1 | Out-Null } else { & git -C $top bundle create -q $bf HEAD 2>&1 | Out-Null }
     $rc = $LASTEXITCODE; $ErrorActionPreference = $prevEap
     if ($rc) { throw "git bundle create failed (rc $rc)" }
+    # The bundle must be named HEAD (every runner fetches `HEAD:refs/devcloud/in/<id>`), so it is built from
+    # the live HEAD - which a commit or an autosync may have moved since $head was read. Prove it carries
+    # $head: its HEAD is $head, or a descendant of it (then $head's commits travel too and the job still
+    # runs on exactly $head). A HEAD moved sideways would ship commits the spec does not name: refuse to
+    # submit (nothing is uploaded yet), rather than queue a job whose parts disagree.
+    $ErrorActionPreference = 'Continue'
+    $bundleHead = "$(@(& git -C $top bundle list-heads $bf 2>$null) | Where-Object { "$_" -match '\sHEAD$' } | Select-Object -First 1)".Split(' ')[0].Trim()
+    $ErrorActionPreference = $prevEap
+    if (-not $bundleHead) { throw "the bundle names no HEAD (git bundle list-heads $bf) - nothing submitted" }
+    if ($bundleHead -ne $head) {
+      & git -C $top merge-base --is-ancestor $head $bundleHead 2>$null
+      if ($LASTEXITCODE -ne 0) { throw "HEAD moved from $head to $bundleHead (not a descendant) while the job was being built - nothing submitted" }
+      Out-Line "[agentq-cloud] HEAD moved to $($bundleHead.Substring(0,9)) during the submit; the bundle carries it, the job runs on $($head.Substring(0,9)) as read"
+    }
     Out-Line ("[agentq-cloud] bundle {0} ({1:N1} MB, base {2})" -f $(if ($base) { "$($base.Substring(0,9))..$($head.Substring(0,9))" } else { "full $($head.Substring(0,9))" }), ((Get-Item $bf).Length / 1MB), $(if ($base) { 'known' } else { 'none' }))
   } else { Out-Line "[agentq-cloud] workspace already has $($head.Substring(0,9)), no bundle" }
 
-  # 3. patch: working tree vs HEAD incl. untracked, in a temp index (shared index untouched).
+  # 3. patch: working tree vs $head incl. untracked, in a temp index (shared index untouched).
   #    The build is SKIPPED when the tree is provably clean: `git status --porcelain` empty means
   #    read-tree/add/diff can only produce an empty patch (see Get-PatchDecision). The porcelain read
   #    is one `git status` instead of a full add -A pass, and `--no-optional-locks` keeps it off the
   #    shared index (no refresh write) - the same guarantee the build's own temp index gives. A git
   #    error lands on stderr and reads as NOT clean, so the fail-safe direction is always to build.
+  #    The SAME temp index then gives expectTree (write-tree): exactly $head + this patch.
   $hasPatch = $false
+  $expectTree = ''
   $porcelain = @()
   if (-not $NoPatch) {
     $ErrorActionPreference = 'Continue'
@@ -943,13 +1008,15 @@ try {
     $ErrorActionPreference = 'Continue'
     try {
       # seed from the real index (read only, copied): its stat cache makes `add -A` 5x faster;
-      # read-tree HEAD then resets the entries so staged-vs-unstaged does not matter.
+      # read-tree $head then resets the entries so staged-vs-unstaged does not matter.
       $realIx = Join-Path ((& git -C $top rev-parse --absolute-git-dir) -replace '/', '\') 'index'
       if (Test-Path -LiteralPath $realIx) { [IO.File]::Copy($realIx, $ix, $true) }
-      & git -C $top read-tree HEAD 2>&1 | Out-Null
+      & git -C $top read-tree $head 2>&1 | Out-Null
       & git -C $top add -A 2>&1 | Out-Null
-      & git -C $top diff --cached --binary --no-color --no-ext-diff --output=$pf HEAD 2>&1 | Out-Null
+      & git -C $top diff --cached --binary --no-color --no-ext-diff --output=$pf $head 2>&1 | Out-Null
       $rc = $LASTEXITCODE
+      # Never fatal: without it the runner still verifies the sha and the delta digest.
+      if (-not $rc) { $expectTree = "$(& git -C $top write-tree 2>$null)".Trim(); if ($LASTEXITCODE) { $expectTree = '' } }
     } finally { $ErrorActionPreference = $prevEap; if ($null -ne $oldIx) { $env:GIT_INDEX_FILE = $oldIx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue } }
     if ($rc) { throw "git diff for the patch failed (rc $rc)" }
     $hasPatch = (Test-Path $pf) -and (Get-Item $pf).Length -gt 0
@@ -959,14 +1026,20 @@ try {
     # nothing, exactly as before - the explicit flag has always meant "the caller already knows".
     Out-Line "[agentq-cloud] patch none (clean tree; git status --porcelain empty, build skipped)"
   }
+  # No patch travels (clean tree, -NoPatch, or an empty diff): the runner must see exactly $head's tree.
+  if (-not $hasPatch) { $ErrorActionPreference = 'Continue'; $expectTree = "$(& git -C $top rev-parse "$head^{tree}" 2>$null)".Trim(); if ($LASTEXITCODE) { $expectTree = '' }; $ErrorActionPreference = $prevEap }
+  $deltaDigest = Get-CloudDeltaDigest $(if ($hasPatch) { $pf } else { '' })
 
   # 4. upload artefacts, then the queue entry LAST (the agent may claim it the moment it lands)
   if ($hasBundle) { Write-Obj "jobs/$id/bundle" (Join-Path $tmp 'bundle') }
   if ($hasPatch) { Write-Obj "jobs/$id/patch" (Join-Path $tmp 'patch') }
   # argv: Windows workspaces quote for PowerShell from the raw tokens (cmd is POSIX-quoted for bash).
-  $spec = [ordered]@{ v = 1; id = $id; repo = $repoName; sha = $head; bundle = $hasBundle; patch = $hasPatch; cmd = $cmd; argv = @($Rest | ForEach-Object { "$_" })
+  # v2 = v1 + deltaDigest/expectTree, which a v2 runner enforces (spec/job.md); a runner that predates v2
+  # never reads `v` and runs it as before, reporting a result without sha (accepted as unattributed).
+  $spec = [ordered]@{ v = 2; id = $id; repo = $repoName; sha = $head; bundle = $hasBundle; patch = $hasPatch; cmd = $cmd; argv = @($Rest | ForEach-Object { "$_" })
     timeoutSec = $TimeoutMin * 60; lane = $Lane; purpose = $Purpose; session = $Session; noInstall = $NoInstall
-    submittedAt = [DateTime]::UtcNow.ToString('o'); client = $env:COMPUTERNAME }
+    submittedAt = [DateTime]::UtcNow.ToString('o'); client = $env:COMPUTERNAME; deltaDigest = $deltaDigest }
+  if ($expectTree -match '^[0-9a-f]{40}([0-9a-f]{24})?$') { $spec.expectTree = $expectTree } else { Out-Line '[agentq-cloud] expectTree not computed - the runner verifies the sha and the delta digest only' }
   $sf = Join-Path $tmp 'spec.json'; [IO.File]::WriteAllText($sf, ($spec | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
   # Rolling-24h budget guard: refuse to submit once the window is at the cap. Nothing the workspace would
   # ACT on has landed yet (the queue entry below is the acceptance point), so exit 4 = nothing submitted.
@@ -988,7 +1061,7 @@ try {
   Remove-Item -LiteralPath $DownFile -ErrorAction SilentlyContinue
   $queuedAt = [DateTime]::UtcNow
   $submitSec = [math]::Round(([DateTime]::UtcNow - $t0).TotalSeconds, 1)
-  Write-Journal @{ event = 'cloud-queued'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; command = $cmd; sha = $head; submitSec = $submitSec }
+  Write-Journal @{ event = 'cloud-queued'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; command = $cmd; sha = $head; submitSec = $submitSec; specV = 2; deltaDigest = $deltaDigest; expectTree = $expectTree }
   Out-Line "[agentq-cloud] queued $id on $Vm ($Project/$Zone) in ${submitSec}s: $cmd"
 
   # ---- elastic lanes (2026-12-17): keep capacity >= demand, WITHOUT blocking this caller ------------
@@ -1150,22 +1223,35 @@ try {
   $claimRef = if ($claimedAt) { $claimedAt } else { $end }
   $waitSec = [math]::Round(($claimRef - $queuedAt).TotalSeconds, 1)
   $resumeSec = if ($resumeAt -and $runningAt) { [math]::Round(($runningAt - $resumeAt).TotalSeconds, 1) } else { $null }
-  $ev = if ([int]$result.exit -eq 0) { 'cloud-done' } else { 'cloud-fail' }
+  # ATTRIBUTION (spec v2): only a result that IS this submission's may decide the run. A stale or foreign
+  # result.json - another id, another sha, another delta - is journalled and the run counts as FAILED (65,
+  # not its exit: that exit belongs to some other work). The runner's own refusal reason is carried along.
+  $att = Test-CloudResultAttribution -Result $result -JobId $id -Sha $head -DeltaDigest $deltaDigest
+  $rf = { param($n) $p = $result.PSObject.Properties[$n]; if ($p -and $null -ne $p.Value) { "$($p.Value)" } else { '' } }
+  $runnerReason = & $rf 'reason'
+  $exitCode = if ($att.ok) { [int]$result.exit } else { 65 }
+  if (-not $att.ok) {
+    Out-Line "[agentq-cloud] REJECTED the result of ${id}: $($att.why)"
+    Write-Journal @{ event = 'cloud-stale-result'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; sha = $head; deltaDigest = $deltaDigest
+      resultId = (& $rf 'id'); resultSha = (& $rf 'sha'); resultDeltaDigest = (& $rf 'deltaDigest'); resultExit = (& $rf 'exit'); runnerReason = $runnerReason; reason = $att.why }
+  } elseif ($att.attribution -eq 'unattributed') { Out-Line "[agentq-cloud] $($att.why)" }
+  $ev = if ($exitCode -eq 0) { 'cloud-done' } else { 'cloud-fail' }
   $j = @{ event = $ev; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; command = $cmd
-    exit = [int]$result.exit; waitSec = $waitSec; submitSec = $submitSec; holdSec = [double]$result.durSec; durSec = [math]::Round(($end - $t0).TotalSeconds, 1)
-    phases = $(if ($result.PSObject.Properties['phases']) { $result.phases } else { @{} }); host = $(if ($result.PSObject.Properties['host']) { $result.host } else { '' }); resumeFrom = $resumeFrom }
+    exit = $exitCode; waitSec = $waitSec; submitSec = $submitSec; holdSec = [double]$result.durSec; durSec = [math]::Round(($end - $t0).TotalSeconds, 1)
+    phases = $(if ($result.PSObject.Properties['phases']) { $result.phases } else { @{} }); host = $(if ($result.PSObject.Properties['host']) { $result.host } else { '' }); resumeFrom = $resumeFrom
+    attribution = $att.attribution; tree = (& $rf 'tree') }
   if ($null -ne $resumeSec) { $j.resumeSec = $resumeSec }
   # A failing run must NAME WHY (see Get-CloudFailReason): this path used to write no reason at all, which
   # is where 1007 of the 1062 empty `cloud-fail` rows came from.
-  if ($ev -eq 'cloud-fail') { $j.reason = Get-CloudFailReason -Exit ([int]$result.exit) -Phases $result.phases }
+  if ($ev -eq 'cloud-fail') { $j.reason = Get-CloudFailReason -Exit $exitCode -Phases $result.phases -Refusal $(if (-not $att.ok) { "the result was not this submission's: $($att.why)" } elseif ($runnerReason) { "the runner refused the job: $runnerReason" } else { '' }) }
   Write-Journal $j
   $ph = $result.PSObject.Properties['phases']; $ph = if ($ph) { $ph.Value } else { $null }
   $P = { param($n) if ($ph -and $ph.PSObject.Properties[$n]) { $ph.$n } else { '-' } }
-  Out-Line ("[agentq-cloud] {0} exit={1} total {2:N1}s (upload {3:N1}s, queue->claim {4:N1}s{5}, remote {6:N1}s: sync {7} install {8} run {9})" -f $id, $result.exit, ($end - $t0).TotalSeconds, $submitSec, $waitSec, $(if ($null -ne $resumeSec) { ", resume ${resumeSec}s" } else { '' }), $result.durSec, (& $P 'sync'), (& $P 'install'), (& $P 'run'))
+  Out-Line ("[agentq-cloud] {0} exit={1} total {2:N1}s (upload {3:N1}s, queue->claim {4:N1}s{5}, remote {6:N1}s: sync {7} install {8} run {9})" -f $id, $exitCode, ($end - $t0).TotalSeconds, $submitSec, $waitSec, $(if ($null -ne $resumeSec) { ", resume ${resumeSec}s" } else { '' }), $result.durSec, (& $P 'sync'), (& $P 'install'), (& $P 'run'))
   # Versioned evidence, in the target repo. Never fatal: a repo that cannot take it must not turn a green
   # run red, and the journal row is skipped (loudly) rather than the file being invented.
   try {
-    $ev = Save-CloudEvidence -RepoDir $top -JobId $id -Log $logTxt -ExitCode ([int]$result.exit) -TotalSec (($end - $t0).TotalSeconds) -Purpose $Purpose -Lane $Lane -Region "$Vm, $Project $Zone" -Command $cmd
+    $ev = Save-CloudEvidence -RepoDir $top -JobId $id -Log $logTxt -ExitCode $exitCode -TotalSec (($end - $t0).TotalSeconds) -Purpose $Purpose -Lane $Lane -Region "$Vm, $Project $Zone" -Command $cmd
     Out-Line ("[agentq-cloud] evidence {0} ({1} bytes) -> {2}" -f $ev.logRelative, $ev.logBytes, $(if ($ev.journalAdded) { "$($ev.journalPath) (row appended)" } else { $ev.journalSkipped }))
     if ($ev.runsIgnored) { Out-Line "[agentq-cloud] $($ev.logRelative) is gitignored - the log stays local (no .gitignore edit made)" }
   } catch { [Console]::Error.WriteLine("agentq-cloud: evidence not written ($($_.Exception.Message))") }
@@ -1176,8 +1262,9 @@ try {
   # BOUNDED BY CONSTRUCTION: the retry passes -FullBundle, and a -FullBundle run never enters this branch
   # (Test-StaleBundleBase refuses on AlreadyFull), so at most ONE extra job is ever added, and only for the
   # failure this exists to fix. The failed attempt keeps its own journal row and its own evidence row: it
-  # really ran, and hiding it would be the kind of silence that costs a later reader an hour.
-  if (Test-StaleBundleBase -ExitCode ([int]$result.exit) -Log $logTxt -HadThinBundle ([bool]($hasBundle -and $base)) -AlreadyFull $FullBundle) {
+  # really ran, and hiding it would be the kind of silence that costs a later reader an hour. A result that
+  # is not this submission's proves nothing about our bundle, so it never triggers the retry.
+  if ($att.ok -and (Test-StaleBundleBase -ExitCode ([int]$result.exit) -Log $logTxt -HadThinBundle ([bool]($hasBundle -and $base)) -AlreadyFull $FullBundle)) {
     Out-Line ("[agentq-cloud] the workspace advertised $($base.Substring(0,9)) but could not apply the thin bundle - re-submitting ONCE with a full bundle")
     Write-Journal @{ event = 'cloud-fullbundle-retry'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; sha = $head; droppedBase = $base; retrySec = [math]::Round(([DateTime]::UtcNow - $t0).TotalSeconds, 1); reason = 'the workspace advertised a bundle base it could not apply; retrying with a full bundle' }
     # Repair the cache first, best effort, so the NEXT client of this repo does not pay the same failed job.
@@ -1186,7 +1273,7 @@ try {
     & pwsh -NoProfile -File $PSCommandPath @argv '-FullBundle' '--' @Rest
     exit $LASTEXITCODE
   }
-  exit ([int]$result.exit)
+  exit $exitCode
 } catch {
   $ErrorActionPreference = $prevEap
   $reason = "$($_.Exception.Message)".Substring(0, [math]::Min(300, "$($_.Exception.Message)".Length))
@@ -1208,7 +1295,8 @@ try {
       # A CLIENT-side transport stall never reached the workspace, so the workspace is healthy and must
       # not be marked down - that would send the next run of this repo local for no reason (measured
       # 2026-12-17: the socket hung locally while ws-codai-2 was answering nothing because nothing asked).
-      $dm = if ($reason -match '^http stalled \d+s') { 0 }
+      # The same holds for a HEAD that moved under the submit (spec v2): a local race, not the workspace.
+      $dm = if ($reason -match '^http stalled \d+s' -or $reason -match '^HEAD moved from ') { 0 }
         elseif ($reason -match '-> 404|was not found') { [math]::Max($DownMin, 120) }
         else { $DownMin }
       if ($dm -gt 0) {
