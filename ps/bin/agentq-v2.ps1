@@ -981,7 +981,7 @@ function Prepare-Slot([string]$main, [string]$path, [string]$repoName) {
 
 # Bring a slot to a fresh state at $ref (+ optional branch). The caller holds the lease and has
 # already backed up anything unique, so discarding inside THIS slot is safe by construction.
-function Initialize-Slot([string]$main, [string]$path, [string]$ref, [string]$branch, [bool]$copyEnv) {
+function Initialize-Slot([string]$main, [string]$path, [string]$ref, [string]$branch, [bool]$copyEnv, [switch]$Preserve, [string]$BackupRef = '') {
   # Registration is decided with ZERO git spawns: a linked worktree's `.git` is a FILE holding
   # `gitdir: <common>/worktrees/<name>`, and that admin directory existing IS what `worktree list
   # --porcelain` reports for a live worktree. The old `worktree prune` + O(n) `worktree list` cost TWO
@@ -1032,12 +1032,40 @@ function Initialize-Slot([string]$main, [string]$path, [string]$ref, [string]$br
     } else {
       foreach ($op in 'merge', 'cherry-pick', 'rebase') { & git -C $path $op --abort 2>$null | Out-Null }
     }
-    # `reset --hard` + `checkout --detach` + `reset --hard $ref` was three git spawns doing what ONE forced
-    # checkout does (discard local changes, then move HEAD). Measured 2026-11-27: ~450 ms per lease.
-    & git -C $path checkout -q -f --detach $ref 2>$null
-    if ($LASTEXITCODE) { Clear-StaleIndexLock $path; & git -C $path checkout -q -f --detach $ref 2>$null }
-    if ($LASTEXITCODE) { $why = @(& git -C $path checkout -q --detach $ref 2>&1 | ForEach-Object { "$_" }) -join ' | '; throw "slot ${path}: checkout $ref failed ($why)" }
-    & git -C $path clean -fdq 2>$null   # not -x: keeps node_modules and build caches (the point of reuse)
+    # A RE-LEASE MUST NOT EAT THE OCCUPANT'S UNCOMMITTED WORK (2026-12-16). `checkout -f` discards local
+    # changes and `clean -fd` removes untracked files, so on a slot that is ALREADY where the lease points
+    # they cost the tree its edits without moving HEAD at all. A chat that re-leases its own slot then finds
+    # a CLEAN tree at the OLD commit and reads that as "a step reverted the tracked files" - which is what a
+    # fleet-wide "the manifest was reverted to 261" report actually was: origin/main kept all 267 domains,
+    # only the slot's working tree had lost the uncommitted 6 written by w4.mjs. With -Preserve the
+    # destructive pair is skipped whenever it could not move HEAD AND keep the work: HEAD is already the
+    # lease base, or the slot is already ON the requested branch (its own topic slot). That is also the FAST
+    # path - 0 git spawns instead of 2 on the reuse/return hot path.
+    # Only the chat-facing New-Lease path passes -Preserve. The pre-gate / deploy / release callers keep the
+    # hard reset on purpose: their slot is a dedicated ROLE that must contain exactly the leased commit, and
+    # it is never a chat's working tree.
+    $target = "$(& git -C $path rev-parse --verify -q "${ref}^{commit}" 2>$null)".Trim()
+    $head = Get-SlotHead $path
+    $curBranch = "$(& git -C $path symbolic-ref --quiet --short HEAD 2>$null)".Trim()
+    $keepTree = [bool]($Preserve -and (($target -and $head -and $target -eq $head) -or ($branch -and $curBranch -eq $branch)))
+    if ($keepTree) {
+      if ((-not (Test-GitCleanTracked $path)) -or @(Get-UntrackedPaths $path).Count) {
+        # The ref is followed by a SPACE on purpose: a bare `refs/backup/...` inside `(...)` is captured by a
+        # caller's `\S+` up to the closing paren (measured: the recover suite's ref capture came back as
+        # `.../20261216-211201-e234).` and eight of its checks failed on a note that was only informational).
+        $script:SlotKept = "slot ${path}: LEFT AS IT IS - HEAD is already $(Short $head 12)$(if ($branch) { " on $branch" }) and the tree holds uncommitted work, so nothing was reset$(if ($BackupRef) { ". The copy made before this lease is at $BackupRef - list it with 'agentq recover'" })."
+      }
+    } else {
+      if ($Preserve -and ((-not (Test-GitCleanTracked $path)) -or @(Get-UntrackedPaths $path).Count)) {
+        [Console]::Error.WriteLine("agentq: slot ${path} has uncommitted work and its HEAD must move to $(Short $target 12): it is discarded from the tree$(if ($BackupRef) { " after being backed up to $BackupRef" }) - that backup is the only copy, list it with 'agentq recover'.")
+      }
+      # `reset --hard` + `checkout --detach` + `reset --hard $ref` was three git spawns doing what ONE forced
+      # checkout does (discard local changes, then move HEAD). Measured 2026-11-27: ~450 ms per lease.
+      & git -C $path checkout -q -f --detach $ref 2>$null
+      if ($LASTEXITCODE) { Clear-StaleIndexLock $path; & git -C $path checkout -q -f --detach $ref 2>$null }
+      if ($LASTEXITCODE) { $why = @(& git -C $path checkout -q --detach $ref 2>&1 | ForEach-Object { "$_" }) -join ' | '; throw "slot ${path}: checkout $ref failed ($why)" }
+      & git -C $path clean -fdq 2>$null   # not -x: keeps node_modules and build caches (the point of reuse)
+    }
   }
   if ($branch) {
     if ((& git -C $path rev-parse --verify -q "refs/heads/$branch" 2>$null)) { & git -C $path checkout -q $branch 2>$null }
@@ -1378,6 +1406,21 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
             $cur = $null
           }
         }
+        # 2026-12-16: a RE-LEASE of a slot MY OWN session (or my own chat) already holds is not a contender for a
+        # free slot - it is the same owner asking for the same slot again, which is how a chat renews its worktree
+        # and what `-Preserve` exists for. Falling through to the `continue` below sent it into the WAIT loop, so
+        # the OWNER of a slot could be told "waiting for a free task slot in <repo>" for a slot it already had and
+        # wait the full bound for it (MEASURED in `test-slot-takeover-chat` G0 inside a real land gate: 5 min of
+        # waiting for its own worktree, and G1-G3 then failed with that message instead of a verdict on the tree).
+        # Only the OWNER is bypassed: a foreign lease still falls through to the normal allocation rules.
+        # ONLY when the caller NAMED this slot ($Slot -eq $s). A caller that named no slot is asking for "a free
+        # one", and reusing a slot it already holds would hand the same slot to every request: measured in the
+        # `slot budget` suite (A1/A2/C1/C2 red, every lease answered scratch-1) the moment this bypass was not
+        # narrowed - the fixture's five scratch leases all came back as the FIRST slot the session already held.
+        if ($cur -and $Slot -and $Slot -eq $s -and ((Test-LeaseOurs $cur) -or (Test-LeaseChatMine $cur))) {
+          $script:TakeoverChats = @()   # the same owner keeps its tree: this is not a takeover
+          $cur = $null
+        }
         if ($cur) { continue }
         if ($role -eq 'task') {
           $taskN = Get-TaskLeaseCount
@@ -1537,13 +1580,33 @@ function Invoke-Claim {
 
 function Update-LeaseOrigin([string]$main, [string]$repoName) {
   if ($env:AGENTQ_NO_FETCH -eq '1') { return }
-  Invoke-GitNet @('-C', $main, 'fetch', '-q', '--prune', 'origin') -TimeoutSec 30 | Out-Null
+  # NOT a hardcoded 30 s. This call was the ONLY network git verb in the file that did not inherit the
+  # fleet's declared bound (`gitNetTimeoutSec`, 600 s in the live config; 180 s is Invoke-GitNet's own
+  # fallback) - 20x tighter than what the config promises - and its failure is FATAL: the throw below
+  # refuses the slot outright, so an agent that cannot fetch cannot work at all, not even from cached refs.
+  # Measured 2026-12-16: six `lease-fetch-failed` rows with rc 124 (the timeout) in ~15 min across three
+  # repositories (frontiers-index x3, codai x2, agentq x1); frontiers-index's .git is 857 MB and a
+  # `fetch --prune origin` that must actually transfer objects blows 30 s under load (the same fetch took
+  # 5 s when there was nothing to transfer). `-TimeoutSec 0` here means "use Get-GitNetTimeoutSec", which
+  # is what every other caller already gets by omitting the parameter.
+  # 2026-12-16, second half of the same lesson: the FATAL part was the real defect, and the bound goes back to
+  # a LEASE-sized one. `gitNetTimeoutSec` (600 s live) is declared for a deploy/salvage whose transfer IS the
+  # work; inside a lease the fetch is an optimisation - freshness of the base - and a lease that waits 10 min
+  # and then REFUSES the slot is the worst of both. MEASURED 2026-12-16: `lease chat` (an isolated fixture!)
+  # sat >20 min inside `agentq lease -Slot task-1 ... -Json` until the gate's 25-min cap killed the run, and an
+  # agent whose fetch merely timed out could not take a slot at all - six `lease-fetch-failed` rc-124 rows in
+  # ~15 min across three repos. So: a shorter bound, and a failure that WARNS and continues on cached refs.
+  # A ref that is genuinely absent still fails loudly at the checkout, with git's own message; what must never
+  # happen again is a lease that cannot be taken because the network was slow.
+  $leaseFetchSec = 60
+  try { $v = [int]($env:AGENTQ_LEASE_FETCH_SEC); if ($v -gt 0) { $leaseFetchSec = $v } } catch { }
+  Invoke-GitNet @('-C', $main, 'fetch', '-q', '--prune', 'origin') -TimeoutSec $leaseFetchSec | Out-Null
   $fetchCode = $LASTEXITCODE
   if ($fetchCode) {
     $remotes = @(& git -C $main remote)
     if ($LASTEXITCODE -eq 0 -and $remotes -notcontains 'origin') { return }
-    Write-Journal @{ event = 'lease-fetch-failed'; resource = "slot:$repoName"; rc = $fetchCode; repo = $repoName }
-    throw "agentq lease: git fetch origin failed (exit $fetchCode) for $repoName. Cached refs cannot be used for a fresh checkout."
+    Write-Journal @{ event = 'lease-fetch-failed'; resource = "slot:$repoName"; rc = $fetchCode; repo = $repoName; nonFatal = $true; bound = $leaseFetchSec }
+    [Console]::Error.WriteLine("agentq: git fetch origin failed (exit $fetchCode) for $repoName within ${leaseFetchSec}s - the lease continues on CACHED refs; a ref that is really missing fails at the checkout.")
   }
 }
 
@@ -1558,6 +1621,7 @@ function Get-LeaseBaseRef([string]$main) {
 
 function Invoke-Lease {
   $script:TakeoverNote = ''
+  $script:SlotKept = ''
   $script:ReuseMine = $null
   $repo = Get-RepoInfo $RepoArg
   Assert-ExpectedRepo $repo
@@ -1747,6 +1811,7 @@ function Invoke-Lease {
     # (refs/backup/wt/codai/task-3/20261120-215948-8a2e) but nobody was told, so the holder concluded it was
     # lost and rebuilt it. Now the takeover is printed, journalled, notified, and `agentq recover` can list
     # and restore it. The backup still aborts the lease when it cannot be proven (fail closed).
+    $prevRef = ''
     if (Test-Path -LiteralPath $l.path) {
       $prevRef = Backup-Slot $l.path $repo.Name $l.slot "pre-reset for new lease $($l.leaseId)" -CommitsOnly:($l.role -eq 'release')
       # Nothing unique left in the dir (the reclaim/expire that preceded us already saved it) is NOT
@@ -1758,7 +1823,14 @@ function Invoke-Lease {
       }
       if ($prevRef) { Publish-SlotTakeover $repo.Name $l.slot $prevRef $l.leaseId $l.path @(P $l 'prevChats' @()) }
     }
-    Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY)
+    # -Preserve: a slot that is already at $baseTip - or already on its own $Branch - is handed back
+    # untouched instead of being reset away (2026-12-16, see Initialize-Slot). Granted ONLY for a tree that
+    # is the CALLER's OWN work (`Test-LeaseOurs` / the chat hand-back): a FOREIGN takeover must still get a
+    # clean tree, because `Backup-Slot` above has already saved the previous holder's work and left its
+    # half-finished edits in place would only confuse the new occupant.
+    $mineTree = (Test-LeaseOurs $l) -or (Test-LeaseChatMine $l)
+    Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY) -Preserve:$mineTree -BackupRef $prevRef
+    if ($script:SlotKept -and -not $Json) { Write-Output $script:SlotKept }
     $slotTip = if ($Branch) { "$(& git -C $l.path rev-parse --verify HEAD)".Trim() } else { $baseTip }
     if ($Branch -and $slotTip -and $slotTip -ne $baseTip) {
       & git -C $l.path merge-base --is-ancestor $slotTip $baseTip 2>$null
@@ -1777,7 +1849,7 @@ function Invoke-Lease {
     throw
   }
   # An existing topic can have commits of its own. Report its actual checkout.
-  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip }
+  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip; keptTree = [bool]$script:SlotKept }
   if ($slotTip -ne $baseTip) {
     & git -C $l.path merge-base --is-ancestor $baseTip $slotTip 2>$null
     if ($LASTEXITCODE) { [Console]::Error.WriteLine("agentq: branch '$Branch' does not contain $refToUse @ $(Short $baseTip 12). Reconcile in this slot before editing or publishing.") }
@@ -1823,7 +1895,18 @@ function Invoke-Unlease {
     [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)') and its chat was active $($f.idle) min ago (chat $who). That is the loss the SLO counts as slotsLostLiveChat: the holder's context is still alive while the slot is reset under it. Coordinate with it (agentq status -All, hub /ops/agentq) or wait; if the holder is genuinely gone and only the chat file is stale-fresh, re-run with -Force -Reason '<why>' (journalled, and the holder is notified).")
     exit 3
   }
+  # A LIVE OWNER PROCESS OUTRANKS -Force (2026-12-16). The chat clock above is a PROXY and it ages to
+  # nothing while a long command runs, so "-Force" used to end a lease whose session was still working -
+  # that is how a force-release handed a slot (uncommitted work included) to the next lease, and its owner
+  # then read the reset tree as "a step reverted my files". The owner's PROCESS liveness is the fact the
+  # scheduled dead-lease reaper already requires before it releases, so -Force keeps exactly that power and
+  # a deliberate steal needs the second key: -ForceLive. Both are journalled.
+  if ($foreign -and $Force -and -not $ForceLive -and (P $l 'alive' $true)) {
+    [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)', pid $(P $l 'pid' ''), idle $($l.idleMin)m) and that owner PROCESS is STILL ALIVE. -Force is for a holder that is GONE (pid + start time); a live one is ended from its own session, or by waiting (it is released the moment that session unleases). Stealing it deliberately - the slot is reset and the holder loses its context - needs -ForceLive -Reason '<why>'.")
+    exit 3
+  }
   $why = if ($Reason) { $Reason } else { 'released by holder' }
+  if ($foreign -and $ForceLive -and (P $l 'alive' $true)) { Write-Journal @{ event = 'lease-forcelive'; resource = "slot:$repoName/$Slot"; ticket = $l.leaseId; holderSession = (P $l 'session'); pid = (P $l 'pid'); reason = $why } }
   try { $ref = Backup-Slot (P $l 'path') $repoName $Slot $why -CommitsOnly:((P $l 'role') -eq 'release') }
   catch { [Console]::Error.WriteLine("agentq: NOT released - backup failed: $($_.Exception.Message)"); exit 3 }
   Remove-LeaseRecord $l $(if ($foreign) { 'lease-break' } else { 'unlease' }) $why $ref
@@ -2665,6 +2748,67 @@ function Test-GateSlow([double]$sec) {
   $limit = Get-GateSlowSec
   [bool]($limit -gt 0 -and $sec -gt $limit)
 }
+# The surfaces the repo's LAND RESOLVER/FINALIZER REGENERATES, where a merge conflict is not a conflict:
+# the land rewrites the file anyway, so refusing before the queue sends the topic away from the very code
+# that would have fixed it. Built-ins: CHANGELOG.md, package.json (the version bump) and changes/** (the
+# fragments the assembler consumes). A repo whose resolver regenerates MORE must DECLARE it - agentq cannot
+# know a repo's generated surfaces, and a wrong guess either refuses a land the resolver would have fixed
+# or skips a real conflict. In bin/agentq-config.json (a plain path is exact; `*` inside one entry is a
+# wildcard, e.g. "docs/generated/*.md"):
+#   "landResolverPaths": { "frontiers-index": ["research/problems.jsonl", "research/atlas.html"] }
+# MEASURED cost of NOT declaring them (2026-12-16): frontiers-index refused EVERY concurrent land at the
+# precheck - LAND_EXIT=5 with only the gate banner, journal `land-precheck-conflict`, paths
+# research/atlas.html + research/problems.jsonl - and never reached scripts/land-resolve.ps1, whose own
+# header names those two files as the surfaces it folds and re-renders (`$surfaces = @(...)`). Proof it was
+# the precheck and not the content: with AGENTQ_LAND_NO_PRECHECK=1 the SAME branch landed exit 0 first try.
+function Get-LandResolverPatterns([string]$repoName) {
+  $pats = @('(^|/)CHANGELOG\.md$', '(^|/)package\.json$', '^changes/')
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landResolverPaths')) { $c['landResolverPaths'] } else { $null }
+  if ($m -is [Collections.IDictionary] -and $repoName -and $m.Contains("$repoName")) {
+    foreach ($g in @($m["$repoName"])) {
+      $s = "$g".Trim()
+      if (-not $s) { continue }
+      # exact by default; `*` in the entry is the only wildcard, so a declaration cannot accidentally
+      # match by substring (a bare regex from config would be a foot-gun: one bad entry skips every path)
+      $rx = ([regex]::Escape($s)) -replace '\\\*', '.*'
+      $pats += "(^|/)$rx$"
+    }
+  }
+  @($pats)
+}
+function Test-LandResolverPath([string]$path, [string[]]$Patterns) {
+  if (-not $path) { return $false }
+  # `Where-Object { $_ }`: a null/empty entry must not become a pattern - `-match $null` is a silent
+  # no-match (or worse, matches everything on some hosts), and one bad entry would decide every path
+  foreach ($rx in @($Patterns | Where-Object { $_ })) { if ("$path" -match $rx) { return $true } }
+  $false
+}
+# The TREE the PRE-GATE already gated for a branch, or ''. `Invoke-LandPregate` records `land-pregate-ok`
+# with branch + tree, and the in-queue gate is narrowed against exactly that tree: the only inputs NEW
+# since the pre-gate are the ones a diff against it shows, so every other suite's verdict must still hold
+# and need not be paid for a second time (2026-12-16; measured: a topic touching the agentq engine selects
+# 60 of 70 suites, so the second run was ~74 min and the land ~2 h). Read straight from the journal - the
+# ONE durable record of the pre-gate - and the LAST match wins, because the log is append-only.
+function Get-PregateTree([string]$repoName, [string]$branch) {
+  if (-not $repoName -or -not $branch) { return '' }
+  $tree = ''
+  try {
+    $f = Join-Path $Root 'journal.jsonl'
+    if (-not [IO.File]::Exists($f)) { return '' }
+    $needle = '"branch":"' + $branch + '"'
+    foreach ($ln in [IO.File]::ReadLines($f)) {
+      if ($ln.IndexOf('"land-pregate-ok"', [StringComparison]::Ordinal) -lt 0) { continue }
+      if ($ln.IndexOf($needle, [StringComparison]::Ordinal) -lt 0) { continue }
+      # the journal carries the repo on the same line; a same-named BRANCH in another repo must not match
+      if ($ln.IndexOf('"repo":"' + $repoName + '"', [StringComparison]::Ordinal) -lt 0) { continue }
+      try { $j = $ln | ConvertFrom-Json -AsHashtable } catch { continue }
+      $t = "$(P $j 'tree' '')"
+      if ($t) { $tree = $t }
+    }
+  } catch { return '' }
+  $tree
+}
 function Test-GreenTree([string]$repoName, [string]$tree, [string]$gate) {
   if (-not $tree -or -not $gate -or $env:AGENTQ_NO_GREEN -eq '1') { return $null }
   try {
@@ -2761,6 +2905,28 @@ function Test-ProgressEvent([string]$e) {
     'land-gate-skipped-green', 'land-install', 'land-install-ok',
     'land-oversized', 'flake', 'post-land', 'start', 'done', 'conflict')
 }
+# A RUNNING GATE IS PROGRESS (2026-12-16). `Invoke-GateRun` journals `land-gate-progress` with an `until`
+# stamp when it starts a gate, because a gate writes its suite lines to the slot's build log and NOTHING to
+# the journal while it works - so a legitimate 45 min gate on land:<repo> looked EXACTLY like a wedged
+# holder to the stall reaper, and the reaper KILLED it: measured live, "held 45.6 min with no step event on
+# land:agentq for 30 min and a process tree idle for 2 consecutive samples", the land's process tree died
+# with the ticket and the topic never landed (a guard killing the very work it exists to protect).
+# Why the CPU check cannot save it: a gate is heavily I/O bound (git, pnpm, node), so a 12 s CPU sample can
+# legitimately read ~0 while the gate makes progress.
+# The declaration is TIME-BOUNDED, so a crashed or wedged gate cannot hide behind it for ever, and the
+# stale/futile branches of the reaper are untouched: this suppresses only the "no step event" reading.
+function Test-GateDeclaredActive([string]$repoName, [string]$res) {
+  if (-not $res) { return $false }
+  try {
+    foreach ($ln in @(Read-Journal 0 (Now).AddHours(-6) $repoName)) {
+      if ("$(JProp $ln 'event')" -ne 'land-gate-progress') { continue }
+      if ("$(JProp $ln 'resource')" -ne $res) { continue }
+      $u = ParseUtc "$(JProp $ln 'until' '')"
+      if ($u -and $u -gt (Now)) { return $true }
+    }
+  } catch { return $false }
+  $false
+}
 # CPU seconds burned by the WHOLE process tree rooted at $RootPid over $Sec seconds. A working tree runs
 # gates/turbo/git and burns CPU; a wedged one is parked on a wait. Returns -1 when it cannot be measured,
 # and the caller then does NOT reap (fail closed).
@@ -2848,6 +3014,10 @@ function Get-StalledHolderReason([object]$h, [string]$Res, [double]$StallMin) {
   $prog = @(Read-Journal 0 $cut $hnRepo | Where-Object { "$(JProp $_ 'resource')" -eq $Res -and (Test-ProgressEvent "$(JProp $_ 'event')") })
   if (-not (Get-Variable -Name StallStreak -Scope Script -ErrorAction SilentlyContinue)) { $script:StallStreak = @{} }
   if ($prog.Count) { $script:StallStreak["$($h.id)"] = 0; return '' }
+  # ...and a gate that DECLARED itself in flight (bounded, see Test-GateDeclaredActive) is not a wedged
+  # holder either. Checked BEFORE the CPU sample on purpose: a gate is I/O bound, so a quiet 12 s sample
+  # says nothing, and the declared window is what bounds the exemption.
+  if (Test-GateDeclaredActive $hnRepo $Res) { $script:StallStreak["$($h.id)"] = 0; return '' }
   # One CPU sample per minute at most: callers poll often and the tree walk is not cheap.
   if (-not (Get-Variable -Name StallProbeAt -Scope Script -ErrorAction SilentlyContinue)) { $script:StallProbeAt = [datetime]::MinValue }
   if (((Now) - $script:StallProbeAt).TotalSeconds -lt 60) { return '' }
@@ -3017,6 +3187,16 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue
   $viaVerify = [bool]($repoName -and (Test-Path $agentqExe))
   if ($viaVerify) { $env:AGENTQ_HELD = (@($prevHeld, "build:$repoName") | Where-Object { $_ }) -join ',' }
+  # DECLARE THE GATE IN FLIGHT, bounded (2026-12-16). A gate journals nothing while it works (its suite
+  # lines go to the slot's build log), and agentq's own gate legitimately runs 22-26 min (measured; a
+  # full-list run over 45), so the stall reaper read a healthy land as WEDGED and killed it mid-gate - its
+  # tree died with the ticket and the topic never landed. `gateDeclareMin` (default 45) bounds the
+  # exemption, and each gate phase re-declares (pre-gate and the in-queue gate are separate calls), so a
+  # crashed gate cannot hide behind a stale declaration for ever.
+  if ($repoName) {
+    $dm = [double](P (Get-Config) 'gateDeclareMin' 45)
+    Write-Journal @{ event = 'land-gate-progress'; resource = "land:$repoName"; until = (Iso ((Now).AddMinutes($dm))); declareMin = $dm; gate = "$Gate"; holderPid = $PID }
+  }
   try {
     if ($viaVerify) {
       # `-Purpose` goes to BOTH: agentq uses it for the queue ticket, run-build for the log file name
@@ -3080,6 +3260,17 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
   if ($infraCodes.ContainsKey($ExitCode)) { return @{ kind = 'infra'; why = "exit $ExitCode - $($infraCodes[$ExitCode])" } }
+  # MEASURED 2026-12-16: the platform gate RAN, executed its members and reported a real failure -
+  # `gate-run: FAILED` / `✗ gate:land: FAILED in the platform gate` - and the verdict still came back
+  # `kind: infra` ("the runner could not start the command"), because a 1 MB gate log mentions the phrase
+  # "no such file or directory" somewhere inside the output of the members themselves. That is the
+  # expensive direction the note below warns about: an infra verdict tells the agent its TOPIC is fine and
+  # the machine is at fault, so it re-lands instead of fixing the red member. A positive marker that the
+  # gate itself produced a content verdict therefore WINS over any coincidental substring: the machinery
+  # demonstrably worked, so whatever failed is content. Kept narrow (the platform runner's own lines).
+  if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate')) {
+    return @{ kind = 'red'; why = 'the platform gate ran and reported FAILED (a member is red; no member name was parsed)' }
+  }
   # No member was named: a signature in the log can still tell the two apart (an exit 1 whose gate log says
   # "Cannot find module" is not the topic's defect). The patterns are deliberately SPECIFIC: a bare `ENOENT`
   # or a `timeout`-looking word appears in too many healthy logs, and a pattern that over-matches turns a
@@ -3088,7 +3279,11 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
     @{ re = '(?i)cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND'; why = 'a required file or module is missing (an install that did not happen)' }
     @{ re = '(?i)is not recognized as a name of a cmdlet|is not recognized as an internal|command not found'; why = 'the runner could not execute the command (wrong platform or missing host)' }
     @{ re = '(?i)\btimed out\b|\bSTALLED\b'; why = 'the gate or its queue timed out' }
-    @{ re = '(?i)no such file or directory|bad interpreter'; why = 'the runner could not start the command' }
+    # NARROWED 2026-12-16: the bare phrase `no such file or directory` matched ANY member's output (a gate
+    # that legitimately probes a missing file, a checker naming the path it wants), so it reclassified real
+    # content failures as infra - measured on the codai platform gate. Only the SHELL-level forms mean "the
+    # runner could not start the command", and each is anchored to the interpreter/exec failure itself.
+    @{ re = '(?i)bad interpreter|"/usr/bin/env:" .*no such file or directory|(?m)^[^\r\n]{0,200}:\s*not found\s*$|cannot execute binary file|Exec format error'; why = 'the runner could not start the command' }
     @{ re = '(?i)out of memory|cannot allocate memory|\bOOM\b'; why = 'the runner ran out of memory' }
     @{ re = '(?i)authentication failed|could not read from remote|not on the remote|non-fast-forward'; why = 'a git network step failed' }
   )
@@ -3623,10 +3818,10 @@ function Start-PostLand([string]$repoName, [string]$main, [string]$branch, [stri
 # file lands in both the unmerged and the marker list), WHY a queued branch re-conflicts (the merge is
 # computed when the ticket reaches the head of the queue, not when it was queued), and the exact fix.
 # Advice that cannot be followed while a long queue wait is still ahead is not actionable.
-function Write-LandConflictNote([hashtable]$bad, [string]$branch, [string]$onto, [string]$note) {
+function Write-LandConflictNote([hashtable]$bad, [string]$branch, [string]$onto, [string]$note, [string]$RepoName = '') {
   $paths = @(@($bad.paths) | Where-Object { $_ } | Select-Object -Unique)
   $slot = if ($script:LandSrcSlot) { "$($script:LandSrcSlot)" } else { '<your task slot>' }
-  $resName = if ($repo) { "$($repo.Name)" } else { '<repo>' }
+  $resName = if ($RepoName) { $RepoName } else { '<repo>' }
   $q = [char]34
   [Console]::Error.WriteLine("land: CONFLICT picking $(Short $bad.sha) onto origin/${onto}: $($paths -join ', '). Nothing pushed.")
   [Console]::Error.WriteLine("  The merge is computed at ACQUIRE time (when this land reaches the head of land:${resName}), not when it was queued, so a branch that waited behind a long queue can conflict with an origin/$onto that moved underneath it - rebasing before you queued is not enough.$note")
@@ -3771,7 +3966,7 @@ function Invoke-LandSet([object[]]$set) {
         $active = @($active | Where-Object { $_.branch -ne $tp.branch })
         if ($tp.own -or $set.Count -eq 1) {
           Write-Journal @{ event = 'land-conflict'; resource = $res; sha = $bad.sha; paths = @($bad.paths); reason = "conflict picking $(Short $bad.sha) onto origin/$Onto"; repo = $repo.Name }
-          Write-LandConflictNote $bad $tp.branch $Onto $rebaseNote
+          Write-LandConflictNote $bad $tp.branch $Onto $rebaseNote "$($repo.Name)"
           $o.results[$tp.branch] = @{ exit = 5; sha = ''; nothing = $false }
         } else {
           Write-Journal @{ event = 'land-batch-drop'; resource = $res; sha = $bad.sha; paths = @($bad.paths); branch = $Onto; reason = "$($tp.branch) conflicts with an earlier topic of the batch; it lands on its own turn"; repo = $repo.Name }
@@ -3786,6 +3981,19 @@ function Invoke-LandSet([object[]]$set) {
     if (-not $picked.Count) { return }
     $names = ($picked | ForEach-Object { $_.branch }) -join '+'
     if (-not (Restore-LandDeps $repo $wt $baseRev)) { $o.failExit = 10; return }
+    # Before paying for a gate: does this result UNDO work main already has? (2026-12-16, see Test-LandRevert)
+    $reverts = @(Test-LandRevert $wt $Onto @($picked))
+    if ($reverts.Count) {
+      Write-Journal @{ event = 'land-revert-refused'; resource = $res; paths = @($reverts); reason = "the result would remove lines origin/$Onto gained after the topic forked - the topic is built on a stale base"; branches = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
+      [Console]::Error.WriteLine("land: REFUSED - this would REVERT work already on origin/${Onto}:")
+      $reverts | ForEach-Object { [Console]::Error.WriteLine("  $_") }
+      [Console]::Error.WriteLine("  A topic built on a base older than origin/$Onto carries the older blob of every file it touched, so landing it deletes what main gained meanwhile (measured 2026-12-16: ps/devcloud/gate.ps1 lost two lines this way). Rebase the topic in its slot and land again:")
+      foreach ($tp in @($picked | ForEach-Object { $_.branch })) { [Console]::Error.WriteLine("    git rebase origin/$Onto          # on $tp") }
+      [Console]::Error.WriteLine("  Nothing was pushed and the topic is NOT quarantined; it is a rebase, not a red gate. Set AGENTQ_NO_LAND_REVERT_GUARD=1 only if the removal is intended.")
+      $active = @($active | Where-Object { $_.branch -notin @($picked | ForEach-Object { $_.branch }) })
+      foreach ($tp in $picked) { $o.results[$tp.branch] = @{ exit = 7; sha = ''; nothing = $false } }
+      continue
+    }
     $greenForPush = $null
     if ($Gate) {
       # OQ-003: the exact tree about to be pushed already passed this gate (in the caller's slot, or in
@@ -3797,7 +4005,27 @@ function Invoke-LandSet([object[]]$set) {
         Write-Output "land: gate skipped for $names - tree $(Short $gateTree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
       } else {
         $script:GateExit = 1; $script:GateSec = 0
-        Invoke-GateRun $wt "land gate $names" $repo.Name
+        # NARROW THE IN-QUEUE GATE against the tree the PRE-GATE gated (2026-12-16). `Test-GreenTree` keys
+        # on an EXACT tree, and the land's tree differs from the pre-gate's the moment origin/<onto> moves,
+        # so with a busy fleet the exact hit almost never happens and the FULL gate ran a second time inside
+        # the cap-1 land lock - measured 60 of 70 suites, ~74 min, the whole reason a land cost ~2 h and why
+        # every sibling land of the repo waited behind it. Only a SINGLE-topic pick has a pre-gate tree to
+        # narrow against (a batch has no single branch), and the tree must resolve in this worktree; when it
+        # does not, the full gate runs exactly as before.
+        $preGateTree = if ($picked.Count -eq 1) { Get-PregateTree $repo.Name "$($picked[0].branch)" } else { '' }
+        $narrowed = ''
+        if ($preGateTree) {
+          if ("$(& git -C $wt cat-file -t $preGateTree 2>$null)".Trim() -eq 'tree') {
+            $narrowed = $preGateTree
+            $env:AGENTQ_GATE_BASE_TREE = $preGateTree
+            Write-Journal @{ event = 'land-gate-narrowed'; resource = $res; branch = $picked[0].branch; base = $preGateTree; reason = 'the in-queue gate diffs against the tree the pre-gate already judged, so suites whose inputs did not move are skipped'; repo = $repo.Name }
+            Write-Output "land: gate narrowed to the inputs that moved since the pre-gate (tree $(Short $preGateTree 12))"
+          } else {
+            Write-Journal @{ event = 'land-gate-narrow-skipped'; resource = $res; branch = $picked[0].branch; base = $preGateTree; reason = 'the pre-gate tree does not resolve in the land worktree'; repo = $repo.Name }
+          }
+        }
+        try { Invoke-GateRun $wt "land gate $names" $repo.Name }
+        finally { if ($narrowed) { Remove-Item Env:\AGENTQ_GATE_BASE_TREE -ErrorAction SilentlyContinue } }
         $gx = $script:GateExit
         if ($script:LandAcc) { $script:LandAcc.gateRuns = [int]$script:LandAcc.gateRuns + 1; $script:LandAcc.gateSec = [int]$script:LandAcc.gateSec + [int]$script:GateSec }
         if ($gx) {
@@ -3839,9 +4067,9 @@ function Invoke-LandSet([object[]]$set) {
         # rather than from the machinery. A row per run is also what makes a slow gate answerable: compare
         # it against `gateSlowSec` and say so, naming the threshold and the tool that lists the members.
         $slowSec = Get-GateSlowSec
-        Write-Journal @{ event = 'land-gate-ok'; resource = $res; branch = $names; durSec = $script:GateSec; where = "$env:AGENTQ_WHERE"; reason = $Gate; repo = $repo.Name }
+        Write-Journal @{ event = 'land-gate-ok'; resource = $res; branch = $names; durSec = $script:GateSec; narrowed = [bool]$narrowed; where = "$env:AGENTQ_WHERE"; reason = $Gate; repo = $repo.Name }
         if (Test-GateSlow $script:GateSec) {
-          Write-Output "land: NOTE - the gate took $([int]($script:GateSec / 60)) min ($($script:GateSec) s), over the $([int]($slowSec / 60)) min budget (gateSlowSec). Rank the members with: agentq timings -Last 3"
+          Write-Output "land: NOTE - the gate took $([int]($script:GateSec / 60)) min ($($script:GateSec) s), over the $([int]($slowSec / 60)) min budget (gateSlowSec)$(if ($narrowed) { ' even though it was narrowed against the pre-gate tree' }). Rank the members with: agentq timings -Last 3"
         }
       }
       $greenForPush = $gateTree
@@ -4157,14 +4385,51 @@ function Invoke-Land {
   # no precheck: it either false-refuses (this bug) or false-passes and still ends in exit 5 in the slot.
   Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', $Onto) | Out-Null
   $preRef = Resolve-LandRef $main $Branch
-  if ($preRef -and -not $env:AGENTQ_LAND_NO_PRECHECK) {
+  # ONE read of the repo's regenerated surfaces for BOTH filters below (the conflict list and the
+  # stale-base one). Hoisted out of the precheck branch on purpose: the stale-base filter also uses it, and
+  # a variable that only exists on one path is how the two copies of this rule drifted apart in the first
+  # place (2026-12-16, see Get-LandResolverPatterns).
+  $resolvePats = Get-LandResolverPatterns $repo.Name
+  # -WhatIf (2026-12-16, owner-ticked): the PRECHECK VERDICT, printed, with nothing queued - no ticket, no
+  # slot, no gate. Before this the only way to learn "would this land be refused, and on what" was to run a
+  # real land and pay its whole setup: the refusing agent of the frontiers defect spent a land attempt (and
+  # its explanation) on exactly that question. It also runs when AGENTQ_LAND_NO_PRECHECK=1 is set, because
+  # asking is the point - the env var silences the REFUSAL, not the answer.
+  if ($preRef -and ((-not $env:AGENTQ_LAND_NO_PRECHECK) -or $WhatIf)) {
     $preWhere = if ($preRef -like 'refs/heads/*') { 'local tip' } else { 'pushed tip' }
     $mt = @(& git -C $main merge-tree --write-tree --name-only --no-messages "origin/$Onto" $preRef 2>$null | ForEach-Object { "$_" })
+    if ($WhatIf) {
+      $mtCode = $LASTEXITCODE
+      $confPaths = @($mt | Select-Object -Skip 1 | Where-Object { $_ })
+      $skipped = @($confPaths | Where-Object { Test-LandResolverPath $_ $resolvePats })
+      $hardWhat = @($confPaths | Where-Object { -not (Test-LandResolverPath $_ $resolvePats) })
+      Write-Output "land -WhatIf: $Branch ($preWhere $preRef) -> origin/$Onto"
+      if ($mtCode -ne 1) {
+        Write-Output "  verdict: MERGES CLEAN (merge-tree exit $mtCode) - a real land would queue and run the gate."
+      } else {
+        Write-Output "  conflicts: $(if ($confPaths.Count) { $confPaths -join ', ' } else { '(none named)' })"
+        if ($skipped.Count) { Write-Output "  the repo's land resolver regenerates: $($skipped -join ', ') - NOT a refusal (the land rewrites those at land time)" }
+        if ($hardWhat.Count) { Write-Output "  REFUSED before the queue: $($hardWhat -join ', ') - resolve those on $Branch (rebase onto origin/$Onto), or declare them under landResolverPaths.$($repo.Name) if the resolver regenerates them" }
+        else { Write-Output '  verdict: NOT refused - a real land would queue and let the resolver run.' }
+      }
+      Write-Output '  (dry run: no ticket, no slot, no gate, nothing pushed)'
+      $script:LandExit = 0
+      return
+    }
     if ($LASTEXITCODE -eq 1) {
-      $hard = @($mt | Select-Object -Skip 1 | Where-Object { $_ -and $_ -notmatch '(^|/)(CHANGELOG\.md|package\.json)$' -and $_ -notmatch '^changes/' })
+      # A conflict on a surface the repo's land RESOLVER regenerates is not a conflict to refuse: the
+      # resolver rewrites that file at land time, so refusing here sends the topic AWAY from the code that
+      # would have fixed it (2026-12-16, see Get-LandResolverPatterns).
+      $hard = @($mt | Select-Object -Skip 1 | Where-Object { $_ -and -not (Test-LandResolverPath $_ $resolvePats) })
       if ($hard.Count) {
         Write-Journal @{ event = 'land-precheck-conflict'; resource = $res; branch = $Onto; ref = $preRef; paths = $hard; reason = "$Branch ($preWhere) conflicts with origin/$Onto before queueing"; repo = $repo.Name }
         [Console]::Error.WriteLine("land: $Branch ($preWhere $preRef) does not merge onto origin/$Onto (conflicts: $($hard -join ', ')). Nothing queued. Resolve those files on $Branch (rebase it onto origin/$Onto if origin/$Onto moved) and land again.")
+        # NAME the resolver when the repo has one: a repeated refusal on the SAME paths is usually a
+        # resolver surface nobody declared, and the topic is then sent away from the code that fixes it
+        # (2026-12-16 - frontiers-index refused every concurrent land this way).
+        if (Test-Path -LiteralPath (Join-Path $main 'scripts\land-resolve.ps1')) {
+          [Console]::Error.WriteLine("  note: $($repo.Name) has scripts/land-resolve.ps1 and this precheck only skips the surfaces it KNOWS. If the resolver regenerates any of the paths above, declare them once in bin/agentq-config.json as  `"landResolverPaths`": { `"$($repo.Name)`": [`"<path>`", ...] }  (the resolver's own surfaces array is that list) and land again - do not hand-resolve a file the land rewrites.")
+        }
         $script:LandExit = 5; return
       }
     }
@@ -4194,7 +4459,7 @@ function Invoke-Land {
             if ($f.Count -lt 2) { continue }
             $st = "$($f[0])".Trim(); $p = "$($f[1])".Trim()
             if ($st -ne 'M' -and $st -ne 'D') { continue }
-            if ($p -match '(^|/)(CHANGELOG\.md|package\.json)$' -or $p -match '^changes/') { continue }
+            if (Test-LandResolverPath $p $resolvePats) { continue }
             $oP = "$(& git -C $main rev-parse --verify -q "origin/${Onto}:$p" 2>$null)".Trim()
             if (-not $oP) { continue }
             $bP = "$(& git -C $main rev-parse --verify -q "${baseSha}:$p" 2>$null)".Trim()
