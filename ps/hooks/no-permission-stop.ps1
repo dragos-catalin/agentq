@@ -175,6 +175,7 @@ foreach ($p in 'assistant_response', 'response', 'lastMessage', 'message') {
 # tool events rather than from the prose, so a turn that merely mentions the
 # tool by name is not exempted.
 $usedAsk = $false
+$askAnsweredIdle = $false
 $toolCalls = -1
 
 # Unfinished todos, read from the transcript. This is the only OBJECTIVE
@@ -288,6 +289,24 @@ if ($payload.PSObject.Properties.Name -contains 'transcript_path' -and
             $usedAsk = $true; break
         }
     }
+    # 2026-12-19 (owner decision): an askQuestions round the user ANSWERED, after which no tool
+    # started, turns a DONE ending into a hand-back of his choice (classifier kind 'act'). The
+    # completion event carries only toolCallId + success, so the ask is recognised by the id of
+    # its start event; a dismissed round (success=false) is no answer. A host that writes no
+    # completion events falls back to the start event.
+    $askIds = @{}; $askLast = -1
+    for ($i = 0; $i -lt $sinceUser.Count; $i++) {
+        $l = $sinceUser[$i]
+        if ($l.type -eq 'tool.execution_start' -and "$($l.data.name)$($l.data.toolName)" -match 'askQuestions') {
+            $askIds["$($l.data.toolCallId)"] = $true; $askLast = $i
+        }
+        elseif ($l.type -eq 'tool.execution_complete' -and $askIds.ContainsKey("$($l.data.toolCallId)")) {
+            if ($l.data.success -eq $false) { $askLast = -1 } else { $askLast = $i }
+        }
+    }
+    if ($askLast -ge 0) {
+        $askAnsweredIdle = (@($sinceUser | Select-Object -Skip ($askLast + 1) | Where-Object { $_.type -eq 'tool.execution_start' }).Count -eq 0)
+    }
     # 2026-12-05 closing contract: a turn that did real work (>= 3 tool calls) must end
     # with a status line; a question answered from a lookup or two does not need one.
     $toolCalls = @($sinceUser | Where-Object { $_.type -eq 'tool.execution_start' }).Count
@@ -354,7 +373,7 @@ catch { }
 # request ("daca mai sunt trackere ramase in repo, sa imi ofere promptul corect").
 $repoRoot = ''
 if ($payload.PSObject.Properties.Name -contains 'cwd' -and $payload.cwd) { $repoRoot = "$($payload.cwd)" }
-$verdict = Test-TurnEndsBadly -Text $text -UsedAskQuestions:$usedAsk -OpenTodoCount $openTodos.Count -RepoRoot $repoRoot -ToolCallCount $toolCalls
+$verdict = Test-TurnEndsBadly -Text $text -UsedAskQuestions:$usedAsk -OpenTodoCount $openTodos.Count -RepoRoot $repoRoot -ToolCallCount $toolCalls -AskAnsweredIdle:$askAnsweredIdle
 
 # An open todo overrides a "clean-looking" ending. This is the case the user
 # reported: the agent writes a tidy summary while its own list still shows

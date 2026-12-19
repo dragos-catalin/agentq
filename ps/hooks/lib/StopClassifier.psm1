@@ -569,7 +569,7 @@ function Test-TurnEndsBadly {
 .SYNOPSIS
   Classify an assistant turn ending.
 .OUTPUTS
-    [pscustomobject] Block(bool), Kind(none|legit|legit-wait|wait|ask|soft|handoff), Pattern(string)
+    [pscustomobject] Block(bool), Kind(none|legit|legit-wait|wait|ask|soft|handoff|prompt|closure|context|status|act|done|handoff-ok), Pattern(string)
 #>
     [CmdletBinding()]
     param(
@@ -592,7 +592,11 @@ function Test-TurnEndsBadly {
         # $StatusMinToolCalls a turn MUST carry the closing contract's status line;
         # below it (a question answered from one or two lookups) it is optional.
         [int]$ToolCallCount = -1,
-        [int]$StatusMinToolCalls = 3
+        [int]$StatusMinToolCalls = 3,
+        # The turn ran an askQuestions round, the user ANSWERED it, and no tool started
+        # after the answer (read from the transcript by the hook). A DONE ending then
+        # hands the user's own choice back instead of carrying it out (kind 'act').
+        [switch]$AskAnsweredIdle
     )
 
     $none = [pscustomobject]@{ Block = $false; Kind = 'none'; Pattern = '' }
@@ -616,15 +620,22 @@ function Test-TurnEndsBadly {
     # then commit", "pornesc iterarea 68". Twenty-five rounds of prose regexes
     # cannot enumerate every way to stop early, so the agent now DECLARES its state
     # on one machine-checked line and the declaration is held against the facts:
-    #   Status: DONE | INCHEIAT   + a ```text prompt (next topics / open items /
-    #                               research / same subject) or "No prompt needed"
+    #   Status: DONE | INCHEIAT   + a ```text prompt for OTHER open subjects (next topics /
+    #                               open trackers / research) or "No prompt needed"
     #   Status: BLOCKED | BLOCAT  + the external fact on the same line
     #   Status: HANDOFF | PREDAT  + the ```text prompt
     #   Status: IN PROGRESS       => never a stop: keep working
     # The LAST status line in the prose wins (a status inside a fenced prompt does not count).
+    #
+    # 2026-12-19 (owner decision): the prompt beside DONE is for OTHER subjects only. Measured
+    # the same day: the user picked "integration + real benchmark, 100 USD" in askQuestions, the
+    # turn ran no tool after the answer, and it closed "Stare: INCHEIAT" with that very work as
+    # the next-chat prompt - kind=done, allowed. A DONE after an ANSWERED askQuestions round with
+    # nothing done since is now kind 'act'. "Stadiu" is read as a status label and "in curs" as
+    # IN PROGRESS: both were written in live endings and fell through as "no status line".
     # -----------------------------------------------------------------------
     $statusMatches = [regex]::Matches((ConvertTo-AsciiFold $prose),
-        '(?im)^[ \t>*_#-]*(?:status|stare)[*_ \t]*[:\-][*_` \t]*(done|incheiat|blocked|blocat|handoff|predat|in progress|in lucru)\b[*_`]*([^\r\n]*)$')
+        '(?im)^[ \t>*_#-]*(?:status|stare|stadiu)[*_ \t]*[:\-][*_` \t]*(done|incheiat|blocked|blocat|handoff|predat|in progress|in lucru|in curs)\b[*_`]*([^\r\n]*)$')
     $hasPromptBlock = [bool]($Text -match $script:HandoffPrompt)
     if ($statusMatches.Count -gt 0) {
         $sm = $statusMatches[$statusMatches.Count - 1]
@@ -633,7 +644,7 @@ function Test-TurnEndsBadly {
         $afterStatus = ConvertTo-AsciiFold ($prose.Substring([Math]::Min($prose.Length, $sm.Index)))
         $noPrompt = [bool]($afterStatus -match $script:NoPromptNeeded)
         switch -regex ($state) {
-            '^(in progress|in lucru)$' {
+            '^(in progress|in lucru|in curs)$' {
                 return [pscustomobject]@{ Block = $true; Kind = 'soft'; Pattern = 'status: in progress' }
             }
             '^(blocked|blocat)$' {
@@ -648,6 +659,11 @@ function Test-TurnEndsBadly {
                 return [pscustomobject]@{ Block = $true; Kind = 'prompt'; Pattern = 'status: handoff without a prompt' }
             }
             default {
+                # DONE right after an answered askQuestions round, with no tool since: the
+                # answer was the instruction, so this "closure" hands the choice back.
+                if ($AskAnsweredIdle) {
+                    return [pscustomobject]@{ Block = $true; Kind = 'act'; Pattern = 'status: done after an answered askQuestions, nothing done since' }
+                }
                 # DONE. An announced next action contradicts it whatever follows.
                 if (Test-AnyPattern -Text $tail -Patterns $script:StillWorking) {
                     return [pscustomobject]@{ Block = $true; Kind = 'soft'; Pattern = 'status: done + still working' }
@@ -822,6 +838,22 @@ function Test-TurnEndsBadly {
         return [pscustomobject]@{ Block = $true; Kind = 'soft'; Pattern = 'still working' }
     }
     if ($requireStatus) {
+        if ($AskAnsweredIdle) {
+            return [pscustomobject]@{ Block = $true; Kind = 'act'; Pattern = "no status line after an answered askQuestions, nothing done since ($ToolCallCount tool call(s))" }
+        }
+        # A status-SHAPED line whose value is not a contract state ("Stare: PARTIAL.",
+        # "Status: reverificare finalizata.") is not a missing line: name what was read, or the
+        # agent rewrites the line it already wrote and is blocked again (2026-12-19: of the 88
+        # "no status line" blocks of the previous six days, at least 5 carried such a line - the
+        # block log keeps only a 200-char tail, so 5 is a floor).
+        $looseStatus = [regex]::Matches((ConvertTo-AsciiFold $prose),
+            '(?im)^[ \t>*_#-]*(?:status|stare|stadiu)[*_ \t]*[:\-][*_` \t]*([^\r\n]{1,120})')
+        if ($looseStatus.Count -gt 0) {
+            $read = (($looseStatus[$looseStatus.Count - 1].Groups[1].Value -replace '[*_`]', '') -split '[.;!?]|\s[-\u2013\u2014]\s', 2)[0].Trim()
+            if ($read.Length -gt 40) { $read = $read.Substring(0, 40) + '...' }
+            $script:LastStatusNote = "Your ending has a status line, but its value '$read' is not one of the states below, so nothing says whether the subject is closed."
+            return [pscustomobject]@{ Block = $true; Kind = 'status'; Pattern = "unknown status value after $ToolCallCount tool call(s)" }
+        }
         $script:LastStatusNote = "This turn ran $ToolCallCount tool call(s) and its ending carries no status line, so nothing says whether the subject is closed."
         return [pscustomobject]@{ Block = $true; Kind = 'status'; Pattern = "no status line after $ToolCallCount tool call(s)" }
     }
@@ -830,20 +862,34 @@ function Test-TurnEndsBadly {
 
 function Get-StopBlockReason {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt', 'closure', 'status')][string]$Kind)
+    param([Parameter(Mandatory)][ValidateSet('ask', 'soft', 'handoff', 'wait', 'context', 'prompt', 'closure', 'status', 'act')][string]$Kind)
 
+    # Every literal ```text below is SINGLE-quoted on purpose: inside a double-quoted string
+    # PowerShell reads "``" + "`t" + "ext", and five reasons told agents to ship a
+    # "fenced `<TAB>ext prompt" until 2026-12-19.
     if ($Kind -eq 'status') {
         $why = if ($script:LastStatusNote) { "$($script:LastStatusNote)`n`n" } else { '' }
         return $why + "CLOSING CONTRACT (user 2026-12-05). If work is left that you can do here, do it now, and " +
         "dispatch independent pieces (separate files, packages, surfaces or research threads) as subagents in ONE " +
         "tool block instead of serially. When you do stop, the LAST lines of your message must be exactly one of:`n" +
         "  Status: DONE - <one sentence: the subject is closed and verified how>`n" +
-        "      followed by EITHER one fenced ```text prompt for what is still open (next subjects, open trackers, " +
-        "research, or a deeper pass on this one) OR the line 'No prompt needed.' when nothing is open.`n" +
+        '      followed by EITHER one fenced ```text prompt for OTHER subjects that are still open (next subjects, ' +
+        "open trackers, research) OR the line 'No prompt needed.' when nothing is open. The prompt never carries " +
+        "the request you were given, nor the option the user picked in askQuestions: that work is done HERE.`n" +
         "  Status: BLOCKED - <the external fact: what you do not hold, who holds it, what unblocks it>`n" +
-        "  Status: HANDOFF - <why this cannot continue here> followed by the fenced ```text prompt.`n" +
+        '  Status: HANDOFF - <why this cannot continue here> followed by the fenced ```text prompt.' + "`n" +
+        "  Status: IN PROGRESS is not a stop: keep working.`n" +
         "Romanian is fine: 'Stare: INCHEIAT' / 'Niciun prompt necesar.' / 'Stare: BLOCAT - ...' / 'Stare: PREDAT'. " +
         "Never write DONE next to work you could still do here, and never announce a next step and then stop."
+    }
+
+    if ($Kind -eq 'act') {
+        return "You asked the user with askQuestions in this turn, they answered, and no tool ran after the " +
+        "answer. Their answer IS the instruction: do the work they chose NOW, in this turn (owner decision " +
+        "2026-12-19). DONE is for work that was carried out, and the fenced " + '```text' + " prompt beside DONE " +
+        "is only for OTHER subjects - never the option the user just picked. If their answer was to stop or to " +
+        "wait, or something you do not hold blocks the chosen work, end with 'Status: BLOCKED - <that fact>' " +
+        "('Stare: BLOCAT - ...') instead."
     }
 
     if ($Kind -eq 'closure') {
@@ -857,7 +903,7 @@ function Get-StopBlockReason {
         "  (b) DIFFERENT SCOPE (another subject, or blocked on something you do not hold) -> say in " +
         "ONE line that the remaining items are a different subject, refresh the handoff note under " +
         "/memories/repo/handoffs/<yyyy-MM-dd>-<slug>.md, and ship the ready-to-paste prompt NOW, " +
-        "inline, as ONE fenced ```text block: the goal, where the state lives by exact path, what is " +
+        'inline, as ONE fenced ```text block: the goal, where the state lives by exact path, what is ' +
         "VERIFIED vs OPEN with the tracker ids, the Done means, and the constraints that must survive " +
         "the reset. A path to the note is NOT the prompt: the user cannot paste a path.`n" +
         "Never do both halves of the contradiction: no 'done' claim next to a list of open items." + $trackerNote
@@ -868,7 +914,7 @@ function Get-StopBlockReason {
         "to paste and you did not say the goal is complete. Both halves are required from you: " +
         "either (a) say plainly, in one sentence, that the goal is done and that anything NEW can " +
         "begin in a fresh chat -- no prompt block is needed then; or (b) if continuation really " +
-        "belongs in a new chat, ship the ready-to-paste prompt inline, as ONE fenced ```text block " +
+        'belongs in a new chat, ship the ready-to-paste prompt inline, as ONE fenced ```text block ' +
         "containing the goal, where the state lives by exact path, what is verified vs open, the " +
         "Done means, and the constraints that must survive the reset. A path to a handoff note is " +
         "NOT the prompt: the user cannot paste a path."
@@ -907,7 +953,7 @@ function Get-StopBlockReason {
         "misunderstood?' -- then apply whatever is ticked and finish. A prose list of what is " +
         "left, or a next-chat prompt for work you could do here, is not a closure. " +
         "If you still tell the user to continue in a new chat, ship the ready-to-paste prompt " +
-        "inline (one fenced ```text block); a handoff-note PATH is not the prompt - he cannot " +
+        'inline (one fenced ```text block); a handoff-note PATH is not the prompt - he cannot ' +
         "paste a path (2026-11-30). " +
         "Your closing message hands off work that is STILL OUTSTANDING (a handoff note, " +
         "session memory, or a fresh/new chat) while the message itself still names things to do. " +

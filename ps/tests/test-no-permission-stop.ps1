@@ -80,8 +80,8 @@ $script:Pass = 0; $script:Fail = 0
 $script:LastHookMs = 0
 $script:LastHookTimedOut = $false
 function Assert-Case {
-    param([string]$Name, [string]$Text, [bool]$ShouldBlock, [switch]$UsedAsk, [int]$OpenTodos = 0, [string]$Kind, [string]$RepoRoot = '', [int]$ToolCalls = -1)
-    $v = Test-TurnEndsBadly -Text $Text -UsedAskQuestions:$UsedAsk -OpenTodoCount $OpenTodos -RepoRoot $RepoRoot -ToolCallCount $ToolCalls
+    param([string]$Name, [string]$Text, [bool]$ShouldBlock, [switch]$UsedAsk, [int]$OpenTodos = 0, [string]$Kind, [string]$RepoRoot = '', [int]$ToolCalls = -1, [switch]$AskIdle)
+    $v = Test-TurnEndsBadly -Text $Text -UsedAskQuestions:$UsedAsk -OpenTodoCount $OpenTodos -RepoRoot $RepoRoot -ToolCallCount $ToolCalls -AskAnsweredIdle:$AskIdle
     if ($v.Block -eq $ShouldBlock -and (-not $Kind -or $v.Kind -eq $Kind)) {
         $script:Pass++
         if (-not $Quiet) { Write-Host "  PASS  $Name" -ForegroundColor DarkGreen }
@@ -427,6 +427,42 @@ Assert-Case 'no status, real work, plain report' 'Fixed the off-by-one in the pa
 Assert-Case 'no status, Q&A from two lookups' 'The pager is in src/pager.ts; it caps at 50 rows.' $false -ToolCalls 2
 Assert-Case 'no status, tool count unknown' 'The pager is in src/pager.ts; it caps at 50 rows.' $false
 
+Write-Host "`n== closing contract: act on the askQuestions answer (owner 2026-12-19) ==" -ForegroundColor Cyan
+# Verbatim from the 2026-12-19 session: the user picked "integration + real benchmark, 100 USD" in
+# askQuestions, no tool ran after the answer, and the turn closed DONE with that very work as the
+# next-chat prompt (kind=done, allowed). Without -AskIdle the same texts keep their old verdicts.
+$pEmpirio = "`n`n" + $fence + "text`nImplementează integrarea EmpirioLabs în Kodwen pentru training și inferență și execută benchmarkul GPU real fără a depăși bugetul total de 100 USD.`n" + $fence
+$doneEmpirio = 'Stare: INCHEIAT - Am verificat răspunsurile tale și am confirmat integrarea EmpirioLabs cu benchmark real și plafonul de 100 USD.' + $pEmpirio
+$confirmEmpirio = "Confirmat, Dragos:`n`n- **EmpirioLabs:** integrare completă în Kodwen și benchmark real pe GPU.`n- **Buget maxim autorizat:** 100 USD.`n- **Modele prioritare:** nespecificate, rămân de stabilit.`n`nBugetul de 100 USD reprezintă plafonul maxim, nu o obligație de cheltuire integrală."
+Assert-Case 'answered ask, nothing after: DONE + its own choice as prompt' $doneEmpirio $true -Kind act -ToolCalls 3 -AskIdle
+Assert-Case 'no answered ask: the same DONE + prompt still passes' $doneEmpirio $false -Kind done -ToolCalls 3
+Assert-Case 'answered ask, nothing after: DONE + no prompt needed' "Confirmat.`n`nStatus: DONE - answers recorded.`nNo prompt needed." $true -Kind act -ToolCalls 3 -AskIdle
+Assert-Case 'answered ask, nothing after: no status line reads as act' $confirmEmpirio $true -Kind act -ToolCalls 3 -AskIdle
+Assert-Case 'no answered ask: the same summary is a status block' $confirmEmpirio $true -Kind status -ToolCalls 3
+Assert-Case 'answered ask, user chose to wait: BLOCKED + reason' 'Status: BLOCKED - you chose in askQuestions to wait for the Empirio quota before any GPU spend.' $false -Kind legit -ToolCalls 3 -AskIdle
+Assert-Case 'answered ask, few tools, no status: not a new block' 'Noted: Empirio first, budget 100 USD.' $false -ToolCalls 1 -AskIdle
+
+Write-Host "`n== closing contract: a status line the contract does not know (2026-12-19) ==" -ForegroundColor Cyan
+# Verbatim live endings that were told "carries no status line" although they carried one.
+Assert-Case 'stare PARTIAL is named, not called missing' "**Stare: PARȚIAL.** Inventarierea celor 75 de instrumente este finalizată. Verificarea modificărilor, testarea ``view_image`` și curățarea artefactelor temporare rămân neconfirmate." $true -Kind status -ToolCalls 14
+$partialReason = Get-StopBlockReason -Kind status
+if ($partialReason -match "value 'PARTIAL'" -and $partialReason -notmatch 'carries no status line') {
+    $script:Pass++; if (-not $Quiet) { Write-Host '  PASS  status reason names the value it read' -ForegroundColor DarkGreen }
+} else { $script:Fail++; Write-Host "  FAIL  status reason names the value it read: $($partialReason.Substring(0, [Math]::Min(160, $partialReason.Length)))" -ForegroundColor Red }
+Assert-Case 'STATUS: IN CURS is in progress' '**STATUS: ÎN CURS — recuperare confirmată, remediere și validare restante.**' $true -Kind soft -ToolCalls 9
+Assert-Case 'Stadiu: INCHEIAT + niciun prompt' "Verificat live.`n`nStadiu: ÎNCHEIAT - testele trec.`nNiciun prompt necesar." $false -Kind done -ToolCalls 9
+
+Write-Host "`n== block reasons render exactly as written (2026-12-19) ==" -ForegroundColor Cyan
+# A fence inside a DOUBLE-quoted PowerShell string is "``" + "`t" + "ext": five reasons told agents to ship
+# a "fenced `<TAB>ext prompt", so the fence tag the classifier requires never reached them.
+foreach ($k in 'ask', 'soft', 'handoff', 'wait', 'context', 'prompt', 'closure', 'status', 'act') {
+    $r = Get-StopBlockReason -Kind $k
+    $ctl = [regex]::Matches($r, '[\x00-\x09\x0B-\x1F]').Count
+    $fenceOk = ($r -notmatch 'fenced') -or $r.Contains($fence + 'text')
+    if ($ctl -eq 0 -and $fenceOk) { $script:Pass++; if (-not $Quiet) { Write-Host "  PASS  reason '$k' renders as written" -ForegroundColor DarkGreen } }
+    else { $script:Fail++; Write-Host "  FAIL  reason '$k': $ctl control char(s), fence tag intact=$fenceOk" -ForegroundColor Red }
+}
+
 Write-Host "`n== end-to-end through the hook process ==" -ForegroundColor Cyan
 # Exercise the same engine as this suite, including the legacy VS Code host.
 $hookShell = if ($PSVersionTable.PSEdition -eq 'Desktop') {
@@ -678,7 +714,7 @@ if ($bigT) {
 Write-Host "`n== unfinished todos block the ending ==" -ForegroundColor Cyan
 
 function New-Transcript {
-    param([object[]]$Todos, [string]$Ending, [switch]$WithAsk, [switch]$NoUserEvent)
+    param([object[]]$Todos, [string]$Ending, [switch]$WithAsk, [switch]$NoUserEvent, [switch]$AskAnswered, [switch]$AskDismissed, [switch]$ToolAfterAsk)
     # Fixtures live in a per-PROCESS directory, not loose in %TEMP% under a
     # shared name pattern. Root cause of this suite's flakiness, measured
     # 2026-11-24: an older copy of this very file, installed at
@@ -703,6 +739,15 @@ function New-Transcript {
     }
     if ($WithAsk) {
         $ev += @{ type = 'tool.execution_start'; data = @{ toolCallId = 'q'; toolName = 'vscode_askQuestions'; arguments = @{} } }
+    }
+    # The VS Code shape (2026-12-19 transcript): the completion carries only toolCallId + success.
+    if ($AskAnswered -or $AskDismissed) {
+        $ev += @{ type = 'tool.execution_start'; data = @{ toolCallId = 'qa'; toolName = 'vscode_askQuestions'; arguments = @{} } }
+        $ev += @{ type = 'tool.execution_complete'; data = @{ toolCallId = 'qa'; success = (-not $AskDismissed) } }
+        if ($ToolAfterAsk) {
+            $ev += @{ type = 'tool.execution_start'; data = @{ toolCallId = 'w'; toolName = 'create_file'; arguments = @{} } }
+            $ev += @{ type = 'tool.execution_complete'; data = @{ toolCallId = 'w'; success = $true } }
+        }
     }
     $ev += @{ type = 'assistant.message'; data = @{ content = $Ending } }
     $lines = $ev | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 8 }
@@ -749,6 +794,14 @@ Test-Transcript 'assistant-only transcript without progress does not crash' `
     (New-Transcript -Ending 'Inserez cele două teste.' -NoUserEvent) $true
 Test-Transcript 'assistant-only finished transcript does not crash' `
     (New-Transcript -Ending $clean -NoUserEvent) $false
+
+# 2026-12-19 (owner decision), through the real hook process: the transcript facts reach the classifier.
+Test-Transcript 'answered askQuestions, nothing after, DONE + its choice as prompt -> blocked' `
+    (New-Transcript -Ending $doneEmpirio -AskAnswered) $true
+Test-Transcript 'answered askQuestions, a tool ran after, DONE + prompt -> not blocked' `
+    (New-Transcript -Ending $doneEmpirio -AskAnswered -ToolAfterAsk) $false
+Test-Transcript 'dismissed askQuestions, DONE + prompt -> not blocked' `
+    (New-Transcript -Ending $doneEmpirio -AskDismissed) $false
 
 # A wait ending with open todos must get the WAIT reason, not the generic todo
 # message: the agent needs to hear "a background job is not a pause".

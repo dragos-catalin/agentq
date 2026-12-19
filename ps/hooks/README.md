@@ -63,6 +63,8 @@ with `if (-not $script:LastHookTimedOut) { ... }` and the suite continues.
   Code spawns; the config gate now runs the Stop suite under both.
 - **Never pipe a git blob through PowerShell** for a content proof (re-encoding makes it lie): use
   `git hash-object --path <rel> -- <file>` against `git rev-parse origin/main:<rel>`.
+- **No literal fence inside a double-quoted string.** In `` "```text" `` PowerShell reads a backtick,
+  then `` `t `` (a TAB), then `ext`. Single-quote it (`` '```text' ``); the reason-rendering case proves it.
 
 ## Evidence (2026-11-30)
 
@@ -102,3 +104,41 @@ right to refuse the first attempt: a fail-open fixture that made its own `%TEMP%
 machine and broke `check-stop-suite-litter`'s pin of two roots (fixed by nesting the fixture in the
 per-run state dir), and the live `session-start.ps1` announced _"the Kodwen gateway"_, a legacy-brand
 string on a display surface.
+
+## Round 23 — what the block told agents, and a DONE that handed the work back (owner, 2026-12-19)
+
+One VS Code ending, reported by the owner with a screenshot, showed three defects.
+
+**1. The block text was corrupted.** Five reasons in `lib/StopClassifier.psm1` (`status` twice,
+`closure`, `prompt`, `handoff`) wrote `` ```text `` inside a **double-quoted** string, which PowerShell
+reads as a literal backtick, a TAB and `ext`. Agents were told to ship a "fenced `<TAB>ext prompt" and
+never saw the fence tag the classifier requires (`^\s*` + fence + `\s*text\s*$`). Every such literal is
+now single-quoted; the suite renders the reason of **every** kind and asserts no control character and
+an intact `` ```text ``, and a mutant that turns one back into a double-quoted string is killed.
+
+**2. DONE accepted the user's own choice as the "next prompt".** He picked _integration + real
+benchmark, 100 USD_ in `vscode_askQuestions`, no tool ran after the answer, and the turn closed
+`Stare: INCHEIAT` with that very work as the fenced prompt: `kind=done`, allowed, because the contract
+offered the prompt for "a deeper pass on this one". **Owner decision, same day:** the prompt beside DONE
+is for OTHER subjects only, and a DONE after an **answered** askQuestions round with **no tool since**
+is blocked as kind **`act`** (their answer is the instruction: do it now). `no-permission-stop.ps1`
+reads the fact from the transcript: the ask's `toolCallId` from its `tool.execution_start`, its
+`tool.execution_complete` (`success=false` = dismissed = no answer), and whether any
+`tool.execution_start` follows it. A user who chose to stop or to wait is honoured with
+`Status: BLOCKED - <that fact>`. A status-less ending after such a round (already blocked as `status`
+at 3+ tool calls) now gets the `act` reason instead; nothing below that threshold is newly blocked.
+
+**3. "No status line" was sometimes false.** Of the 88 `no status line` blocks in the six days before,
+at least 5 carried a status-shaped line whose value the contract does not know (`Stare: PARȚIAL.`,
+`STATUS: ÎN CURS — …`, `Stadiu: …`; the block log keeps a 200-character tail, so 5 is a floor), and
+were told the line was missing, so the agent rewrote it and was blocked again. `Stadiu` is now a
+status label, `in curs` is IN PROGRESS, and an unknown value is named in the reason. (The other 112
+`status` blocks of that window were `DONE` without the prompt decision: the contract working as
+designed, unchanged.)
+
+Evidence: Stop suite **PASS 217 FAIL 0** under pwsh 7; under Windows PowerShell 5.1 every new case
+passes, unit and end-to-end through `powershell.exe` (the run then stops at the pre-existing
+`Add-Content : Stream was not readable` in the long-plan case, identical on the unchanged installed
+suite). Mutation harness: **47/47 killed**, 9 of them new: the `act` rule at both sites, the
+dismissed-ask and tool-after-the-answer facts, the flag plumbing, the unknown-value note, `in curs`,
+`Stadiu`, and a fence turned back into a double-quoted string.

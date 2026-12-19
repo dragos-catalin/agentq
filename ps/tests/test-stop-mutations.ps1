@@ -138,6 +138,13 @@ $mutations = @(
     @{ Name = 'DONE accepted without a prompt decision'; Do = { param($s) $s.Replace('if (-not $noPrompt) {', 'if ($false) {') } }
     @{ Name = 'no-prompt claim not held against open work'; Do = { param($s) $s.Replace('if ($openNamed) {', 'if ($false) {') } }
     @{ Name = 'BLOCKED accepted without a reason'; Do = { param($s) $s.Replace('if ($rest.Length -ge 15 -or', 'if ($true -or') } }
+    # 2026-12-19 (owner decision): act on the askQuestions answer, and the reason text renders as written.
+    @{ Name = 'DONE after an answered askQuestions accepted'; Do = { param($s) $s.Replace('Block = $true; Kind = ''act''; Pattern = ''status: done after', 'Block = $false; Kind = ''done''; Pattern = ''status: done after') } }
+    @{ Name = 'no-status ending after an answered askQuestions reads as status'; Do = { param($s) $s.Replace('Block = $true; Kind = ''act''; Pattern = "no status line after an answered', 'Block = $true; Kind = ''status''; Pattern = "no status line after an answered') } }
+    @{ Name = 'unknown status value reported as a missing line'; Do = { param($s) $s.Replace('if ($looseStatus.Count -gt 0) {', 'if ($false) {') } }
+    @{ Name = 'IN CURS no longer read as in progress'; Do = { param($s) $s.Replace('|in lucru|in curs)', '|in lucru)') } }
+    @{ Name = 'Stadiu no longer read as a status label'; Do = { param($s) $s.Replace('(?:status|stare|stadiu)[*_ \t]*[:\-][*_` \t]*(done', '(?:status|stare)[*_ \t]*[:\-][*_` \t]*(done') } }
+    @{ Name = 'reason fence inside a double-quoted string (renders as a TAB)'; Do = { param($s) $s.Replace('''  Status: HANDOFF - <why this cannot continue here> followed by the fenced ```text prompt.''', '"  Status: HANDOFF - <why this cannot continue here> followed by the fenced ```text prompt."') } }
 )
 
 # The hook script itself carries the freeze-critical logic: the disk-backed
@@ -166,6 +173,13 @@ $hookMutations = @(
     # exit, which that case catches and reports as a failure).
     @{ Name = 'classifier load failure fails CLOSED (every turn errors)'
         Do  = { param($s) $s -replace '(?m)^(\s*# FAIL-OPEN SENTINEL[^\r\n]*\r?\n)(\s*)exit 0', ('${1}${2}exit 1') } }
+    # 2026-12-19: the transcript facts behind kind 'act'.
+    @{ Name = 'answered-ask flag not passed to the classifier'
+        Do  = { param($s) $s.Replace(' -AskAnsweredIdle:$askAnsweredIdle', '') } }
+    @{ Name = 'a dismissed askQuestions counts as answered'
+        Do  = { param($s) $s.Replace('if ($l.data.success -eq $false) { $askLast = -1 }', 'if ($false) { $askLast = -1 }') } }
+    @{ Name = 'a tool started after the answer is ignored'
+        Do  = { param($s) $s.Replace('Select-Object -Skip ($askLast + 1) | Where-Object { $_.type -eq ''tool.execution_start'' }', 'Where-Object { $false }') } }
 )
 
 # ONE loop over both files. An earlier version ran the hook mutations first
