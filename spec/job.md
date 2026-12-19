@@ -103,7 +103,9 @@ A v1 spec runs exactly as before: v2 fields on it are ignored (the attestation i
 
 Cancel: the runner polls `jobs/<id>/cancel` every 5 s while a job runs. A step that is running is killed
 with its process tree; a cancel that lands BETWEEN two steps (nothing to kill) stops the next step from
-starting. Either way the job ends with exit `125`, `cancelled: true` and a published result.
+starting. Either way the job ends with exit `125` - whatever code the killed process returned (`1` after
+SIGKILL or `taskkill /F`) - `cancelled: true` and a published result. A refusal or a timeout that raced the
+cancel is reported as the cancel too (its `reason` is kept).
 
 ## Result
 

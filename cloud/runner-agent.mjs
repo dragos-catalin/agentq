@@ -866,10 +866,13 @@ async function runJob(spec) {
     // log; the hygiene cron and the autoscaler's disk alarm own the fix.
     const startFree = freeGB();
     if (startFree !== null) append(`\n[devcloud] free disk on this workspace: ${startFree} GB\n`);
+    // Cleared when the job's outcome is decided (below): a read of the marker still in flight then can no
+    // longer turn a finished job into a cancelled one after its exit code was chosen.
+    let watching = true;
     const cancelTimer = setInterval(async () => {
-        if (cancelled) return;
+        if (cancelled || !watching) return;
         const m = await store.get(`jobs/${spec.id}/cancel`).catch(() => null);
-        if (!isCancelledJob(m)) return;
+        if (!watching || !isCancelledJob(m)) return;
         cancelled = true;
         append("\n[devcloud] cancelled by the client, killing the job and freeing this workspace\n");
         await flush(true);
@@ -1073,9 +1076,14 @@ async function runJob(spec) {
     // wait, so a killed job must still write one - otherwise a cancel would trade a 25-min hold for a
     // 60-min timeout, which is the bug this whole marker exists to remove. 125 is "command not run to
     // completion" (the shell's own convention for a killed child), distinct from a red suite (exit 1).
+    // ALWAYS 125, whatever the killed process answered: SIGKILL leaves no exit code (read as 1) and
+    // `taskkill /F` reports 1, so the old `exit || 125` published `exit: 1, cancelled: true` - a red suite's
+    // code (measured 2026-12-19, codai e2e cloud job 20261219-093940-7b7fa3). A refusal or a timeout that
+    // raced the cancel reports the cancel too (its `reason` is kept): the client asked for the job to stop.
     clearInterval(cancelTimer);
+    watching = false;
     if (cancelled) {
-        exit = exit || 125;
+        exit = 125;
         append("\n[devcloud] exit 125 (cancelled by the client)\n");
     }
     append(`\n[devcloud] exit ${exit}\n`);
