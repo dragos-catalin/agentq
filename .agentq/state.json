@@ -1,6 +1,13 @@
 {
-  "exportedAt": "2026-12-17T16:02:04.951Z",
+  "exportedAt": "2026-12-19T23:32:02.517Z",
   "plans": [
+    {
+      "goal": "LIVE-PROOF 2026-12-17: resume hook re-injects only THIS chat plan/handoff",
+      "next": [],
+      "sessionId": "00e59d61-fe79-4ae1-8b01-0b4c0eb36b82",
+      "updatedAt": "2026-12-17T21:34:19.366Z",
+      "version": 1
+    },
     {
       "goal": "C5 slice in slot task-3: G1 f8_e4m3 KV + tests, G2 sweep champion combos, G3 bench contract emission",
       "next": [],
@@ -9,10 +16,40 @@
       "version": 1
     },
     {
+      "doneMeans": [
+        "hook suite rewritten with two killed mutations writer default confirmed-only",
+        "suite green"
+      ],
+      "goal": "Resume-hook fix: a \"continue\" re-injects only THIS chat's plan/handoff (chat-scoped ownership)",
+      "next": [
+        {
+          "status": "todo",
+          "title": "commit the agentq source changes"
+        }
+      ],
+      "sessionId": "b4e92486-08c4-4965-865e-84441e264c7e",
+      "updatedAt": "2026-12-17T21:40:42.673Z",
+      "version": 1
+    },
+    {
+      "goal": "r40 item 5: pin arkiemit module behaviour",
+      "next": [],
+      "sessionId": "c06efba8",
+      "updatedAt": "2026-12-17T18:08:53.605Z",
+      "version": 1
+    },
+    {
       "goal": "Audit idea 9: commitment-preserving compaction of spent tombstones + bounded applied set (snapshot anchor) in uvo-state/uvo-storage; negatives on compacted state; size table; status note",
       "next": [],
       "sessionId": "eca7c3b3-bdd5-4490-a8bf-43fff17d5e68",
       "updatedAt": "2026-12-16T16:23:15.337Z",
+      "version": 1
+    },
+    {
+      "goal": "R41 TASK A+B: arkilEx lex differential (corpus in selfhost_real.rs, dump mode in arkilex.arki, refusal half per-process, 2 divergence pins) + arkiparse pin 46->60",
+      "next": [],
+      "sessionId": "term-1",
+      "updatedAt": "2026-12-17T19:54:49.346Z",
       "version": 1
     },
     {
