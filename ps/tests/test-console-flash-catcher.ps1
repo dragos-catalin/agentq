@@ -75,4 +75,15 @@ if ($LASTEXITCODE -eq 0) {
   Write-Host 'SKIP task readback: codai-console-flash-catcher not registered on this machine'
 }
 
+# 5. app-error contract (owner, 2026-12-17): the "<exe> - Application Error (0xc0000142)" dialogs MUST
+# stay VISIBLE - the catcher OBSERVES them (APPERROR record with the blocked process + parent chain)
+# and never dismisses. A dismissal regression would re-hide the signal the owner wants to see.
+$catSrc = Get-Content (Join-Path $src 'console-flash-catcher.ps1') -Raw
+Check 'app-error titles are matched (Test-AppErrorTitle)' ($catSrc -match 'function Test-AppErrorTitle') ''
+Check 'app-error events are recorded (kind=APPERROR)' ($catSrc -match "kind='APPERROR'") ''
+Check 'app-error records say the dialog was KEPT VISIBLE' ($catSrc -match 'kept-visible') ''
+Check 'the catcher never dismisses a dialog (no Dismiss call)' ($catSrc -notmatch 'Dismiss\(') ''
+Check 'the catcher samples session resources (SessionObjects)' ($catSrc -match 'SessionObjects') ''
+Check 'the catcher counts console windows at each event (CountConsoles)' ($catSrc -match 'CountConsoles') ''
+
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

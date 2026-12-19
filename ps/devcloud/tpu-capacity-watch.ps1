@@ -24,7 +24,7 @@ if (Test-Path $marker) {
 $agentq = "$env:USERPROFILE\.copilot\bin\agentq.ps1"
 $payload = "$env:USERPROFILE\.codai\coord\tpu-smoke"
 $key = "$env:USERPROFILE\.ssh\google_compute_engine"
-$SSHOPT = @('-i', $key, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30')
+$SSHOPT = @('-i', $key, '-o', 'StrictHostKeyChecking=no', '-o', "UserKnownHostsFile=$payload\kh_tpu", '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30')
 L "=== run start ==="
 $zones = @('asia-northeast1-a','asia-northeast1-b','asia-southeast1-a','asia-southeast1-b','asia-east1-c','asia-south1-b','asia-south1-c','europe-west4-a','europe-west4-b','us-central1-a','us-east5-a','us-south1-a')
 $projects = @('codai-training','codai-inference')

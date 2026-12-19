@@ -56,8 +56,21 @@ function Invoke-AqGuiMint([string[]]$globs, [double]$hours, [string]$ticket, [sw
     }
     $argv = @('-NoProfile', '-File', $ticket, '-Issue', '-Hours', "$hours", '-Scope', ($globs -join ','))
     if ($NoWindow) { $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru -NoNewWindow }
-    # console-visible-ok: the interactive mint needs a real console for the owner's typed YES; the AUTO path above already passes -NoWindow.
-    else { $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru }
+    else {
+        # The interactive mint needs a real console for the owner's typed YES (the AUTO path above
+        # already passes -NoWindow). That console is EXEMPT from the catcher's auto-hide by its title -
+        # 'Codwen approval' - so a deliberate window is never hidden under the owner's hands
+        # (console-flash-catcher.ps1, 2026-12-17).
+        $scopeJoined = ($globs -join ',')
+        if ($scopeJoined -notmatch "'" -and $ticket -notmatch "'") {
+            $cmd = "`$Host.UI.RawUI.WindowTitle='Codwen approval'; & '$ticket' -Issue -Hours $hours -Scope '$scopeJoined'"
+            # console-visible-ok: the owner's typed-YES mint; the title 'Codwen approval' is the catcher's exemption key.
+            $p = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $cmd) -Wait -PassThru
+        } else {
+            # console-visible-ok: the owner's typed-YES mint; fallback form when a value cannot be single-quoted.
+            $p = Start-Process -FilePath 'pwsh' -ArgumentList $argv -Wait -PassThru
+        }
+    }
     return [int]$p.ExitCode
 }
 
