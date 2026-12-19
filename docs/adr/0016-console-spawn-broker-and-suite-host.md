@@ -74,10 +74,10 @@ ALL PASS (4/4) on the measured failure case, with the catcher PAUSED so nothing 
 hiding:
 
 - CASE A (control): a raw `Start-Process pwsh` out of a hidden-console pwsh opens a NEW VISIBLE
-	window (title `broker-test-raw-child` seen on screen; the probe that pinned the timing saw the
-	window at 400 ms and its title at ~2 s);
+  window (title `broker-test-raw-child` seen on screen; the probe that pinned the timing saw the
+  window at 400 ms and its title at ~2 s);
 - CASE B: the SAME spawn through the broker opens NO titled console window in a 10 s observation
-	window (the child inherits the broker's hidden console);
+  window (the child inherits the broker's hidden console);
 - CASE C: the broker forwards the exit code (`cmd /d /c exit 7` - 7) and answers `ping`.
 
 One trap is recorded here because it is the class this whole ADR fights: the first version of the
