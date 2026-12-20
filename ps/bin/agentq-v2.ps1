@@ -1933,6 +1933,17 @@ function Invoke-Unlease {
     [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)') and its chat was active $($f.idle) min ago (chat $who). That is the loss the SLO counts as slotsLostLiveChat: the holder's context is still alive while the slot is reset under it. Coordinate with it (agentq status -All, hub /ops/agentq) or wait; if the holder is genuinely gone and only the chat file is stale-fresh, re-run with -Force -Reason '<why>' (journalled, and the holder is notified).")
     exit 3
   }
+  # A LIVE OWNER PROCESS ALSO OUTRANKS A QUIET CHAT (2026-12-20). The chat guard above lets a foreign break
+  # through once the holder's chat has been silent past the live window, and the process guard below only
+  # looked at -Force - so a foreign `unlease -Reason` with NO -Force ended a lease whose owner process was
+  # alive. Measured 2026-12-20T18:40Z: the scheduled reaper's first call (no -Force) broke agentq/task-1 and
+  # codai/task-1 with chatIdleMin 37.6 / 35.0 and ownerGone=false, exit 0. The holder's own chat giving its
+  # slot back from another shell (byChat) is not a loss and still goes through; anything else needs the
+  # owner gone, or the deliberate second key -ForceLive.
+  if ($foreign -and -not $Force -and -not $ForceLive -and -not $f.byChat -and (P $l 'alive' $true)) {
+    [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)', pid $(P $l 'pid' ''), idle $($l.idleMin)m) and that owner PROCESS is STILL ALIVE. A quiet chat is not proof the holder stopped (a long command ages the chat clock to nothing). A live holder is ended from its own session, or by waiting; stealing it deliberately - the slot is reset and the holder loses its context - needs -ForceLive -Reason '<why>'.")
+    exit 3
+  }
   # A LIVE OWNER PROCESS OUTRANKS -Force (2026-12-16). The chat clock above is a PROXY and it ages to
   # nothing while a long command runs, so "-Force" used to end a lease whose session was still working -
   # that is how a force-release handed a slot (uncommitted work included) to the next lease, and its owner
