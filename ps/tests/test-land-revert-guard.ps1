@@ -80,9 +80,13 @@ $script:cfg = @{ gateSlowSec = 0 }
 Check 'gateSlowSec 0 DISABLES the note (never fires)' (-not (Test-GateSlow 99999)) 'disabled must not fire'
 $script:cfg = @{ gateSlowSec = -1 }
 Check 'a negative gateSlowSec also disables it' (-not (Test-GateSlow 99999)) 'negative must not fire'
+$script:cfg = @{ gateSlowSec = @{ agentq = 60; '*' = 300 } }
+Check 'a gateSlowSec map is read per repo, "*" for the rest' ((Get-GateSlowSec 'agentq') -eq 60 -and (Get-GateSlowSec 'codai') -eq 300 -and (Test-GateSlow 120 'agentq') -and -not (Test-GateSlow 120 'codai')) "agentq=$(Get-GateSlowSec 'agentq') codai=$(Get-GateSlowSec 'codai')"
+$script:cfg = @{ gateSlowSec = @{ agentq = 60 } }
+Check 'a repo absent from the map (and no "*") keeps 900' ((Get-GateSlowSec 'codai') -eq 900 -and (Get-GateSlowSec) -eq 900) "codai=$(Get-GateSlowSec 'codai')"
 $script:cfg = @{}
 # the land must actually CALL the decision, not re-inline it: the whole point of extracting it
-Check 'the land uses Test-GateSlow (not an inline comparison)' (@([regex]::Matches($raw, 'if \(Test-GateSlow \$script:GateSec\)')).Count -eq 1) 'the land must call the pinned function'
+Check 'the land uses Test-GateSlow (not an inline comparison)' (@([regex]::Matches($raw, 'if \(Test-GateSlow \$script:GateSec \$repo\.Name\)')).Count -eq 1) 'the land must call the pinned function'
 Check 'the gate duration is journalled on SUCCESS too (land-gate-ok)' (@([regex]::Matches($raw, "'land-gate-ok'")).Count -ge 1) 'only failures used to be journalled'
 
 # ---- G. the machinery rows may read ONLY what the file defines BEFORE them (2026-12-17) -------------

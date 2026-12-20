@@ -301,6 +301,17 @@ if ((Get-Command Get-CloudDeltaDigest -ErrorAction SilentlyContinue) -and (Get-C
   Check 'an old runner''s result (no sha) is accepted on its id, as unattributed' ($a.ok -and $a.attribution -eq 'unattributed' -and $a.why -match 'older than spec v2') ($a | ConvertTo-Json -Compress)
   $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 64; specV = 9; sha = $null; deltaDigest = $null; reason = 'unsupported spec version' }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg
   Check 'a v2 runner that stopped before the checkout (sha null) is accepted as unattributed' ($a.ok -and $a.attribution -eq 'unattributed' -and $a.why -match 'before the checkout') ($a | ConvertTo-Json -Compress)
+  # DSC-0093: with -Require (config cloudRequireAttribution) a result without sha decides nothing.
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; v = 1; exit = 0; durSec = 3 }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg -Require $true
+  Check 'required: an old runner''s GREEN result (no sha) is rejected' (-not $a.ok -and $a.attribution -eq 'unattributed' -and $a.why -match 'cloudRequireAttribution') ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; v = 1; exit = 1; durSec = 3 }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg -Require $true
+  Check 'required: an old runner''s RED result (no sha) is rejected too' (-not $a.ok) ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 0; sha = $null; deltaDigest = $null }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg -Require $true
+  Check 'required: a green exit with an empty sha is rejected' (-not $a.ok) ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 64; specV = 9; sha = $null; deltaDigest = $null; reason = 'unsupported spec version' }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg -Require $true
+  Check 'required: a v2 runner''s own refusal before the checkout still passes with its exit' ($a.ok -and $a.attribution -eq 'unattributed') ($a | ConvertTo-Json -Compress)
+  $a = Test-CloudResultAttribution -Result (& $res @{ id = 'job-1'; exit = 0; sha = $sha; deltaDigest = $dg }) -JobId 'job-1' -Sha $sha -DeltaDigest $dg -Require $true
+  Check 'required: a verified result is unaffected' ($a.ok -and $a.attribution -eq 'verified') ($a | ConvertTo-Json -Compress)
   # mutation: a check that cannot fail pins nothing - drop the sha comparison and the stale sha must pass
   $mutAtt = $mAtt.Value.Replace('if ($gotSha -and $Sha -and $gotSha -ne $Sha)', 'if ($false)')
   Check 'mutation changed Test-CloudResultAttribution' ($mutAtt -ne $mAtt.Value)
@@ -319,6 +330,7 @@ Check 'the spec is v2 and carries deltaDigest (+ expectTree when computed)' ($pa
 Check 'the result is judged by Test-CloudResultAttribution before it decides the exit' ($patchTxt.Contains('$att = Test-CloudResultAttribution -Result $result -JobId $id -Sha $head -DeltaDigest $deltaDigest') -and $patchTxt.Contains('exit $exitCode')) ''
 Check 'a rejected result journals cloud-stale-result and exits 65' ($patchTxt.Contains("event = 'cloud-stale-result'") -and $patchTxt.Contains('$exitCode = if ($att.ok) { [int]$result.exit } else { 65 }')) ''
 Check 'every cloud-done/cloud-fail row says how it was attributed' ($patchTxt.Contains('attribution = $att.attribution')) ''
+Check 'cloudRequireAttribution (config or env) reaches the verdict' ($patchTxt.Contains("PSObject.Properties['cloudRequireAttribution']") -and $patchTxt.Contains('AGENTQ_CLOUD_REQUIRE_ATTRIBUTION') -and $patchTxt.Contains('-Require $requireAttribution')) ''
 Check 'a HEAD that moved under the submit never marks the workspace down' ($patchTxt.Contains("`$reason -match '^HEAD moved from '")) ''
 
 # 12. The 2026-12-05 exit-64 tax: with `cloudDefaultWhere: cloud` a command naming this Windows machine

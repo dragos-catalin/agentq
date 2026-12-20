@@ -77,6 +77,20 @@ $r = K 1 1272 @() $raLog
 Check 'A: run-all''s FAILED summary wins over a coincidental "timed out" -> red' ($r.kind -eq 'red' -and $r.why -match 'session key, shared janitor') "got: $($r.kind) / $($r.why)"
 $r = K 1 1272 @() "suite x exit=0`n  the push timed out as designed`nTOTAL sec=60 suites=3 failed=0 skipped=0"
 Check 'A: no FAILED summary keeps the old reading (a "timed out" log stays infra)' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
+# MEASURED 2026-12-20 (codai land/devcloud-distributed-1220b): the gate ran 154 s and failed in build-perf,
+# yet the verdict was infra because a PASSING test is named "... a bad interpreter probes to null".
+$bpLog = "[gate:claude-marker] ok default test path resolves under the repo root; a bad interpreter probes to null (2.802347ms)`ngate-run: OK`n[devcloud:stderr]  x gate:land: FAILED in the build-perf artifact sizes - fix the violation above, do not weaken the gate.`nCLOUD-LAND-GATE: FAILED (remote exit 1) - see x.log"
+$r = K 1 168 @() $bpLog
+Check 'A: the gate''s own FAILED marker for ANY stage wins over a test name -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+$r = K 1 168 @() '[gate:claude-marker] ok default test path resolves under the repo root; a bad interpreter probes to null (2.8ms)'
+Check 'A: a test NAME that says "bad interpreter" is not an infra signature' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+$r = K 1 168 @() "all members pass`nCLOUD-LAND-GATE: FAILED (remote exit 1) - see x.log`nthe push timed out as designed"
+Check 'A: CLOUD-LAND-GATE FAILED with remote exit 1 is a content verdict -> red' ($r.kind -eq 'red') "got: $($r.kind) / $($r.why)"
+# MEASURED 2026-12-20 (codai ws6-tracker-mm42): `git diff --check HEAD~1` exits 2 for the errors it lists.
+$r = K 2 0 @() "plan/kodwen-multimodal-plan.csv:9: trailing whitespace.`n+2,MM-10c,recall latency`nplan/kodwen-multimodal-plan.csv:10: trailing whitespace."
+Check 'A: git diff --check''s own list makes exit 2 a content verdict -> red' ($r.kind -eq 'red' -and $r.why -match 'diff --check') "got: $($r.kind) / $($r.why)"
+$r = K 2 12 @() 'usage: gate [-x] <tree>'
+Check 'A: any other exit 2 stays infra' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
 $r = K 1 300 @() "AssertionError: expected 3 to equal 4"
 Check 'A: an assertion log -> red (a real test failure)' ($r.kind -eq 'red') "got: $($r.kind)"
 $r = K 1 300 @('') ''

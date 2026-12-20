@@ -159,6 +159,8 @@
       "land stale base",
       "land capacity",
       "land pregate",
+      "land pregate slots",
+      "land pregate quarantine",
       "land batch",
       "land default gate",
       "land finalize",
@@ -306,6 +308,7 @@
     "dashy": "codai",
     "notai": ["notai", "codai"],
     "freimi": "codai",
+    "adonivo": ["adonivo", "codai"],
     "frontier-kit": "frontiers",
     "frontiers-index": "frontiers",
     "arc-prize-2027": "frontiers",
@@ -320,7 +323,8 @@
     "ramsey-sat": "frontiers",
     "sphere-codes": "frontiers",
     "vesuvius": "frontiers",
-    "wdw-cosmology": "frontiers"
+    "wdw-cosmology": "frontiers",
+    "p-vs-np": "frontiers"
   },
   "cloudRegistry": {
     "devbox": {

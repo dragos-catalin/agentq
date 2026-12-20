@@ -1,7 +1,14 @@
 # ADR 0009 stage 0 (OQ-002 / OQ-003): the land gate runs in the caller's slot on the REBASED result
 # before the land ticket is taken; a tree that already passed the gate is not gated again in the queue.
 # Isolated in %TEMP%; the gate is the fake-gate test double (fails when the tree contains bad.txt).
-param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
+# -Part (2026-12-20): the suite costs one `agentq land` (7-10 s, measured) per case, ~40 of them in a row
+# (355 s alone, 77 checks). The cases fall into three groups that share no state, so run-all starts the
+# file three times, each with its OWN fixture, and the pool runs them side by side. `all` (the default)
+# is the whole suite in one fixture, as before. No check was removed: a + b + c = all.
+#   a = 1-4, 7, 8   (the slot path, the switches, the green ledger - 8 needs the greens of 1/3 and 7)
+#   b = 5-5e, 6-6b  (the shared clone, the scratch pool, dirty slots, the lockfile skip)
+#   c = B1-B2, A, D, C (quarantine, dirty scratch reset, placement, wrong clone)
+param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'), [ValidateSet('all', 'a', 'b', 'c')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqpg-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -20,6 +27,7 @@ foreach ($v in 'FAKE_GATE_HOLD', 'AGENTQ_LAND_NO_PREGATE', 'AGENTQ_NO_GREEN', 'A
 $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'; $env:GIT_COMMITTER_NAME = 't'; $env:GIT_COMMITTER_EMAIL = 't@t'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $fail = 0
+function InPart([string]$p) { $Part -eq 'all' -or $Part -eq $p }
 function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name" } else { Write-Host "FAIL $name $detail" -ForegroundColor Red; $script:fail++ } }
 function AQ { $o = @(& pwsh -NoProfile -File $Aq @args 2>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $o -join "`n" }
 function Gates([string]$rx) { if (Test-Path $env:FAKE_GATE_LOG) { @(Get-Content $env:FAKE_GATE_LOG | Where-Object { $_ -match $rx }) } else { @() } }
@@ -125,6 +133,7 @@ function Stop-Land([int]$maxSec = 90) {
   foreach ($p in $script:bgProcs) { try { if (-not $p.HasExited) { $p.Kill() } } catch {} }
 }
 try {
+  if (InPart 'a') {
   # 1. green path: the gate runs ONCE, in the slot, before the land ticket; the queue does not gate again
   $l1 = Slot 'p1'; Commit $l1 'p1.txt' 'p1' 'p1'
   $head1 = git -C $l1.path rev-parse HEAD
@@ -170,6 +179,8 @@ try {
   Check '4 slot tree alone would pass, the rebased one fails -> exit 6 before the queue' ($code -eq 6 -and (Tip) -eq $before -and -not (Test-Path (Join-Path $l4.path 'bad.txt'))) $o
   git -C $repo fetch -q origin; git -C $repo checkout -q -B dev origin/dev; git -C $repo rm -q bad.txt; git -C $repo commit -qm 'remove bad'; git -C $repo push -q origin dev 2>$null
 
+  }
+  if (InPart 'b') {
   # 5. a land from the SHARED CLONE takes a scratch slot for the pre-gate and gives it back, and a re-land
   #    of an unchanged green tree does not run the gate again (the point of OQ-003: under 1 min in land)
   #    Run as `pg5`, not `test-pg`: this case is about the session that has NO slot of its own.
@@ -330,6 +341,8 @@ try {
   Check '6 lockfile moved on the tip -> skipped (slot modules would be stale), gate in the queue, lands' ($code -eq 0 -and @(Ev 'land-pregate-skipped' 'p7')[0].reason -match 'lockfile' -and @(Gates '^land gate p7').Count -eq 1) $o
   Check '6 ... and the slot was never moved off its branch' ((git -C $l7.path symbolic-ref --short HEAD) -eq 'p7')
 
+  }
+  if (InPart 'a') {
   # 7. switches: env off, config off, -Gate none
   $l8 = Slot 'p8'; Commit $l8 'p8.txt' 'p8' 'p8'
   $env:AGENTQ_LAND_NO_PREGATE = '1'
@@ -357,6 +370,8 @@ try {
   $o = LandFrom $l12.path @('-Branch', 'p12', '-Gate', 'pnpm other:gate', '-Purpose', 'land p12')
   Check '8 another gate command on a new tree runs its own pre-gate' ($code -eq 0 -and @(Gates 'land pregate p12').Count -eq 1) $o
 
+  }
+  if (InPart 'c') {
   # B1. a topic whose PRE-GATE failed is QUARANTINED (a per-repo negative ledger) and comes back as soon as
   #     a fresh explicit land passes its pre-gate. Without it, the topic was re-absorbed into the next
   #     holder's cap-1 batch on every turn (measured 2026-11-23: one red topic held land:<repo> 60+ min).
@@ -494,6 +509,7 @@ exit 0
   $wcev = @(Ev 'land-wrong-clone' 'dev')
   Check 'C ... journal land-wrong-clone names the resolved clone, the owner clone and the slot' ($wcev.Count -eq 1 -and "$($wcev[0].clone)" -match [regex]::Escape($other) -and "$($wcev[0].owner)" -match [regex]::Escape($repo)) (Ev 'land-wrong-clone' | ConvertTo-Json -Compress)
   Check 'C ... nothing was queued and no gate ran' (@(Journal | Where-Object { $_.event -eq 'queued' -and "$($_.resource)" -eq "land:$repoName" }).Count -eq $nQ -and @(Gates '.').Count -eq $nG) ("queued now=$(@(Journal | Where-Object { $_.event -eq 'queued' -and "$($_.resource)" -eq "land:$repoName" }).Count) was=$nQ ; gates now=$(@(Gates '.').Count) was=$nG")
+  }
 } finally {
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_TREE_LOG', 'FAKE_GATE_WHERE_LOG', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_ADMISSION', 'AGENTQ_NO_FLAKES', 'AGENTQ_NO_POSTLAND', 'AGENTQ_LAND_BATCH', 'AGENTQ_LAND_NO_PREGATE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
   cmd /c rmdir /s /q "`"$tmp`"" 2>$null

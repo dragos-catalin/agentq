@@ -2894,17 +2894,18 @@ function Get-GateKey([string]$tree, [string]$gate) {
 function Get-GreenFile([string]$repoName) { Join-Path (Join-Path $Root 'green') ((Safe $repoName) + '.json') }
 # How long a gate may run before the land SAYS SO (2026-12-16). Owner ask: a gate over ~15 min must be
 # visible from the machinery, not from another agent's report. Config `gateSlowSec` (default 900); a value
-# of 0 or less disables the note. Two pure functions rather than an inline comparison, because a decision
+# of 0 or less disables the note; a map { <repo>: sec, "*": sec } sets it per repo. Two pure functions rather than an inline comparison, because a decision
 # that lives inside `Invoke-LandSet` cannot be pinned without running a whole land - and this one shipped
 # unhitched once already.
-function Get-GateSlowSec {
+function Get-GateSlowSec([string]$repoName = '') {
   $c = Get-Config
   $v = if ($c -and $c.ContainsKey('gateSlowSec')) { $c['gateSlowSec'] } else { 900 }
+  if ($v -is [Collections.IDictionary]) { $v = if ($repoName -and $v.Contains($repoName)) { $v[$repoName] } elseif ($v.Contains('*')) { $v['*'] } else { 900 } }
   if ($null -eq $v) { return 900.0 }
   [double]$v
 }
-function Test-GateSlow([double]$sec) {
-  $limit = Get-GateSlowSec
+function Test-GateSlow([double]$sec, [string]$repoName = '') {
+  $limit = Get-GateSlowSec $repoName
   [bool]($limit -gt 0 -and $sec -gt $limit)
 }
 # The surfaces the repo's LAND RESOLVER/FINALIZER REGENERATES, where a merge conflict is not a conflict:
@@ -3421,6 +3422,11 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   $infraCodes[65] = 'the lane could not attest the submitted work (refused checkout or a stale result)'
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
+  # `git diff --check` answers 2 FOR the whitespace errors it lists, so that list is a content verdict
+  # (measured 2026-12-20, codai ws6-tracker-mm42: two `trailing whitespace` rows read as "could not start").
+  if ($ExitCode -eq 2 -and $LogText -and $LogText -match '(?m)^\S[^\r\n:]*:\d+: (trailing whitespace|space before tab in indent|indent with spaces|new blank line at EOF|leftover conflict marker)\.?\s*$') {
+    return @{ kind = 'red'; why = 'git diff --check listed whitespace errors (its exit 2 is a content verdict)' }
+  }
   if ($infraCodes.ContainsKey($ExitCode)) { return @{ kind = 'infra'; why = "exit $ExitCode - $($infraCodes[$ExitCode])" } }
   # MEASURED 2026-12-16: the platform gate RAN, executed its members and reported a real failure -
   # `gate-run: FAILED` / `✗ gate:land: FAILED in the platform gate` - and the verdict still came back
@@ -3430,7 +3436,8 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   # the machine is at fault, so it re-lands instead of fixing the red member. A positive marker that the
   # gate itself produced a content verdict therefore WINS over any coincidental substring: the machinery
   # demonstrably worked, so whatever failed is content. Kept narrow (the platform runner's own lines).
-  if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate')) {
+  # 2026-12-20: the marker names WHICHEVER stage failed (`gate:land: FAILED in the build-perf artifact sizes`).
+  if ($LogText -and ($LogText -match '(?m)^gate-run:\s*FAILED\s*$' -or $LogText -match '(?i)FAILED in the platform gate' -or $LogText -match '\bgate:[\w-]+: FAILED in \S' -or $LogText -match '(?m)^CLOUD-LAND-GATE: FAILED \(remote exit 1\)')) {
     return @{ kind = 'red'; why = 'the platform gate ran and reported FAILED (a member is red; no member name was parsed)' }
   }
   # The agentq land gate is run-all.ps1 itself, and its summary names the red suites (`FAILED: a, b` after
@@ -3454,7 +3461,7 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
     # that legitimately probes a missing file, a checker naming the path it wants), so it reclassified real
     # content failures as infra - measured on the codai platform gate. Only the SHELL-level forms mean "the
     # runner could not start the command", and each is anchored to the interpreter/exec failure itself.
-    @{ re = '(?i)bad interpreter|"/usr/bin/env:" .*no such file or directory|(?m)^[^\r\n]{0,200}:\s*not found\s*$|cannot execute binary file|Exec format error'; why = 'the runner could not start the command' }
+    @{ re = '(?i): bad interpreter\b|"/usr/bin/env:" .*no such file or directory|(?m)^[^\r\n]{0,200}:\s*not found\s*$|cannot execute binary file|Exec format error'; why = 'the runner could not start the command' }
     @{ re = '(?i)out of memory|cannot allocate memory|\bOOM\b'; why = 'the runner ran out of memory' }
     @{ re = '(?i)authentication failed|could not read from remote|not on the remote|non-fast-forward'; why = 'a git network step failed' }
   )
@@ -4237,9 +4244,9 @@ function Invoke-LandSet([object[]]$set) {
         # of 1 MB build logs - and the owner learned that a land took ~2 h from ANOTHER agent's report
         # rather than from the machinery. A row per run is also what makes a slow gate answerable: compare
         # it against `gateSlowSec` and say so, naming the threshold and the tool that lists the members.
-        $slowSec = Get-GateSlowSec
+        $slowSec = Get-GateSlowSec $repo.Name
         Write-Journal @{ event = 'land-gate-ok'; resource = $res; branch = $names; durSec = $script:GateSec; narrowed = [bool]$narrowed; where = "$env:AGENTQ_WHERE"; reason = $Gate; repo = $repo.Name }
-        if (Test-GateSlow $script:GateSec) {
+        if (Test-GateSlow $script:GateSec $repo.Name) {
           Write-Output "land: NOTE - the gate took $([int]($script:GateSec / 60)) min ($($script:GateSec) s), over the $([int]($slowSec / 60)) min budget (gateSlowSec)$(if ($narrowed) { ' even though it was narrowed against the pre-gate tree' }). Rank the members with: agentq timings -Last 3"
         }
       }

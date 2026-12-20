@@ -27,7 +27,8 @@ WHAT TRAVELS (git delta, never the whole tree)
           patch). A v2 runner refuses a checkout that does not match (exit 65, the command never runs) and
           binds result.json to id + sha + deltaDigest + tree. A result whose id, sha or deltaDigest is not
           this submission's is REJECTED (journal cloud-stale-result, exit 65); one from a runner older than
-          v2 (no sha) is accepted on its id and journalled attribution=unattributed.
+          v2 (no sha) is accepted on its id and journalled attribution=unattributed - or REJECTED (65) once
+          config cloudRequireAttribution (true | ["<ws>", ...]) is on.
 RETRY The unusable-base failure is recovered from, not reported: the claim loses the one sha this run
   proved unapplicable and the job is re-submitted ONCE with a FULL bundle (see the RETRY note at the
   failure path). -FullBundle asks for the same thing up front, without spending the failed attempt.
@@ -289,7 +290,7 @@ function Test-CloudResultAttribution {
   # deltaDigest, when it carries them, must be the ones submitted. A result without sha comes from a runner
   # older than spec v2: accepted on the id alone, reported as unattributed. A runner that refused a
   # mismatching checkout reports what it FOUND, so its refusal fails here too - with the runner's reason.
-  param($Result, [string]$JobId, [string]$Sha, [string]$DeltaDigest)
+  param($Result, [string]$JobId, [string]$Sha, [string]$DeltaDigest, [bool]$Require = $false)
   $field = { param($n) $p = $Result.PSObject.Properties[$n]; if ($p -and $null -ne $p.Value) { "$($p.Value)" } else { '' } }
   $rid = & $field 'id'
   if ($rid -cne $JobId) { return [pscustomobject]@{ ok = $false; attribution = 'stale'; why = "result.id '$rid' is not job '$JobId'" } }
@@ -305,8 +306,13 @@ function Test-CloudResultAttribution {
     return [pscustomobject]@{ ok = $false; attribution = 'stale'; why = $why }
   }
   if (-not $gotSha) {
-    $why = if ($Result.PSObject.Properties['sha']) { 'result.sha is empty (the runner stopped before the checkout): accepted on the job id alone' } else { 'result.json carries no sha (a runner older than spec v2): accepted on the job id alone' }
-    return [pscustomobject]@{ ok = $true; attribution = 'unattributed'; why = $why }
+    $hasSha = [bool]$Result.PSObject.Properties['sha']
+    $what = if ($hasSha) { 'result.sha is empty (the runner stopped before the checkout)' } else { 'result.json carries no sha (a runner older than spec v2)' }
+    # -Require (config cloudRequireAttribution): only a v2 runner's own refusal (sha null, non-zero exit) passes.
+    if ($Require -and -not ($hasSha -and (& $field 'exit') -ne '0')) {
+      return [pscustomobject]@{ ok = $false; attribution = 'unattributed'; why = "${what}: rejected, cloudRequireAttribution is on and nothing binds this result to the submitted work" }
+    }
+    return [pscustomobject]@{ ok = $true; attribution = 'unattributed'; why = "${what}: accepted on the job id alone" }
   }
   [pscustomobject]@{ ok = $true; attribution = 'verified'; why = '' }
 }
@@ -1226,7 +1232,14 @@ try {
   # ATTRIBUTION (spec v2): only a result that IS this submission's may decide the run. A stale or foreign
   # result.json - another id, another sha, another delta - is journalled and the run counts as FAILED (65,
   # not its exit: that exit belongs to some other work). The runner's own refusal reason is carried along.
-  $att = Test-CloudResultAttribution -Result $result -JobId $id -Sha $head -DeltaDigest $deltaDigest
+  # Config cloudRequireAttribution: true | false | ["<ws>", ...] (default false until every runner is v2); env AGENTQ_CLOUD_REQUIRE_ATTRIBUTION=1.
+  $requireAttribution = "$($env:AGENTQ_CLOUD_REQUIRE_ATTRIBUTION)" -match '^(?i)(1|true)$'
+  $cfgA = Get-Variable -Name cfgObj -ValueOnly -ErrorAction SilentlyContinue
+  if (-not $requireAttribution -and $cfgA -and $cfgA.PSObject.Properties['cloudRequireAttribution']) {
+    $rv = $cfgA.PSObject.Properties['cloudRequireAttribution'].Value
+    $requireAttribution = if ($rv -is [array]) { "$Ws" -in @($rv | ForEach-Object { "$_" }) } else { $rv -eq $true -or "$rv" -match '^(?i)(1|true)$' }
+  }
+  $att = Test-CloudResultAttribution -Result $result -JobId $id -Sha $head -DeltaDigest $deltaDigest -Require $requireAttribution
   $rf = { param($n) $p = $result.PSObject.Properties[$n]; if ($p -and $null -ne $p.Value) { "$($p.Value)" } else { '' } }
   $runnerReason = & $rf 'reason'
   $exitCode = if ($att.ok) { [int]$result.exit } else { 65 }

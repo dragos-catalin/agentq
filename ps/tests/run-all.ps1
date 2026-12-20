@@ -255,7 +255,13 @@ $suites = [ordered]@{
   # ADR 0009 (tracker OQ-*): a suite whose file is not there yet is a SKIP, not a failure
   'lease chat'      = @('-File', (Join-Path $PSScriptRoot 'test-lease-chat.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   'lease liveness' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-lease-liveness.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
-  'land pregate'    = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-20: ONE file, THREE suites. The suite's time is the cost of each `agentq land` (7-10 s,
+  # measured), repeated ~40 times in a row: 355 s alone, 77 checks. Its cases fall into three groups that
+  # share no state, so each key below runs one group (-Part) in its own TEMP fixture and the pool runs
+  # them side by side. Same file, same checks (a + b + c = all), so the install map needs no new entry.
+  'land pregate'    = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Part', 'a')
+  'land pregate slots' = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Part', 'b')
+  'land pregate quarantine' = @('-File', (Join-Path $PSScriptRoot 'test-land-pregate.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Part', 'c')
   # 2026-11-26: the pre-gate fetched only `origin/$Onto`, so on any path that did NOT rent a slot it
   # resolved the topic from whatever the clone had fetched last. Round 7 landed from a slot the session
   # already held, the gate judged a tree 1737 commits behind origin/main and quarantined a healthy topic.
@@ -765,7 +771,7 @@ function Get-SuiteTimeoutSec([string]$k) {
   # 25, reported as `exit=1 pass=47 fail=0` - killed, never judged, and a killed suite is marked FAILED,
   # which then reads as a red topic. The cost is the BOX (its own cost alone on a quiet machine is ~300 s),
   # so the cap has to be generous enough that only a genuine wedge hits it.
-  if ($k -eq 'land pregate') { return ([int]$TimeoutMin * 60) * 3 }
+  if ($k -in 'land pregate', 'land pregate slots', 'land pregate quarantine') { return ([int]$TimeoutMin * 60) * 3 }
   return ([int]$TimeoutMin * 60)
 }
 # finish one pooled suite: wait (or kill on timeout), print, and answer whether it failed
