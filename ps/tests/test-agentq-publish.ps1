@@ -18,6 +18,22 @@ $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name" } else { Write-Host "FAIL $name $detail" -ForegroundColor Red; $script:fail++ } }
 function AQ { $o = @(& pwsh -NoProfile -File $Aq @args 2>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $o -join "`n" }
 function W([string]$f, [string]$t) { [IO.File]::WriteAllText($f, $t) }
+# A setup push whose result is thrown away (`git push -q origin main 2>$null`) turns a failed push into a
+# WRONG verdict several lines later. Measured 2026-12-20 in a land gate (pool of 4): case 10 reported
+# `nothing to publish - origin/main already has these 1 path(s) as on disk` for the -Force delete, which is
+# what publish correctly answers when g.txt never reached origin/main; the same suite was 43/0 alone twice.
+# PushMain keeps git's own output, retries ONCE and says so on an INFO line, and throws when both attempts
+# fail - a broken setup is then reported as a broken setup, never as a publish regression.
+function PushMain([string]$what) {
+  $out = ''; $c = 0
+  foreach ($try in 1, 2) {
+    $out = (@(& git -C $repo push -q origin main 2>&1 | ForEach-Object { "$_" }) -join ' | '); $c = $LASTEXITCODE
+    if ($c -eq 0) { return }
+    Write-Host "INFO ${what}: git push origin main failed (attempt $try, exit $c): $out"
+    Start-Sleep -Seconds 2
+  }
+  throw "${what}: git push origin main failed twice (exit $c): $out"
+}
 
 $bare = Join-Path $tmp 'origin.git'; $repo = Join-Path $tmp 'repo'; $other = Join-Path $tmp 'other'
 git init -q --bare -b main $bare
@@ -158,8 +174,11 @@ try {
   #    from disk must be refused (exit 4) - never silently turned into an index deletion that drops
   #    the file from the target branch while printing PUBLISH_EXIT=0.
   git -C $repo fetch -q origin; git -C $repo checkout -q -f -B main origin/main 2>$null
-  W "$repo\g.txt" "g`n"; git -C $repo add g.txt; git -C $repo commit -qm g; git -C $repo push -q origin main 2>$null
+  W "$repo\g.txt" "g`n"; git -C $repo add g.txt; git -C $repo commit -qm g
+  PushMain 'case 10 setup (g.txt)'
   git -C $repo fetch -q origin
+  # The case is only meaningful when origin/main HAS g.txt: otherwise "delete g.txt" equals the tip tree.
+  if (-not "$(git -C $repo rev-parse --verify -q 'origin/main:g.txt' 2>$null)".Trim()) { throw "case 10 setup: origin/main has no g.txt after commit + push + fetch (local HEAD $(git -C $repo rev-parse --short HEAD), origin/main $(git -C $repo rev-parse --short origin/main))" }
   Remove-Item "$repo\g.txt" -Force -ErrorAction SilentlyContinue
   if (Test-Path "$repo\g.txt") { throw "case 10 setup: g.txt is still on disk, the drop under test did not happen" }
   $mainBefore = "$(git -C $repo rev-parse origin/main)".Trim()
