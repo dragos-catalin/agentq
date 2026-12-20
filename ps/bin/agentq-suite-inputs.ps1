@@ -66,6 +66,7 @@ $script:AqSuiteInputMap = [ordered]@{
     # a take-over is announced per CHAT (slot-takeover-chat); the reset that destroys a slot's unsaved
     # work runs inside Initialize-Slot (agentq-v2) reached through the agentq.ps1 dispatch.
     'takeover chat'           = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-slot-takeover-chat.ps1')
+    'lease fresh work'        = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/hooks/guard-tooluse.ps1', 'ps/tests/test-lease-fresh-work.ps1')
     'lease liveness'          = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/bin/agentq-jobs-lib.ps1', 'ps/tests/test-agentq-lease-liveness.ps1')
     # the SPAWN SHAPE of a lease (round 2/3 of the spawn cut): the repo resolution and Initialize-Slot
     # spawns live in agentq.ps1 (Get-RepoInfo) + agentq-v2.ps1 (Initialize-Slot).

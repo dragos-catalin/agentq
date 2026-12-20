@@ -467,6 +467,23 @@ if ($chatId -and $env:AGENTQ_NO_CHAT_KEEPALIVE -ne '1') {
         [IO.File]::WriteAllText($chatFile, (@{ chat = $chatId; leases = @($rows) } | ConvertTo-Json -Compress -Depth 4), $utf8G)
       } elseif ([IO.File]::Exists($chatFile)) { [IO.File]::Delete($chatFile) }
     } elseif ($bound.Count) { [IO.File]::SetLastWriteTimeUtc($chatFile, $nowG) }
+    # (2b) 2026-12-20: an edit inside a slot that has NO lease - the chat's lease ended and it was never told.
+    if ($isEditTool -and $touchesWt) {
+      $seenNl = @{}
+      foreach ($m in [regex]::Matches($touchNorm, ([regex]::Escape($wtRootN) + '([A-Za-z0-9._-]+)[\\/]([A-Za-z0-9._-]+)[\\/]'), 'IgnoreCase')) {
+        $rpNl = $m.Groups[1].Value; $slNl = $m.Groups[2].Value; $keyNl = "$rpNl--$slNl"
+        if ($seenNl[$keyNl]) { continue }; $seenNl[$keyNl] = $true
+        if ([IO.File]::Exists((Join-Path (Join-Path $script:LeaseRootG $rpNl) "$slNl.json"))) { continue }
+        if (-not [IO.File]::Exists((Join-Path (Join-Path (Join-Path $script:WtRootG $rpNl) $slNl) '.git'))) { continue }
+        # additionalContext is billed on every call: say it once per chat and slot in 10 minutes
+        $mkNl = Join-Path $chatDir ('.nolease-' + (("$chatId--$keyNl") -replace '[^A-Za-z0-9._-]', '_'))
+        if ([IO.File]::Exists($mkNl) -and ($nowG - [IO.File]::GetLastWriteTimeUtc($mkNl)).TotalMinutes -lt 10) { continue }
+        [void][IO.Directory]::CreateDirectory($chatDir)
+        [IO.File]::WriteAllText($mkNl, '', $utf8G)
+        if (-not $script:WarnNotes) { $script:WarnNotes = [System.Collections.Generic.List[string]]::new() }
+        $script:WarnNotes.Add("agentq: NO LEASE on $rpNl/$slNl - this edit writes into a slot nobody holds (your lease ended or was broken). Any chat's next 'agentq lease' may be handed this tree and reset it. Run 'agentq lease' again before writing more, and 'agentq recover' lists the backups of what a reset displaced.")
+      }
+    }
     # (3) who releases: `agentq unlease -LeaseId x` typed by a chat is recorded next to the lease, so the
     # journal can tell "the worker gave its slot back from another shell" from "someone else took it".
     # A chat that holds a lease often releases it from a script file (a cleanup or handoff script), and
