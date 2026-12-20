@@ -240,6 +240,18 @@ $suites = [ordered]@{
   # half pins the contract that makes case 5 meaningful either way. Paired with the install.ps1 map entry
   # in this same slice - 'install wiring' pins the two lists together.
   'resident deadline' = @('-File', (Join-Path $PSScriptRoot 'test-resident-deadline.ps1'))
+  # 2026-12-20: the two serial-only suites below sit HERE, ahead of `land pregate`, on purpose. They used
+  # to follow it (`lease spawns` after `slot budget`, `install` after `hook reachability`), and a barrier
+  # drains the pool first - so the gate sat on `land pregate` (338 s) with 3 of 4 slots empty (measured:
+  # every other suite of that wave done by ~18:52, the barrier started at 18:55:24). With no barrier after
+  # it, `land pregate` runs beside the rest of the list instead of in front of an empty pool.
+  # 2026-11-27: the SPAWN SHAPE of a lease. The 10.33 -> 7.5 spawn/lease cut is invisible to every
+  # behavioural test (the slot still ends up right; it just costs two fewer `git` processes), so a
+  # `git.cmd` shim on PATH records the calls and pins the shape: a re-lease must run NO `worktree list`
+  # and resolve the repo with ONE combined rev-parse. Its second arm is a mutation control, so the
+  # shape check is proven to bite the regression it names.
+  'lease spawns'   = @('-File', (Join-Path $PSScriptRoot 'test-lease-spawns.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'install'         = @('-File', (Join-Path $PSScriptRoot 'test-install.ps1'), '-Src', $root)
   # ADR 0009 (tracker OQ-*): a suite whose file is not there yet is a SKIP, not a failure
   'lease chat'      = @('-File', (Join-Path $PSScriptRoot 'test-lease-chat.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   'lease liveness' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-lease-liveness.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
@@ -285,12 +297,6 @@ $suites = [ordered]@{
   # 2026-11-23: elastic scratch slots (an index beyond the floor needs room) + the resource-derived
   # machine task-slot budget (AGENTQ_TEST_SLOT_BUDGET injects the measurement).
   'slot budget'    = @('-File', (Join-Path $PSScriptRoot 'test-slot-budget.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
-  # 2026-11-27: the SPAWN SHAPE of a lease. The 10.33 -> 7.5 spawn/lease cut is invisible to every
-  # behavioural test (the slot still ends up right; it just costs two fewer `git` processes), so a
-  # `git.cmd` shim on PATH records the calls and pins the shape: a re-lease must run NO `worktree list`
-  # and resolve the repo with ONE combined rev-parse. Its second arm is a mutation control, so the
-  # shape check is proven to bite the regression it names.
-  'lease spawns'   = @('-File', (Join-Path $PSScriptRoot 'test-lease-spawns.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-27: the MACHINE-WIDE gate bound (`gate:machine`). A heavy land pre-gate used to take only
   # `verify:<repo>` (cap 1 PER REPO), so N repos ran N ~90-fork gates at once - 13 concurrent gates were
   # measured on this machine on 2026-11-26. A capacity bound is easy to write and easy to fake (always
@@ -316,7 +322,6 @@ $suites = [ordered]@{
     # shipped unreached for months because nothing checked. Paired with the gateSuites.agentq entry in
     # bin\agentq-config.json; the install.ps1 map entry is what 'install wiring' also requires.
     'hook reachability' = @('-File', (Join-Path $PSScriptRoot 'test-hook-reachability.ps1'))
-  'install'         = @('-File', (Join-Path $PSScriptRoot 'test-install.ps1'), '-Src', $root)
   # 2026-11-21 (ADR 0014): take-over + `recover` safety net, the commit/push split (D1), the
   # per-session fair share of a resource (D4). Without these lines the suites existed and never ran.
   'recover'         = @('-File', (Join-Path $PSScriptRoot 'test-agentq-recover.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
@@ -776,7 +781,18 @@ function Finish-Suite($j) {
   [bool](Report-Suite $r.Name $r.Code $r.TimedOut $r.Sec @(Read-LogLines $r.Log) $r.Log $r.T0 $r.T1)
 }
 function Drain-Pool {
-  foreach ($j in @($running)) {
+  # Finish in EXIT order, not start order (2026-12-20). Complete-Suite reads the stopwatch and stamps t1
+  # when it is CALLED, and the old loop waited on the oldest suite first - so every suite that had already
+  # exited was charged the oldest one's remaining time. Measured in one land gate: `status readonly` 285 s,
+  # `journal ts` 268 s and `slot budget` 266 s, all with t1=18:55:24 (the second `land pregate` ended);
+  # alone they take 29.5 s, 2.1 s and 65.1 s. `agentq timings` then ranked them as the slowest suites.
+  while ($script:running.Count) {
+    $j = $null
+    foreach ($c in @($script:running)) {
+      $expired = $c.TimeoutSec -gt 0 -and $c.Sw.Elapsed.TotalSeconds -gt $c.TimeoutSec
+      if ($c.Proc.HasExited -or $expired) { $j = $c; break }
+    }
+    if (-not $j) { Start-Sleep -Milliseconds 200; continue }
     $script:running = @($script:running | Where-Object { $_ -ne $j })
     if (Finish-Suite $j) { $script:bad += $j.Name }
   }
