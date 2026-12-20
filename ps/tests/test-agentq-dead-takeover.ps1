@@ -25,7 +25,8 @@ $sleeper = $null
 function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name"; $script:pass++ } else { Write-Host "FAIL $name $detail" -ForegroundColor Red; $script:fail++ } }
 function AQ { $o = @(& pwsh -NoProfile -File $Aq @args 2>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $o -join "`n" }
 function AQJson { $o = @(& pwsh -NoProfile -File $Aq @args 2>$null | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; ($o -join "`n") }
-function Set-Cfg([string]$json) { [IO.File]::WriteAllText($cfg, $json) }
+# slotFreshWorkMin 0: case (b) leaves a dirty tree and Clear-Leases drops its record; (c) expects task-1 back (test-lease-fresh-work owns the deferral).
+function Set-Cfg([string]$json) { [IO.File]::WriteAllText($cfg, ($json -replace '^\{', '{"slotFreshWorkMin":0,')) }
 function LFile([string]$slot) { Join-Path $env:AGENTQ_HOME "leases\repo\$slot.json" }
 function Lease([string]$slot) { Get-Content (LFile $slot) -Raw | ConvertFrom-Json }
 function Clear-Leases { Get-ChildItem (Join-Path $env:AGENTQ_HOME 'leases\repo') -Filter '*.json*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
