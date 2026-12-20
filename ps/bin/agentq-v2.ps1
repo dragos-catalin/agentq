@@ -813,6 +813,22 @@ function Test-SlotHasWork([string]$path) {
   $has
 }
 function Test-GitClean([string]$path) { -not @(& git --no-optional-locks -C $path status --porcelain --untracked-files=normal 2>$null | Where-Object { $_ }).Count }
+# A dirty path written within `slotFreshWorkMin` (default 30; 0 disables): someone is still working in this tree.
+function Test-SlotFreshWork([string]$path) {
+  if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $false }
+  $min = [double](P (Get-Config) 'slotFreshWorkMin' 30)
+  if ($min -le 0) { return $false }
+  try {
+    $cut = [DateTime]::UtcNow.AddMinutes(-$min)
+    foreach ($ln in @(& git --no-optional-locks -C $path status --porcelain --untracked-files=normal 2>$null | Where-Object { $_ -and $_.Length -gt 3 } | Select-Object -First 400)) {
+      $rel = $ln.Substring(3); $ar = $rel.IndexOf(' -> '); if ($ar -ge 0) { $rel = $rel.Substring($ar + 4) }
+      $fp = Join-Path $path $rel.Trim().Trim('"')
+      if ([IO.File]::Exists($fp)) { if ([IO.File]::GetLastWriteTimeUtc($fp) -gt $cut) { return $true } }
+      elseif ([IO.Directory]::Exists($fp)) { if ([IO.Directory]::GetLastWriteTimeUtc($fp) -gt $cut) { return $true } }
+    }
+  } catch {}
+  $false
+}
 # Tracked-only cleanliness: a TRACKED modification disqualifies a slot as a gate tree (the gate would judge
 # files that are not the topic's, and `git checkout --detach` could carry or refuse them). Non-ignored
 # UNTRACKED files do not: checkout never removes them, and the caller that owns them is the one landing.
@@ -1354,8 +1370,14 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
       else { @($role) }
       $capHit = $false
       $budgetHit = $false
-      foreach ($s in $cands) {
-        $cur = $leases | Where-Object { $_.slot -eq $s } | Select-Object -First 1
+      # 2026-12-20 (codai/task-1): an UNLEASED task slot with fresh unsaved work is tried LAST - its chat lost
+      # the lease to the reaper and is still writing there. A deferred slot is re-queued once, so it is still
+      # handed out (backed up, announced) when nothing else is free.
+      $queue = [System.Collections.Generic.List[string]]::new(); foreach ($c in $cands) { $queue.Add("$c") }
+      $deferred = @{}
+      for ($qi = 0; $qi -lt $queue.Count; $qi++) {
+        $s = $queue[$qi]
+        $cur = if ($deferred.ContainsKey($s)) { $null } else { $leases | Where-Object { $_.slot -eq $s } | Select-Object -First 1 }
         # TASK 2: capture the chats of the lease we are about to take over BEFORE it is expired.
         # Expire-Lease -> Remove-LeaseRecord deletes the <lease>.json.chat sidecar, so reading it later (in
         # New-Lease, after the reset) always came back empty: measured 2026-11-27, holderChats=[] and every
@@ -1429,6 +1451,15 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
           $cur = $null
         }
         if ($cur) { continue }
+        if ($role -eq 'task' -and -not $slot -and -not $deferred.ContainsKey($s) -and (Test-SlotFreshWork (Get-SlotPath $repoName $s))) {
+          $deferred[$s] = $true; $queue.Add($s)
+          if (-not (Get-Variable -Name FreshDeferSaid -Scope Script -ErrorAction SilentlyContinue)) { $script:FreshDeferSaid = @{} }
+          if (-not $script:FreshDeferSaid.ContainsKey($s)) {
+            $script:FreshDeferSaid[$s] = $true
+            Write-Journal @{ event = 'slot-defer-fresh-work'; resource = "slot:${repoName}:$s"; by = $Session; purpose = $purpose; repo = $repoName }
+          }
+          continue
+        }
         if ($role -eq 'task') {
           $taskN = Get-TaskLeaseCount
           if ($taskN -ge $agl.limit) { $capHit = $true; break }

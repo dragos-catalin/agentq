@@ -23,7 +23,8 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Writ
 function AQ { $o = @(& pwsh -NoProfile -File $Aq @args 2>&1 | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; $o -join "`n" }
 # stdout only: `who -Json` writes its JSON to stdout, notices go to stderr.
 function AQJson { $o = @(& pwsh -NoProfile -File $Aq @args 2>$null | ForEach-Object { "$_" }); $script:code = $LASTEXITCODE; ($o -join "`n") }
-function Set-Cfg([string]$json) { [IO.File]::WriteAllText($cfg, $json) }
+# slotFreshWorkMin 0: sections drop the lease record over a dirty tree and expect task-1 back (test-lease-fresh-work owns the deferral).
+function Set-Cfg([string]$json) { [IO.File]::WriteAllText($cfg, ($json -replace '^\{', '{"slotFreshWorkMin":0,')) }
 function LFile([string]$slot) { Join-Path $env:AGENTQ_HOME "leases\repo\$slot.json" }
 function Clear-Leases { Get-ChildItem (Join-Path $env:AGENTQ_HOME 'leases\repo') -Filter '*.json*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
 function Leases { $env:AGENTQ_SESSION = 'observer'; @((AQJson who -Json | ConvertFrom-Json).leases) }
