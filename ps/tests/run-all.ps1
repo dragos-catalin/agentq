@@ -329,6 +329,8 @@ $suites = [ordered]@{
   #  - slot takeover chat: a take-over is announced per CHAT, not per session, so a sibling chat of the
   #    same session can no longer reset a slot over another chat's unsaved work in silence.
   'takeover chat'   = @('-File', (Join-Path $PSScriptRoot 'test-slot-takeover-chat.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  #  - lease fresh work: an unleased task slot with fresh unsaved work is handed out last.
+  'lease fresh work' = @('-File', (Join-Path $PSScriptRoot 'test-lease-fresh-work.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
   #  - args comma: `pwsh -File agentq.ps1 -Repo a,b` binds ONE comma-containing string, so a filter built
   #    from it matches nothing and reads as "no such work"; the single-value parameters now refuse it.
   'args comma'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-args-comma.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
