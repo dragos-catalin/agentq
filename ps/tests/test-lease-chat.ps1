@@ -272,6 +272,15 @@ try {
     if ($line.Count) { $lid = ("$($line[0])" -replace '^LID=', '').Trim() }
   }
   Check '8 the live owner process really took a lease (its pid is alive in the lease file)' ([bool]$lid -and -not $owner.HasExited) "lid='$lid' exited=$($owner.HasExited)"
+  # 2026-12-20: the same live owner, NO -Force, and no live chat on the lease (this owner never made a tool
+  # call, so the chat guard has nothing to refuse). This is the call the scheduled reaper makes first, and it
+  # used to release with exit 0 while the owner process was alive. The engine's `alive` reads both ways in
+  # this fixture (see below), so the assertion that holds in both worlds: the call is refused and the lease
+  # survives, OR it released and the journal row itself says the owner was gone (ownerGone=true).
+  $o = AQ unlease -Repo $lc.path -LeaseId $lid -Slot $la.slot -Reason 'quiet chat, live owner, no -Force'
+  $refused0 = ($code -eq 3 -and $o -match 'NOT released' -and $o -match 'STILL ALIVE')
+  $br0 = Journal 'lease-break' | Select-Object -Last 1
+  Check '8 a foreign break WITHOUT -Force never ends a lease whose owner process is alive' (($refused0 -and (Test-Path -LiteralPath $lf)) -or ($code -eq 0 -and $br0 -and $br0.ticket -eq $lid -and $br0.ownerGone -eq $true)) "code=$code refused=$refused0 survived=$(Test-Path -LiteralPath $lf) :: $o | $($br0 | ConvertTo-Json -Compress)"
   $o = AQ unlease -Repo $lc.path -LeaseId $lid -Slot $la.slot -Force -Reason 'live owner steal'
   # THE CONTRACT (agentq-v2.ps1 ~1877-1890, two independent guards, and the outcome depends on `alive`):
   #   chat guard     : foreign AND NOT -Force AND chat live            -> exit 3 "NOT released"
