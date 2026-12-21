@@ -41,6 +41,13 @@ if ! mountpoint -q /work; then
   fi
 fi
 id dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
+# The home of `dev` must belong to `dev`. On ws-agentq-lx-b1 it does not: three boots in a row died on a
+# different path under it, each with "Permission denied" and `set -e` ending the bootstrap before the
+# runner agent - ~/.config/pnpm (2026-12-17 to 2026-12-21), ~/.cargo/bin (2026-12-21 06:12 UTC) and
+# ~/.profile ("could not amend shell profile", 2026-12-21 06:25 UTC). Fix the owner of the whole home once
+# instead of one path per boot; the per-path chowns below stay as a second line. /work is a separate mount.
+mkdir -p /home/dev
+chown -R dev:dev /home/dev
 chown dev:dev /work
 
 if [ ! -f /opt/devcloud/.installed-$NODE_VERSION-$PNPM_VERSION ]; then
