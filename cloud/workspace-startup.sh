@@ -41,6 +41,13 @@ if ! mountpoint -q /work; then
   fi
 fi
 id dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
+# The home of `dev` must belong to `dev`. On ws-agentq-lx-b1 it does not: three boots in a row died on a
+# different path under it, each with "Permission denied" and `set -e` ending the bootstrap before the
+# runner agent - ~/.config/pnpm (2026-12-17 to 2026-12-21), ~/.cargo/bin (2026-12-21 06:12 UTC) and
+# ~/.profile ("could not amend shell profile", 2026-12-21 06:25 UTC). Fix the owner of the whole home once
+# instead of one path per boot; the per-path chowns below stay as a second line. /work is a separate mount.
+mkdir -p /home/dev
+chown -R dev:dev /home/dev
 chown dev:dev /work
 
 if [ ! -f /opt/devcloud/.installed-$NODE_VERSION-$PNPM_VERSION ]; then
@@ -84,6 +91,12 @@ RUST_TOOLCHAIN="$(md rust-toolchain)"; RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.0}
 if [ ! -f /opt/devcloud/.rust-$RUST_TOOLCHAIN ]; then
   export DEBIAN_FRONTEND=noninteractive
   apt_install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+  # rustup-init writes ~/.cargo and ~/.rustup as `dev`. When either is not writable by `dev` it dies with
+  # "could not create bin directory: '/home/dev/.cargo/bin': Permission denied (os error 13)" and `set -e`
+  # ends the bootstrap before the runner agent is installed. Measured on ws-agentq-lx-b1, boot of
+  # 2026-12-21 06:12 UTC (the first boot that got past the pnpm step). Same cure as ~/.config/pnpm above.
+  mkdir -p /home/dev/.cargo /home/dev/.rustup
+  chown -R dev:dev /home/dev/.cargo /home/dev/.rustup
   sudo -u dev -H bash -c 'command -v rustup >/dev/null 2>&1 || ~/.cargo/bin/rustup --version >/dev/null 2>&1 || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable -c clippy,rustfmt'
   sudo -u dev -H bash -c "~/.cargo/bin/rustup toolchain install $RUST_TOOLCHAIN --profile minimal -c clippy,rustfmt"
   touch /opt/devcloud/.rust-$RUST_TOOLCHAIN
