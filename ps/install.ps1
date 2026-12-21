@@ -113,6 +113,10 @@ $map = [ordered]@{
     # the bounded devcloud ssh wrapper; their suites travel with them.
     'devcloud\devcloud-autoscale.ps1' = 'bin\devcloud-autoscale.ps1'; 'tests\test-devcloud-autoscale.ps1' = 'bin\test-devcloud-autoscale.ps1'
     'devcloud\dev-ssh.ps1' = 'bin\dev-ssh.ps1'; 'tests\test-dev-ssh.ps1' = 'bin\test-dev-ssh.ps1'
+    # 2026-12-21: the autoscaler calls <bin>\dev-vm-provision.ps1 ($PSScriptRoot), but this map never
+    # deployed it - the installed copy was dated 2026-12-17 and no install refreshed it, so a landed fix
+    # would not have reached the tree that actually runs. It travels with its ticket-gate suite.
+    'devcloud\dev-vm-provision.ps1' = 'bin\dev-vm-provision.ps1'; 'tests\test-dev-vm-provision-ticket.ps1' = 'bin\test-dev-vm-provision-ticket.ps1'
   # 2026-11-25: the verb/-All/hint suite was missing here AND in run-all.ps1, so the install gate could not
   # run it even though the installed tree is where the hint must work. Paired with the run-all.ps1 entries
   # in this same slice - 'install wiring' pins the two.

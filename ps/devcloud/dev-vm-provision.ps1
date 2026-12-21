@@ -201,7 +201,10 @@ $exists = @(& gcloud compute instances describe $newVm --project $Project --zone
 if ($LASTEXITCODE -eq 0 -and $exists) { throw "$newVm already exists in $Project/$Zone" }
 if (-not (Test-Path $Ticket)) { Show-Plan $argv; throw "no ticket at $Ticket - create it before -Apply" }
 $t = Get-Content $Ticket -Raw | ConvertFrom-Json
-$entries = if ($t.approvals) { @($t.approvals) } elseif ($t -is [array]) { @($t) } else { @($t) }
+# ARRAY FIRST (measured 2026-12-21): on a root-array ticket file `$t.approvals` member-enumerates into one
+# $null per entry, which is truthy, so four real tickets were read as four empty ones and no entry was ever
+# live. Same test as the cost guard (ps/hooks/guard-dev-vm.ps1): the property must exist on the object.
+$entries = if ($t -is [array]) { @($t) } elseif ($t.PSObject.Properties['approvals']) { @($t.approvals) } else { @($t) }
 $live = @($entries | Where-Object { $_.not_after -and ([datetime]$_.not_after).ToUniversalTime() -gt [datetime]::UtcNow })
 if (-not $live.Count) { Show-Plan $argv; throw "the ticket at $Ticket has no live entry (not_after in the future)" }
 if (-not $Apply) { Show-Plan $argv; 'ticket: live until ' + ([datetime]$live[0].not_after).ToUniversalTime().ToString('u'); return }
