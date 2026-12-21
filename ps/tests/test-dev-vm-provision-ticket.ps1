@@ -77,5 +77,45 @@ try { $m4 = [string](LiveCount $rootFour $preFix) } catch { }
 Check 'mutation control: pre-fix expression sees 0 live in a root array with 1 live' ($m2 -eq '0') ('got=' + $m2)
 Check 'mutation control: pre-fix expression sees 0 live in a root array with 2 live' ($m4 -eq '0') ('got=' + $m4)
 
+# SELF-SUSPEND BINDING (measured 2026-12-21 on ws-adonivo): a clone had no devcloudSelfSuspend binding on
+# its instance policy, so the runner's idle suspend was refused and the VM kept running. The script must
+# grant the role AFTER the create, read the policy back, and end with a throw when the binding is absent.
+# Same method as above: the script's OWN two lines are evaluated on synthetic policy JSON; gcloud is never called.
+$iGrant = -1; $iFinal = -1
+for ($i = 0; $i -lt $src.Count; $i++) {
+  if ($iGrant -lt 0 -and $src[$i] -match '^\s*& gcloud compute instances add-iam-policy-binding \$newVm .*--role \$selfSuspendRole') { $iGrant = $i }
+  if ($src[$i] -match '^if \(-not \$selfSuspendOk\) \{ throw ') { $iFinal = $i }
+}
+$lastCode = -1
+for ($i = $src.Count - 1; $i -ge 0; $i--) { if ($src[$i].Trim()) { $lastCode = $i; break } }
+Check 'the self-suspend role is granted after the create call' ($iGrant -gt $iCreate -and $iCreate -ge 0) ('create=' + $iCreate + ' grant=' + $iGrant)
+Check 'a missing self-suspend binding ends the script with a throw (last line)' ($iFinal -gt $iGrant -and $iFinal -eq $lastCode) ('grant=' + $iGrant + ' throw=' + $iFinal + ' last=' + $lastCode)
+$bindLine = @($src | Where-Object { $_ -match '^\s+\$polBindings = ' })
+$okLine = @($src | Where-Object { $_ -match '^\s+\$selfSuspendOk = \(' })
+Check 'script has exactly one $polBindings line and one $selfSuspendOk verdict line' ($bindLine.Count -eq 1 -and $okLine.Count -eq 1) ('bindings=' + $bindLine.Count + ' verdict=' + $okLine.Count)
+if ($bindLine.Count -eq 1 -and $okLine.Count -eq 1) {
+  function BindingOk([string]$json) {
+    $selfSuspendRole = 'projects/p/roles/devcloudSelfSuspend'
+    $selfSuspendMember = 'serviceAccount:vm@p.iam.gserviceaccount.com'
+    $pol = if ($json) { $json | ConvertFrom-Json } else { $null }
+    $polBindings = $null; $selfSuspendOk = $null
+    . ([scriptblock]::Create($bindLine[0] + '; ' + $okLine[0]))
+    return [string]$selfSuspendOk
+  }
+  $polCases = @(
+    @('policy with the role and the member', '{"bindings":[{"role":"projects/p/roles/devcloudSelfSuspend","members":["serviceAccount:vm@p.iam.gserviceaccount.com"]}],"etag":"x"}', 'True'),
+    @('policy with the role among other bindings', '{"bindings":[{"role":"roles/viewer","members":["user:a@b.c"]},{"role":"projects/p/roles/devcloudSelfSuspend","members":["user:a@b.c","serviceAccount:vm@p.iam.gserviceaccount.com"]}]}', 'True'),
+    @('empty policy (etag only) - what ws-adonivo had', '{"etag":"ACAB"}', 'False'),
+    @('the role bound to another member', '{"bindings":[{"role":"projects/p/roles/devcloudSelfSuspend","members":["serviceAccount:other@p.iam.gserviceaccount.com"]}]}', 'False'),
+    @('another role bound to the member', '{"bindings":[{"role":"roles/viewer","members":["serviceAccount:vm@p.iam.gserviceaccount.com"]}]}', 'False'),
+    @('policy could not be read', '', 'False')
+  )
+  foreach ($c in $polCases) {
+    $got = 'threw'
+    try { $got = BindingOk ([string]$c[1]) } catch { $got = 'threw: ' + $_.Exception.Message }
+    Check ('self-suspend verdict: ' + $c[0]) ($got -eq [string]$c[2]) ('expected=' + $c[2] + ' got=' + $got)
+  }
+}
+
 Write-Host ('PASS ' + $pass + ' FAIL ' + $fail)
 if ($fail) { exit 1 } else { exit 0 }
