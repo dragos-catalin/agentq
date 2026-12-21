@@ -411,6 +411,10 @@
     "frontiers": {
       "project": "codai-training",
       "zone": "europe-west4-a"
+    },
+    "adonivo": {
+      "project": "codai-training",
+      "zone": "europe-west3-a"
     }
   },
   "cloudLaneWorkspaces": {
