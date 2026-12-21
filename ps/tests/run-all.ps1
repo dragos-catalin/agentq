@@ -100,6 +100,11 @@ $suites = [ordered]@{
       # 2026-12-17: cloud lane elasticity (autoscaler decision helpers + wiring) and the devcloud ssh wrapper.
       'cloud autoscale' = @('-File', (Join-Path $PSScriptRoot 'test-devcloud-autoscale.ps1'))
       'dev ssh'        = @('-File', (Join-Path $PSScriptRoot 'test-dev-ssh.ps1'))
+      # 2026-12-21: dev-vm-provision.ps1 read a ROOT-ARRAY cost-ticket file as zero live entries (the
+      # `.approvals` member-enumeration trap) and no suite covered its ticket gate. Synthetic JSON only:
+      # the machine ticket file is never read and gcloud is never called. Registered here, in install.ps1,
+      # in gateSuites.agentq and in the suite-input map in the same slice.
+      'dev vm provision ticket' = @('-File', (Join-Path $PSScriptRoot 'test-dev-vm-provision-ticket.ps1'))
   'cloud place'    = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud.ps1'), '-Aq', (Join-Path $stage 'agentq.ps1'))
     # 2026-11-25: a cloud run's log lived only in the job bucket and a terminal buffer, so a gate result was
     # an assertion rather than evidence. Every run now leaves runs/<jobid>.log plus ONE idempotent row in

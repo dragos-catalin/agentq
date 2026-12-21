@@ -154,6 +154,7 @@ $script:AqSuiteInputMap = [ordered]@{
         'session key'             = @('ps/tests/test-session-key.ps1')
         'journal ts'              = @('ps/tests/test-agentq-journal-ts.ps1')
         'dev vm guard'            = @('ps/tests/test-dev-vm-guard.ps1')
+        'dev vm provision ticket' = @('ps/tests/test-dev-vm-provision-ticket.ps1', 'ps/devcloud/dev-vm-provision.ps1')
         'text encoding'           = @('ps/tests/test-text-encoding.ps1')
         'resident freshness'      = @('ps/tests/test-verify-resident-freshness.ps1')
         'resident deadline'       = @('ps/tests/test-resident-deadline.ps1')
