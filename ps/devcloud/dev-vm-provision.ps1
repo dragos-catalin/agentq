@@ -67,6 +67,8 @@ function Show-Plan([string[]]$argv) {
   ''
   '  (argv length: ' + (($argv -join ' ').Length) + ' chars - Windows caps a command line near 32767)'
   ''
+  "After the create: bind projects/$Project/roles/devcloudSelfSuspend on the instance (idle self-suspend)."
+  ''
   'Register it (then land the config change):'
   "  cloudRegistry.'$Name'   = { project = '$Project'; zone = '$Zone' }"
   "  cloudWorkspaces.'<repo>' = [ ..., '$Name' ]"
@@ -216,6 +218,24 @@ if ($LASTEXITCODE -ne 0) { throw "create failed with exit $LASTEXITCODE" }
 $back = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>&1) -join "`n"
 $nv = $back | ConvertFrom-Json
 "created: $($nv.name) status=$($nv.status) machine=$([string]($nv.machineType -split '/')[-1]) spot=$($nv.scheduling.provisioningModel) zone=$tz"
+# SELF-SUSPEND BINDING (measured 2026-12-21 on ws-adonivo): the runner suspends the VM itself after
+# devcloud-idle-min, and that call needs the custom role devcloudSelfSuspend bound ON THE INSTANCE
+# (spec/job.md, "Idle and suspend"). An instance IAM policy is not part of `describe`, so a clone never
+# inherited it: the first idle suspend of ws-adonivo was refused (Required 'compute.instances.suspend'
+# permission) and the VM kept running and billing until it was suspended by hand. Grant it here, read the
+# policy back, and fail loudly at the very end (after the metadata is complete) when it is not there.
+$selfSuspendRole = "projects/$Project/roles/devcloudSelfSuspend"
+$selfSuspendOk = $false
+if ($sa.email) {
+  $selfSuspendMember = "serviceAccount:$($sa.email)"
+  & gcloud compute instances add-iam-policy-binding $newVm --project $Project --zone $tz --member $selfSuspendMember --role $selfSuspendRole --format=none --quiet 2>&1 | Out-Null
+  $grantExit = $LASTEXITCODE
+  $pol = $null
+  try { $pol = (@(& gcloud compute instances get-iam-policy $newVm --project $Project --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json } catch { $pol = $null }
+  $polBindings = @(if ($pol -and $pol.PSObject.Properties['bindings']) { $pol.bindings })
+  $selfSuspendOk = (@($polBindings | Where-Object { $_ -and $_.role -eq $selfSuspendRole -and @($_.members) -contains $selfSuspendMember }).Count -gt 0)
+  'self-suspend binding: ' + $(if ($selfSuspendOk) { 'present' } else { "MISSING (grant exit $grantExit)" })
+} else { 'self-suspend binding: MISSING (the source VM has no service account to bind)' }
 # gcloud compute instances create SILENTLY DROPS --metadata-from-file keys (measured 2026-12-17: a
 # 38 KB runner-agent and a 21 KB startup-script never reached ws-codai-6, while a 2.7 KB spec-marker
 # did; the same keys applied with add-metadata DO stick - both verified against the API). Without the
@@ -255,3 +275,4 @@ if ($metaFiles.Count) {
   if ($LASTEXITCODE -ne 0) { throw "reset failed with exit $LASTEXITCODE" }
 }'Next: register it in ps/bin/agentq-config.json (cloudRegistry + cloudWorkspaces) and land that change.'
 'Teardown when done:  gcloud compute instances delete ' + $newVm + " --project=$Project --zone=$tz --quiet"
+if (-not $selfSuspendOk) { throw "$newVm was created but CANNOT SUSPEND ITSELF: the instance binding $selfSuspendRole is missing, so it keeps running (and billing) after every job until someone suspends it. Bind the role to the VM service account on the instance (gcloud compute instances add-iam-policy-binding $newVm --project $Project --zone $tz --member serviceAccount:<vm service account> --role $selfSuspendRole) or suspend the VM now." }
