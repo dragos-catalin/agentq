@@ -66,6 +66,14 @@ if [ ! -f /opt/devcloud/.installed-$NODE_VERSION-$PNPM_VERSION ]; then
   # file watchers for dev servers / vitest
   echo 'fs.inotify.max_user_watches=1048576' > /etc/sysctl.d/90-devcloud.conf; sysctl --system >/dev/null
 fi
+# pnpm writes the store-dir into /home/dev/.config/pnpm/config.yaml. When that path is not writable by
+# `dev` the next line dies with ERR_PNPM_WORKSPACE_MANIFEST_WRITER_WRITE ("Permission denied"), and
+# `set -e` ends the bootstrap 1.5 s into the boot: no runner, no heartbeat, a RUNNING node that never
+# claims a job. Measured on ws-agentq-lx-b1: every boot from 2026-12-17 to 2026-12-21. Hand the two
+# directories (and the file, when it exists) to `dev` first; this script runs as root.
+mkdir -p /home/dev/.config/pnpm
+chown dev:dev /home/dev/.config /home/dev/.config/pnpm
+if [ -e /home/dev/.config/pnpm/config.yaml ]; then chown dev:dev /home/dev/.config/pnpm/config.yaml; fi
 sudo -u dev -H bash -lc "pnpm config set store-dir /work/.pnpm-store >/dev/null"
 
 # --- Rust + Tauri 2 Linux libraries (vitals: Linux clippy/test from verify.ps1, QA2-4). Separate
