@@ -421,6 +421,8 @@
   "cloudAutoMinSec": 240,
   "cloudDefaultWhere": "cloud",
   "cloudStrict": false,
+  "cloudRequireAttribution": true,
+  "_why_cloudRequireAttribution": "2026-12-21 DSC-0093 (owner): strict for every workspace - a cloud result that carries no sha (a runner older than spec v2) decides nothing and exits 65. Turned on after the attesting runner (runner-agent f3b3716aed9e4355) was rolled out; a suspended VM that is resumed without a stop + start still runs its old agent and is rejected until restarted.",
   "cloudEligibleResources": ["build", "verify"],
   "cloudPreferKinds": ["typecheck", "test", "lint", "build", "next-build", "gate-script"],
   "cloudAutoscale": {
