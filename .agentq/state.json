@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-23T16:47:02.176Z",
+  "exportedAt": "2026-12-23T17:02:02.183Z",
   "plans": [
     {
       "goal": "LIVE-PROOF 2026-12-17: resume hook re-injects only THIS chat plan/handoff",
@@ -36,13 +36,6 @@
       "next": [],
       "sessionId": "c06efba8",
       "updatedAt": "2026-12-17T18:08:53.605Z",
-      "version": 1
-    },
-    {
-      "goal": "Audit idea 9: commitment-preserving compaction of spent tombstones + bounded applied set (snapshot anchor) in uvo-state/uvo-storage; negatives on compacted state; size table; status note",
-      "next": [],
-      "sessionId": "eca7c3b3-bdd5-4490-a8bf-43fff17d5e68",
-      "updatedAt": "2026-12-16T16:23:15.337Z",
       "version": 1
     },
     {
