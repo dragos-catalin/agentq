@@ -1,18 +1,11 @@
 {
-  "exportedAt": "2026-12-23T22:47:02.388Z",
+  "exportedAt": "2026-12-23T23:02:02.372Z",
   "plans": [
     {
       "goal": "LIVE-PROOF 2026-12-17: resume hook re-injects only THIS chat plan/handoff",
       "next": [],
       "sessionId": "00e59d61-fe79-4ae1-8b01-0b4c0eb36b82",
       "updatedAt": "2026-12-17T21:34:19.366Z",
-      "version": 1
-    },
-    {
-      "goal": "C5 slice in slot task-3: G1 f8_e4m3 KV + tests, G2 sweep champion combos, G3 bench contract emission",
-      "next": [],
-      "sessionId": "4eea28df-0db0-4aed-9b33-7a3bab17d45d",
-      "updatedAt": "2026-12-16T22:17:16.420Z",
       "version": 1
     },
     {
