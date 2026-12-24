@@ -117,5 +117,56 @@ if ($bindLine.Count -eq 1 -and $okLine.Count -eq 1) {
   }
 }
 
+# CREATE ARGUMENTS (2026-12-24). Measured 2026-12-23: every spawn that unioned python-uv into a copied
+# `devcloud-toolchains=android-jdk21` died with "argument --metadata: Bad syntax for dict arg: [python-uv]"
+# (gcloud splits dict flags on ','). The script's OWN Join-GcloudDict / Merge-Labels are extracted by AST and
+# run on synthetic pairs; gcloud is never called.
+$errsA = $null
+$astP = [System.Management.Automation.Language.Parser]::ParseFile($Provision, [ref]$null, [ref]$errsA)
+$pf = @($astP.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Join-GcloudDict', 'Merge-Labels' }, $true))
+Check 'Join-GcloudDict and Merge-Labels present' ($pf.Count -eq 2) ('found=' + (@($pf | ForEach-Object Name) -join ','))
+if ($pf.Count -eq 2) {
+  . ([scriptblock]::Create((@($pf | ForEach-Object { $_.Extent.Text }) -join "`n")))
+  $plain = Join-GcloudDict @('devcloud-ws=codai-b2', 'node-version=24.21.0')
+  Check 'dict without commas stays comma-joined' ($plain -eq 'devcloud-ws=codai-b2,node-version=24.21.0') $plain
+  $esc = Join-GcloudDict @('devcloud-ws=codai-b2', 'devcloud-toolchains=android-jdk21,python-uv', 'devcloud-turbo-api=https://t.example')
+  Check 'a comma inside a value switches to the ^D^ form' ($esc -match '^\^(.)\^') $esc
+  $d = if ($esc -match '^\^(.)\^') { $Matches[1] } else { '' }
+  $back = @(($esc -replace '^\^.\^', '') -split [regex]::Escape($d))
+  Check 'the ^D^ form splits back into the exact pairs' ($back.Count -eq 3 -and $back[1] -eq 'devcloud-toolchains=android-jdk21,python-uv') ($back -join ' | ')
+  Check 'the chosen delimiter occurs in no value' ($d -and -not ('devcloud-toolchains=android-jdk21,python-uv' + 'devcloud-turbo-api=https://t.example').Contains($d))
+  $copied = [pscustomobject]@{ app = 'devcloud'; 'devcloud-burst' = 'codai'; os = 'linux'; reaper = 'keep'; ws = 'codai' }
+  $lb = @(Merge-Labels $copied 'devcloud-burst=,kind=runner' 'brivio')
+  Check 'labels: an empty value removes a copied label (devcloud-burst)' (-not ($lb | Where-Object { $_ -like 'devcloud-burst=*' })) ($lb -join ',')
+  Check 'labels: ws is rewritten to the clone name' (@($lb | Where-Object { $_ -eq 'ws=brivio' }).Count -eq 1 -and -not ($lb | Where-Object { $_ -eq 'ws=codai' })) ($lb -join ',')
+  Check 'labels: an extra label is added once' (@($lb | Where-Object { $_ -eq 'kind=runner' }).Count -eq 1) ($lb -join ',')
+  $lb2 = @(Merge-Labels $copied 'devcloud-burst=brivio' 'brivio-b1')
+  Check 'labels: an extra label overrides the copied value, never duplicates the key' (@($lb2 | Where-Object { $_ -like 'devcloud-burst=*' }).Count -eq 1 -and ($lb2 -contains 'devcloud-burst=brivio')) ($lb2 -join ',')
+}
+Check 'the -Toolchains override is gated on PSBoundParameters (a [string] param turns $null into '''')' (@($src | Where-Object { $_ -match '^\$setToolchains = \$PSBoundParameters\.ContainsKey\(''Toolchains''\)' }).Count -eq 1 -and @($src | Where-Object { $_ -match 'devcloud-toolchains'' -and \$null -ne \$Toolchains' }).Count -eq 0)
+$iBranchEnd = -1; $iOverride = -1
+for ($i = 0; $i -lt $src.Count; $i++) {
+  if ($src[$i] -match '^if \(\$BootDiskType\) \{ \$bootTypeArg = ') { $iOverride = $i }
+  if ($iBranchEnd -lt 0 -and $src[$i] -match '^if \(\$BootImage\) ') { $iBranchEnd = $i }
+}
+Check '-BootDiskType applies at top level, after the image branch (it was ignored whenever -BootImage was set)' ($iOverride -gt $iBranchEnd -and $iBranchEnd -ge 0) ('image-branch=' + $iBranchEnd + ' override=' + $iOverride)
+$postCreate = @($src | Select-Object -Skip ($iCreate + 1) | Where-Object { $_ -match 'gcloud compute instances' -and $_ -match '--project' })
+Check 'every post-create gcloud call targets the TARGET project ($tp)' ($postCreate.Count -ge 5 -and @($postCreate | Where-Object { $_ -notmatch '--project[ =]\$tp' }).Count -eq 0) ('calls=' + $postCreate.Count + ' off-target=' + (@($postCreate | Where-Object { $_ -notmatch '--project[ =]\$tp' }) -join ' || '))
+
+# FIRST BOOT (2026-12-24). gcloud keeps only the LAST of a repeated --metadata-from-file flag, so the create
+# dropped runner-agent and the script used to `reset` the VM mid-first-boot to re-run the bootstrap. That reset
+# left ws-frontiers with 0-byte ssh host keys and a `dev` user without /home/dev (no runner, ever). The create
+# must carry the file-backed keys in ONE joined flag, and a late add-metadata restarts with stop + start.
+$mffCreate = @($src | Where-Object { $_ -match '\$argv \+= "--metadata-from-file=' })
+Check 'the create passes every file-backed key in ONE joined --metadata-from-file flag' ($mffCreate.Count -eq 1 -and $mffCreate[0] -match 'Join-GcloudDict \$metaFiles' -and $mffCreate[0] -notmatch 'foreach') ($mffCreate -join ' || ')
+Check 'no hard reset: `gcloud compute instances reset` is never called' (@($src | Where-Object { $_ -match '^\s*&?\s*gcloud compute instances reset\b' }).Count -eq 0)
+$iAdd = -1; $iStop = -1; $iStart = -1
+for ($i = 0; $i -lt $src.Count; $i++) {
+  if ($iAdd -lt 0 -and $src[$i] -match '^\s*& gcloud compute instances add-metadata \$newVm') { $iAdd = $i }
+  if ($src[$i] -match '^\s*& gcloud compute instances stop \$newVm --project \$tp') { $iStop = $i }
+  if ($src[$i] -match '^\s*& gcloud compute instances start \$newVm --project \$tp') { $iStart = $i }
+}
+Check 'a late add-metadata is followed by a clean restart: stop, then start' ($iAdd -gt $iCreate -and $iStop -gt $iAdd -and $iStart -gt $iStop) ('create=' + $iCreate + ' add=' + $iAdd + ' stop=' + $iStop + ' start=' + $iStart)
+
 Write-Host ('PASS ' + $pass + ' FAIL ' + $fail)
 if ($fail) { exit 1 } else { exit 0 }

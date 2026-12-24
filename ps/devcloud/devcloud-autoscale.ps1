@@ -33,10 +33,22 @@ POLICY (config `cloudAutoscale`, all optional; defaults = the 2026-12-17 owner d
                      brivio). The janitor never deletes below the reserve; a missing reserve is created
                      in park mode (it boots, claims nothing, suspends itself after its idle window).
   maxNodesPerWs      6 (the group cap: primary + reserves + bursts; codai already has 5 members)
+  maxNodesPerStem    { "<stem>": N } per-group override of maxNodesPerWs (1 = never burst: Windows lanes,
+                     and lanes whose client clone is shallow so a fresh node cannot take a full bundle)
   cooldownMin        6 (min gap between two scale-up PASSES per group)
   idleDeleteHours    72 (a parked member beyond the reserve, suspended longer than this, is deleted)
   diskFloorGB        24 (below this every node raises disk-low; 8 GB is the runner's hard floor)
   standard           false (bursts are SPOT; a reserve may prefer -Standard = on-demand)
+  burstTargets       [ { project, zone, machineType?, serviceAccount? } ] cells a spawn may use, in order,
+                     possibly in ANOTHER project than the stem (2026-12-24: the devcloud project
+                     dragos-devcloud, so lanes never take codai-training quota from training/CI runs).
+                     A cell is skipped when it already hosts a devcloud node (one 32-vCPU node per family
+                     per region under the clamp) or its region lacks the CPU family, INSTANCES or
+                     DISKS_TOTAL_GB for boot disk + suspended RAM. Absent: legacy burstZones (stem project).
+  cloneSource        'codai' (the workspace read for the shape when no group member VM exists)
+  maxSpawnsPerDay    4 (per group, a hard ceiling; 23 nodes were created in 30 h on 2026-12-21..22)
+  staleQueueMin      120 (queue entries older than this are not demand: their client has given up)
+  bootDiskGb         0 = the source's size (250 fits a pd-balanced disk in SSD_TOTAL_GB=250)
 
 COSTS (stated, from the provision build): a codai-shaped node is ~$1.5-2.6/h while RUNNING and ~$47/mo
 parked (300 GB disk + suspended RAM). Every action is journaled and counted in the state file.
@@ -152,6 +164,103 @@ function Get-ZoneRegion([string]$zone) {
   if (-not $zone) { return '' }
   $zone -replace '-[a-z]$', ''
 }
+# A queue entry name carries its submit time (`<yyyyMMdd-HHmmss>-<hex>.json`, agentq-cloud.ps1). An entry
+# older than the window has no waiting client left (the client aborts after agentqCloudStallAbortSec), so
+# it is NOT demand. Counting it fed the 2026-12-21 runaway: one dead job on a parked member
+# (ws/agentq-b2/queue, submitted 2026-12-15) kept `want` above `running` for days and 23 burst nodes were
+# created for a job only agentq-b2 itself could ever claim. An unparsable name counts (unknown = demand). Pure.
+function Test-QueueEntryFresh([string]$objName, [datetime]$nowUtc, [int]$maxAgeMin) {
+  $m = [regex]::Match("$objName", '(\d{8}-\d{6})-[0-9a-fA-F]+\.json$')
+  if (-not $m.Success) { return $true }
+  $t = [datetime]::MinValue
+  $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+  if (-not [datetime]::TryParseExact($m.Groups[1].Value, 'yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$t)) { return $true }
+  (($nowUtc - $t).TotalMinutes -le $maxAgeMin)
+}
+# A node is busy only when its VM can run anything (2026-12-24). Measured 2026-12-21: ws-agentq had been
+# TERMINATED since 2026-12-15 with its last heartbeat frozen at `state: busy`, and that stale flag alone
+# held `busy = 1` (so want >= 1) for the whole group. A heartbeat older than the window is not evidence
+# of a running job either; a busy MARKER still counts unless the VM is known to be down. Pure.
+function Test-NodeBusy([string]$hbState, [bool]$busyMark, [string]$vmState, $hbAgeSec, [int]$maxHbAgeSec) {
+  if ($vmState -and $vmState -notin 'RUNNING', 'STAGING', 'PROVISIONING') { return $false }
+  if ($busyMark) { return $true }
+  ($hbState -eq 'busy') -and ($null -ne $hbAgeSec) -and ([int]$hbAgeSec -le $maxHbAgeSec)
+}
+# Spawns allowed for a group in the last 24 h (2026-12-24): a hard ceiling under every other rule, so a
+# misread input costs at most N nodes a day instead of the 23 created 2026-12-21..22. 0 = no ceiling. Pure.
+function Test-SpawnBudget([string[]]$spawnTimes, [datetime]$nowUtc, [int]$maxPerDay) {
+  if ($maxPerDay -le 0) { return $true }
+  $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+  $recent = 0
+  foreach ($s in @($spawnTimes | Where-Object { $_ })) {
+    $t = [datetime]::MinValue
+    if ([datetime]::TryParse("$s", [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$t) -and (($nowUtc - $t).TotalHours -lt 24)) { $recent++ }
+  }
+  ($recent -lt $maxPerDay)
+}
+# RAM of a machine type in GB. A SUSPENDED VM's memory is stored against the region's DISKS_TOTAL_GB:
+# measured 2026-12-23, every idle self-suspend of ws-agentq-b11 failed "Quota 'DISKS_TOTAL_GB' exceeded.
+# Limit: 2048.0 in region europe-west8" because 4 parked clones (300 GB disk + 128 GB state each) filled
+# it - so 4 nodes ran idle at on-demand rates instead of suspending. Standard = 4 GB/vCPU, highmem = 8,
+# highcpu = 1 (N2/N2D/C2D/E2) or 2 (the N4/C3/C4 generation). $null when the shape is unknown. Pure.
+function Get-MachineRamGb([string]$machineType) {
+  $m = [regex]::Match("$machineType", '^([a-z0-9]+)-(standard|highcpu|highmem)-(\d+)$')
+  if (-not $m.Success) { return $null }
+  $v = [int]$m.Groups[3].Value
+  switch ($m.Groups[2].Value) {
+    'standard' { return 4 * $v }
+    'highmem' { return 8 * $v }
+    'highcpu' { if ($m.Groups[1].Value -in 'n2', 'n2d', 'c2d', 'e2') { return $v } else { return 2 * $v } }
+  }
+  $null
+}
+# The ordered cells a spawn may try (2026-12-24). `burstTargets` = explicit {project, zone, machineType?,
+# serviceAccount?} cells, so a burst can live in ANOTHER project than its stem - the devcloud project
+# (dragos-devcloud) instead of codai-training, whose regional quota belongs to training and CI runs.
+# Without it: the legacy `burstZones` in the stem's own project, then the stem's own zone. Pure.
+function Get-SpawnCells($burstTargets, [string[]]$burstZones, [string]$stemProject, [string]$stemZone, [string]$defaultMachineType, $zoneMachineTypes) {
+  $cells = @()
+  $bt = @($burstTargets | Where-Object { $_ })
+  if ($bt.Count) {
+    foreach ($t in $bt) {
+      $p = "$($t.project)"; $z = "$($t.zone)"
+      if (-not $p -or -not $z) { continue }
+      $mt = if ($t.PSObject.Properties['machineType'] -and "$($t.machineType)") { "$($t.machineType)" } else { $defaultMachineType }
+      $sa = if ($t.PSObject.Properties['serviceAccount']) { "$($t.serviceAccount)" } else { '' }
+      $cells += [pscustomobject]@{ project = $p; zone = $z; machineType = $mt; serviceAccount = $sa }
+    }
+    return $cells
+  }
+  foreach ($z in @(@($burstZones) + @(''))) {
+    $zz = if ("$z") { "$z" } else { $stemZone }
+    $mt = $defaultMachineType
+    if ("$z" -and $zoneMachineTypes -and $zoneMachineTypes.PSObject.Properties["$z"]) { $mt = "$($zoneMachineTypes.PSObject.Properties["$z"].Value)" }
+    $cells += [pscustomobject]@{ project = $stemProject; zone = $zz; machineType = $mt; serviceAccount = '' }
+  }
+  $cells
+}
+# A region's quota list -> metric -> free (limit - usage) as [double], never [int]: LOCAL_SSD_TOTAL_GB reports
+# a limit of ~9.2e18 in every region, and one [int] overflow threw inside the loop and turned the WHOLE map
+# into $null (= not measured, every check silently skipped) - caught 2026-12-24 before it shipped. Pure.
+function ConvertTo-QuotaFree($quotas) {
+  $q = @{}
+  foreach ($x in @($quotas | Where-Object { $_ })) { $q["$($x.metric)"] = [double]$x.limit - [double]$x.usage }
+  $q
+}
+# Why a cell (project + region) cannot take a new node, or $null when it can (2026-12-24). $quota = metric
+# -> free (limit - usage) for the region, $null = not measured (the create is then the test, as before).
+# A cell that already HOSTS a devcloud node is refused: under the clamp a region grants ONE 32-vCPU node
+# per family, so two nodes there can never both run and the parked one's resume fails. Occupancy comes
+# from the fleet listing; $null (listing failed) refuses too - a failed read must never add a node. Pure.
+function Get-CellRefusal($quota, $occupied, $vcpus, [string]$cpuMetric, $diskNeedGb) {
+  if ($null -eq $occupied) { return 'cell occupancy unknown (instance listing failed)' }
+  if ([int]$occupied -gt 0) { return "already hosts $occupied devcloud node(s)" }
+  if ($null -eq $quota) { return $null }
+  if ($cpuMetric -and $quota.ContainsKey($cpuMetric) -and $null -ne $vcpus -and [double]$quota[$cpuMetric] -lt [double]$vcpus) { return "$cpuMetric free $($quota[$cpuMetric]) < $vcpus" }
+  if ($quota.ContainsKey('INSTANCES') -and [double]$quota['INSTANCES'] -lt 1) { return 'INSTANCES full' }
+  if ($null -ne $diskNeedGb -and $quota.ContainsKey('DISKS_TOTAL_GB') -and [double]$quota['DISKS_TOTAL_GB'] -lt [double]$diskNeedGb) { return "DISKS_TOTAL_GB free $($quota['DISKS_TOTAL_GB']) < $diskNeedGb (boot disk + suspended RAM)" }
+  $null
+}
 
 # --- config ---------------------------------------------------------------------------------------
 $cfg = @{}
@@ -161,21 +270,28 @@ if ($cfg['cloudRegistry']) { foreach ($p in $cfg['cloudRegistry'].PSObject.Prope
 if (-not $registry.ContainsKey('codai')) { $registry['codai'] = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
 $auto = $cfg['cloudAutoscale']
 function Get-AutoPolicy([string]$ws) {
-  $p = @{ enabled = $true; reserve = @{}; maxNodesPerWs = 6; cooldownMin = 6; idleDeleteHours = 72; diskFloorGB = 24; standard = $false; machineType = ''; bootDiskType = ''; bootImage = ''; preferSpawn = $false; burstZones = @(); zoneMachineTypes = @{} }
+  $p = @{ enabled = $true; reserve = @{}; maxNodesPerWs = 6; cooldownMin = 6; idleDeleteHours = 72; diskFloorGB = 24; standard = $false; machineType = ''; bootDiskType = ''; bootImage = ''; bootDiskGb = 0; preferSpawn = $false; burstZones = @(); zoneMachineTypes = @{}; burstTargets = @(); maxSpawnsPerDay = 4; staleQueueMin = 120; cloneSource = 'codai' }
   if ($auto) {
-    foreach ($k in 'enabled', 'maxNodesPerWs', 'cooldownMin', 'idleDeleteHours', 'diskFloorGB', 'standard', 'machineType', 'bootDiskType', 'bootImage', 'preferSpawn', 'zoneMachineTypes') {
+    foreach ($k in 'enabled', 'maxNodesPerWs', 'cooldownMin', 'idleDeleteHours', 'diskFloorGB', 'standard', 'machineType', 'bootDiskType', 'bootImage', 'bootDiskGb', 'preferSpawn', 'zoneMachineTypes', 'maxSpawnsPerDay', 'staleQueueMin', 'cloneSource') {
       $v = $auto.PSObject.Properties[$k]; if ($v -and $null -ne $v.Value) { $p[$k] = $v.Value }
     }
     $r = $auto.PSObject.Properties['reserve']
     if ($r -and $r.Value) { foreach ($q in $r.Value.PSObject.Properties) { $p.reserve[$q.Name] = [int]$q.Value } }
     $bz = $auto.PSObject.Properties['burstZones']
     if ($bz -and $bz.Value) { $p.burstZones = @($bz.Value | ForEach-Object { "$_" } | Where-Object { $_ }) }
+    $btg = $auto.PSObject.Properties['burstTargets']
+    if ($btg -and $btg.Value) { $p.burstTargets = @($btg.Value | Where-Object { $_ }) }
     # preferSpawn (2026-12-17): under the account-wide GCP clamp, parked 64-vCPU members can never be
     # resumed (family quota C4D=8), so a scale-up must go straight to a SPAWN with the machine-type
     # override + a burst zone - otherwise every tick burns its one action on a resume that cannot work.
   }
   if ($CooldownMin -ge 0) { $p.cooldownMin = $CooldownMin }
   if ($MaxNodes -gt 0) { $p.maxNodesPerWs = $MaxNodes }
+  # Per-stem cap (2026-12-24), e.g. { "agentq-win": 1, "brivio": 1 }: a burst is cloned onto the policy's
+  # Linux bootImage, so a Windows lane must never burst (ws-agentq-win-b1/b2 were Linux VMs labelled
+  # os=windows), and a lane whose client clone is shallow (brivio) needs a seeded /work checkout that a
+  # fresh burst does not have. Cap 1 = the primary only: it is still resumed, never cloned.
+  if ($auto -and $auto.PSObject.Properties['maxNodesPerStem'] -and $auto.maxNodesPerStem -and $auto.maxNodesPerStem.PSObject.Properties[$ws]) { $p.maxNodesPerWs = [int]$auto.maxNodesPerStem.PSObject.Properties[$ws].Value }
   if ($IdleDeleteHours -gt 0) { $p.idleDeleteHours = $IdleDeleteHours }
   $p
 }
@@ -211,8 +327,8 @@ function Update-Config([scriptblock]$mutate, [string]$what) {
   return $false
 }
 
-function Add-ConfigMember([string]$stem, [string]$node, [string]$zone = '') {
-  $proj0 = $registry[$stem].project
+function Add-ConfigMember([string]$stem, [string]$node, [string]$zone = '', [string]$project = '') {
+  $proj0 = $(if ($project) { $project } else { $registry[$stem].project })
   $z0 = $(if ($zone) { $zone } else { $registry[$stem].zone })
   $ok = Update-Config {
     param($o)
@@ -268,10 +384,14 @@ function Gcloud([string[]]$a, [int]$TimeoutSec = 60) {
   [pscustomobject]@{ exit = $p.ExitCode; out = $outT.GetAwaiter().GetResult(); err = $errT.GetAwaiter().GetResult() }
 }
 $Bucket = "gs://$CtlProject-devcloud-jobs"
+# Queue depth counts FRESH entries only (Test-QueueEntryFresh): a dead entry is not demand.
+$StaleQueueMin = 120
+if ($auto -and $auto.PSObject.Properties['staleQueueMin'] -and $null -ne $auto.staleQueueMin) { $StaleQueueMin = [int]$auto.staleQueueMin }
 function Get-QueueDepth([string]$ws) {
   $r = Gcloud @('storage', 'ls', "$Bucket/ws/$ws/queue/", '--quiet') 40
   if (-not $r -or $r.exit -ne 0) { return $null }
-  [int]@($r.out -split "`n" | Where-Object { $_.Trim() }).Count
+  $now = [DateTime]::UtcNow
+  [int]@($r.out -split "`n" | Where-Object { $_.Trim() -and (Test-QueueEntryFresh $_.Trim() $now $StaleQueueMin) }).Count
 }
 function Get-Obj([string]$name) {
   $r = Gcloud @('storage', 'cat', "$Bucket/$name", '--quiet') 40
@@ -289,41 +409,59 @@ function Invoke-VmAction([string]$project, [string]$zone, [string]$vm, [string]$
   if ($r.exit -ne 0) { return @{ ok = $false; why = ($r.err -split "`n" | Select-Object -First 1) } }
   @{ ok = $true; why = '' }
 }
-# Free vCPUs of a machine family in a zone's region: limit - usage, or $null when unreadable (the
-# caller treats $null as "not measured" and tries the zone, exactly as before this check existed).
-function Get-RegionFreeCpus([string]$project, [string]$zone, $zk) {
-  if (-not $zone -or -not $zk) { return $null }
+# Free quota of a region as metric -> (limit - usage), or $null when unreadable (the caller treats $null
+# as "not measured" and lets the create be the test, exactly as before this check existed).
+function Get-RegionQuota([string]$project, [string]$zone) {
+  if (-not $project -or -not $zone) { return $null }
   $region = Get-ZoneRegion $zone
   if (-not $region) { return $null }
   $r = Gcloud @('compute', 'regions', 'describe', $region, '--project', $project, '--format', 'json') 60
   if (-not $r -or $r.exit -ne 0) { return $null }
   try {
     $o = $r.out | ConvertFrom-Json
-    foreach ($q in @($o.quotas)) { if ("$($q.metric)" -eq "$($zk.metric)") { return ([int]$q.limit - [int]$q.usage) } }
+    return (ConvertTo-QuotaFree @($o.quotas))
   } catch {}
   $null
 }
 # ONE pass over the whole fleet (2026-12-17): a per-member gcloud probe cost ~5 calls x 21 groups and
 # the first real -All tick took >17 min for THREE groups under the credential-lock contention this
 # machine sees - a janitor that cannot finish before its next 5-min fire is not a janitor. Two calls
-# replace ~80: one recursive listing of ws/ (queue depth per workspace = count of its queue entries)
-# and one instances list per project (every VM state at once). Heartbeats stay per-member, and only
-# for the groups actually being processed. A failed read is $null = not measured, never 0.
+# replace ~80: one recursive listing of ws/ (queue depth per workspace = count of its FRESH queue
+# entries) and one instances list per project (every VM state at once). Heartbeats stay per-member, and
+# only for the groups actually being processed. A failed read is $null = not measured, never 0.
+# A VM state is taken ONLY from the project+zone the registry names for it (2026-12-24): after a lane
+# moves project, the old same-named VM (e.g. a parked ws-brivio left in codai-training as a fallback)
+# must not shadow the live one. `cells` = devcloud nodes per project|region in every listed project
+# (registry + burstTargets), the occupancy Get-CellRefusal reads; `names` = every ws-* name seen.
 function Get-FleetSnapshot {
   $proj = if ($registry.Count) { @($registry.Values | ForEach-Object { $_.project } | Sort-Object -Unique) } else { @('codai-training') }
-  $snap = @{ depth = @{}; state = @{}; projects = $proj; ok = $true }
+  if ($auto -and $auto.PSObject.Properties['burstTargets'] -and $auto.burstTargets) { $proj = @(@($proj) + @($auto.burstTargets | ForEach-Object { "$($_.project)" } | Where-Object { $_ }) | Sort-Object -Unique) }
+  $snap = @{ depth = @{}; state = @{}; projects = $proj; ok = $true; cells = @{}; cellsOk = @{}; names = @() }
   $r = Gcloud @('storage', 'ls', '--recursive', "gs://$($Bucket -replace '^gs://', '')/ws/", '--quiet') 120
   if ($r -and $r.exit -eq 0) {
+    $now = [DateTime]::UtcNow
     foreach ($ln in @($r.out -split "`n")) {
       $m = [regex]::Match($ln.Trim(), "/ws/([^/]+)/queue/[^/]+$")
-      if ($m.Success) { $w = $m.Groups[1].Value; $snap.depth[$w] = [int]($snap.depth[$w]) + 1 }
+      if ($m.Success -and (Test-QueueEntryFresh $ln.Trim() $now $StaleQueueMin)) { $w = $m.Groups[1].Value; $snap.depth[$w] = [int]($snap.depth[$w]) + 1 }
     }
   } else { $snap.ok = $false }
   foreach ($p in $proj) {
     $ri = Gcloud @('compute', 'instances', 'list', '--project', $p, '--format', 'json') 120
     if ($ri -and $ri.exit -eq 0) {
-      try { foreach ($inst in @($ri.out | ConvertFrom-Json)) { if ($inst.name -match '^ws-(.+)$') { $snap.state[$Matches[1]] = "$($inst.status)" } } } catch {}
-    } else { $snap.ok = $false }
+      $snap.cellsOk[$p] = $true
+      try {
+        foreach ($inst in @($ri.out | ConvertFrom-Json)) {
+          $iz = "$(($inst.zone -split '/')[-1])"
+          if ($inst.labels -and $inst.labels.PSObject.Properties['app'] -and "$($inst.labels.app)" -eq 'devcloud') {
+            $ck = "$p|$(Get-ZoneRegion $iz)"; $snap.cells[$ck] = [int]($snap.cells[$ck]) + 1
+          }
+          if ($inst.name -match '^ws-(.+)$') {
+            $n = $Matches[1]; $snap.names += $n
+            if ($registry.ContainsKey($n) -and $registry[$n].project -eq $p -and $registry[$n].zone -eq $iz) { $snap.state[$n] = "$($inst.status)" }
+          }
+        }
+      } catch {}
+    } else { $snap.ok = $false; $snap.cellsOk[$p] = $false }
   }
   $snap
 }
@@ -378,8 +516,8 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
     $freeGB = $null; $idleSec = $null; $hbAge = $null; $hbState = $null
     if ($hbRaw -and $hbRaw.Trim()) { try { $hb = $hbRaw | ConvertFrom-Json; if ($hb.at) { $hbAge = [int][math]::Round(($now - ([DateTime]$hb.at).ToUniversalTime()).TotalSeconds) }; $hbState = "$($hb.state)"; if ($null -ne $hb.freeGB) { $freeGB = [double]$hb.freeGB }; if ($null -ne $hb.idleSec) { $idleSec = [int]$hb.idleSec } } catch {} }
     $busyMark = Get-Obj "ws/$m/busy"
-    $busy = ($hbState -eq 'busy') -or ($busyMark -and $busyMark.Trim().Length -gt 0)
     $vst = if ($snap -and $snap.state.ContainsKey($m)) { $snap.state[$m] } else { Get-VmState $proj $zone "ws-$m" }
+    $busy = Test-NodeBusy "$hbState" ([bool]($busyMark -and $busyMark.Trim().Length -gt 0)) "$vst" $hbAge ($StallResetMin * 60)
     $rows += [pscustomobject]@{ name = $m; project = $proj; zone = $zone; state = "$vst"; depth = $depth; busy = [bool]$busy; freeGB = $freeGB; idleSec = $idleSec; heartbeatAgeSec = $hbAge; role = $(if ($m -eq $stem) { 'primary' } else { 'member' }) }
     if ($loadmap -and $null -ne $depth) { $loadmap[$m] = @{ depth = [int]$depth; busy = [bool]$busy; state = "$vst"; freeGB = $freeGB } }
   }
@@ -396,14 +534,17 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
   $actions = @()
   $liveN = @($rows | Where-Object { $_.state -notin 'SUSPENDED', 'TERMINATED' }).Count
   $reserveN = 0; if ($pol.reserve.ContainsKey($stem)) { $reserveN = [int]$pol.reserve[$stem] }
+  # Names already taken anywhere the fleet listing looked (registered OR not): a new member never reuses
+  # the name of an unregistered VM (2026-12-24: an orphan ws-codai-b1 survived in another zone).
+  $taken = @(@($rows | ForEach-Object name) + @($(if ($snap -and $snap.ContainsKey('names')) { $snap.names })))
   if ($want -gt $running) {
     $cand = @($parked | Sort-Object { $_.name -eq $stem } | Sort-Object name | Select-Object -First 1)
     if ($cand.Count -and -not [bool]$pol.preferSpawn) { $actions += [pscustomobject]@{ kind = $(if ($cand[0].state -eq 'SUSPENDED') { 'resume-member' } else { 'start-member' }); node = $cand[0].name; why = "want $want > running $running (depth $groupDepth, busy $busyN)" } }
-    elseif ($liveN -lt [int]$pol.maxNodesPerWs) { $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem @($rows | ForEach-Object name)); why = ('want ' + $want + ' > running ' + $running + '; live ' + $liveN + ' cap ' + [int]$pol.maxNodesPerWs + '; ' + $(if ($cand.Count) { 'preferSpawn on (' + @($parked).Count + ' parked not resumable under the clamp)' } else { 'no parked member' })) } }
+    elseif ($liveN -lt [int]$pol.maxNodesPerWs) { $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem $taken); why = ('want ' + $want + ' > running ' + $running + '; live ' + $liveN + ' cap ' + [int]$pol.maxNodesPerWs + '; ' + $(if ($cand.Count) { 'preferSpawn on (' + @($parked).Count + ' parked not resumable under the clamp)' } else { 'no parked member' })) } }
   }
   # reserve kept available: a group below its reserve gets a parked member created once
   if ($reserveN -gt $parked.Count -and $liveN -lt [int]$pol.maxNodesPerWs -and -not ($actions | Where-Object kind -like '*member*')) {
-    $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem @($rows | ForEach-Object name)); why = "reserve $reserveN not met (parked $(@($parked).Count))" }
+    $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem $taken); why = "reserve $reserveN not met (parked $(@($parked).Count))" }
   }
   # ---- scale-down / hygiene (janitor passes only)
   if (-not $demandOnly) {
@@ -450,58 +591,66 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
         if ($a.kind -eq 'spawn-member') {
           $prov = Join-Path $PSScriptRoot 'dev-vm-provision.ps1'
           if (-not (Test-Path -LiteralPath $prov)) { Warn "autoscale: $prov missing, cannot spawn $($a.node)"; $script:Fail = 1; continue }
-          # ZONE FALLBACK (2026-12-17): under the account-wide quota clamp the stem's home zone cannot
-          # take a node (INSTANCES 8/8, family C4D=8), while other regions have room (INSTANCES 0/8,
-          # C2D_CPUS=32). burstZones lists the fallbacks in order; each attempt is a real create, a
-          # failed one costs ~30 s and the next zone gets the next try. The empty entry keeps the stem's
-          # own zone, so a machine with no burstZones behaves exactly as before.
-          $zoneTry = @(@($pol.burstZones) + @('') | ForEach-Object { "$_" })
-          $spawnedZone = $null
-          $quotaSkipped = 0
-          foreach ($z in $zoneTry) {
+          # SPAWN BUDGET (2026-12-24): at most maxSpawnsPerDay creates per group in 24 h, whatever the inputs say.
+          $spawnTimes = @(if ($st -and $st.PSObject.Properties['spawnTimes']) { @($st.spawnTimes) })
+          if (-not (Test-SpawnBudget $spawnTimes $now ([int]$pol.maxSpawnsPerDay))) {
+            Warn "autoscale: spawn $($a.node) refused: $([int]$pol.maxSpawnsPerDay) spawns in the last 24 h already (cloudAutoscale.maxSpawnsPerDay)"
+            Write-Journal @{ event = 'spawn-budget'; stem = $stem; node = $a.node; max = [int]$pol.maxSpawnsPerDay; why = $a.why }
+            continue
+          }
+          # CLONE SOURCE (2026-12-24): the provisioner READS an existing workspace for the shape (metadata,
+          # scopes, labels). It used to be called with the stem's name only, so it looked for ws-<stem> in its
+          # built-in default codai-training/europe-west4-a - every spawn failed once the primaries moved
+          # ("could not describe ws-codai in codai-training/europe-west4-a", measured 2026-12-23). The source is
+          # now the first group member whose VM exists where the registry says (primary first), else
+          # cloudAutoscale.cloneSource, and its project + zone are passed explicitly.
+          $src = $null
+          foreach ($mm in @($members) + @("$($pol.cloneSource)")) {
+            if (-not $mm -or -not $registry.ContainsKey($mm)) { continue }
+            if ($snap -and $snap.state.ContainsKey($mm) -and "$($snap.state[$mm])") { $src = $mm; break }
+          }
+          if (-not $src) { Warn "autoscale: spawn $($a.node): no clone source exists (group $stem, cloneSource '$($pol.cloneSource)')"; $script:Fail = 1; continue }
+          # CELLS (2026-12-24): burstTargets (project + zone, possibly another project than the stem), else the
+          # legacy burstZones in the stem's project plus its own zone. Each attempt is a real create; a refused
+          # cell costs one quota read, not a ~30 s failed create.
+          $cells = @(Get-SpawnCells $pol.burstTargets @($pol.burstZones) $registry[$stem].project $registry[$stem].zone "$($pol.machineType)" $pol.zoneMachineTypes)
+          $spawned = $null
+          $refusals = @()
+          foreach ($cell in $cells) {
+            $mt = "$($cell.machineType)"
+            $zk = Get-MachineQuotaKey $mt
+            $ramGb = Get-MachineRamGb $mt
+            $diskGb = $(if ([int]$pol.bootDiskGb -gt 0) { [int]$pol.bootDiskGb } else { 300 })
+            # Suspend stores RAM against DISKS_TOTAL_GB, and a pd-standard boot disk counts there too.
+            $diskNeed = $(if ($null -ne $ramGb) { $ramGb + $(if ("$($pol.bootDiskType)" -in '', 'pd-standard') { $diskGb } else { 0 }) } else { $null })
+            $region = Get-ZoneRegion $cell.zone
+            $occ = $(if ($snap -and $snap.cellsOk.ContainsKey($cell.project) -and $snap.cellsOk[$cell.project]) { [int]$snap.cells["$($cell.project)|$region"] } else { $null })
+            $quota = Get-RegionQuota $cell.project $cell.zone
+            $why = Get-CellRefusal $quota $occ $(if ($zk) { $zk.vcpus } else { $null }) $(if ($zk) { "$($zk.metric)" } else { '' }) $diskNeed
+            if ($why) { $refusals += "$($cell.project)/$($cell.zone): $why"; continue }
             # Toolchains are UNIONed into the clone's copied list. python-uv is non-optional for a build
             # node: gate:chain runs gate:codai1-pool-suite, whose runner prefers `uv` and otherwise falls
             # back to a bare python3 that lacks fakeredis/aiohttp (measured 2026-12-17: 26 import errors
             # and a red land gate on a node whose copied list held only android-jdk21).
-            $pargs = @('-NoProfile', '-File', "`"$prov`"", '-Source', $stem, '-Name', $a.node, '-ExtraLabels', "devcloud-burst=$stem", '-ExtraToolchains', 'python-uv', '-Apply')
-            if ($z) { $pargs += @('-TargetZone', $z) }
+            $pargs = @('-NoProfile', '-File', "`"$prov`"", '-Source', $src, '-Project', $registry[$src].project, '-Zone', $registry[$src].zone, '-Name', $a.node, '-TargetProject', $cell.project, '-TargetZone', $cell.zone, '-ExtraLabels', "devcloud-burst=$stem", '-ExtraToolchains', 'python-uv', '-Apply')
+            if ("$($cell.serviceAccount)") { $pargs += @('-ServiceAccount', "$($cell.serviceAccount)") }
             if ([bool]$pol.standard) { $pargs += '-Standard' }
-            # Per-zone machine type (2026-12-17): c2d-standard-32 exists only in SOME zones (west1/west3),
-            # while n2-standard-32 exists everywhere the N2 quota is free. A fixed single type made every
-            # spawn outside those zones die with "machine type does not exist"; the override map lets one
-            # burstZones list hold both kinds of region.
-            $mt = "$($pol.machineType)"
-            if ($z -and $pol.zoneMachineTypes -and $pol.zoneMachineTypes.PSObject.Properties[$z]) { $mt = "$($pol.zoneMachineTypes.PSObject.Properties[$z].Value)" }
-            # REGION QUOTA PRE-CHECK (2026-12-17): burst zones are shared between stems (measured: a
-            # sibling stem's ws-agentq-lx-b2 took west6's whole 32-vCPU N2 grant), so a create/resume here
-            # dies with "Quota 'N2_CPUS' exceeded" a ~30 s round trip later. Ask first and move on; a
-            # failed read is $null = not measured, so the zone is still tried (fail-open).
-            $zk = Get-MachineQuotaKey $mt
-            $zoneName = $(if ($z) { $z } else { $registry[$stem].zone })
-            if ($zk) {
-              $freeCpu = Get-RegionFreeCpus $registry[$stem].project $zoneName $zk
-              if ($null -ne $freeCpu -and $freeCpu -lt [int]$zk.vcpus) {
-                Warn "autoscale: spawn $($a.node): $zoneName has $freeCpu free $($zk.metric -replace '_CPUS$', '') vCPUs, need $($zk.vcpus) - trying the next zone"
-                $quotaSkipped++
-                continue
-              }
-            }
             if ($mt) { $pargs += @('-MachineType', $mt) }
             if ("$($pol.bootDiskType)") { $pargs += @('-BootDiskType', "$($pol.bootDiskType)") }
+            if ([int]$pol.bootDiskGb -gt 0) { $pargs += @('-BootDiskSizeGb', "$([int]$pol.bootDiskGb)") }
             if ("$($pol.bootImage)") { $pargs += @('-BootImage', "$($pol.bootImage)", '-BootImageProject', 'ubuntu-os-cloud') }
             $pr = Start-Process -FilePath 'pwsh' -ArgumentList $pargs -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput (Join-Path $StateDir "$stem.spawn.log") -RedirectStandardError (Join-Path $StateDir "$stem.spawn.err")
-            if ($pr.ExitCode -eq 0) { $spawnedZone = $(if ($z) { $z } else { $registry[$stem].zone }); break }
-            Warn "autoscale: spawn $($a.node) in zone '$(if ($z) { $z } else { $registry[$stem].zone })' failed (exit $($pr.ExitCode)); trying the next zone"
+            if ($pr.ExitCode -eq 0) { $spawned = $cell; break }
+            $refusals += "$($cell.project)/$($cell.zone): create failed (exit $($pr.ExitCode))"
+            Warn "autoscale: spawn $($a.node) in $($cell.project)/$($cell.zone) failed (exit $($pr.ExitCode)); trying the next cell"
           }
-          if ($spawnedZone -and (Add-ConfigMember $stem $a.node $spawnedZone)) {
-            $script:registry[$a.node] = @{ project = $registry[$stem].project; zone = $spawnedZone }
+          if ($spawned -and (Add-ConfigMember $stem $a.node $spawned.zone $spawned.project)) {
+            $script:registry[$a.node] = @{ project = $spawned.project; zone = $spawned.zone }
             $applied += $a; $upDone++
-            Write-Journal @{ event = 'node-created'; stem = $stem; node = $a.node; role = 'burst'; zone = $spawnedZone; why = $a.why }
+            Write-Journal @{ event = 'node-created'; stem = $stem; node = $a.node; role = 'burst'; project = $spawned.project; zone = $spawned.zone; source = $src; why = $a.why }
           } else {
             $script:Fail = 1
-            $why = "autoscale: spawn $($a.node) failed in every zone"
-            if ($quotaSkipped) { $why += " ($quotaSkipped zone(s) skipped: family quota full - another stem holds it)" }
-            Warn "$why; see $StateDir\$stem.spawn.err"
+            Warn ("autoscale: spawn $($a.node) failed in every cell: " + ($refusals -join '; ') + "; see $StateDir\$stem.spawn.err")
           }
           continue
         }
@@ -527,6 +676,8 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
     counters = $counters
     diskAlarmAt = $(if (@($rows | Where-Object { $_.freeGB -ne $null -and $_.freeGB -lt [double]$pol.diskFloorGB }).Count) { $now.ToString('o') } elseif ($st -and $st.diskAlarmAt) { $st.diskAlarmAt } else { $null })
     lastScaleUpAt = $(if ($scaleUp.Count) { $now.ToString('o') } elseif ($st -and $st.lastScaleUpAt) { $st.lastScaleUpAt } else { $null })
+    # The spawn budget's memory (Test-SpawnBudget): the last 20 create times of this group.
+    spawnTimes = @(@($(if ($st -and $st.PSObject.Properties['spawnTimes']) { @($st.spawnTimes) })) + @($applied | Where-Object { $_.kind -eq 'spawn-member' } | ForEach-Object { $now.ToString('o') }) | Where-Object { $_ } | Select-Object -Last 20)
   }
   Write-State $stem $doc
   $doc

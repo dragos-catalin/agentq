@@ -294,22 +294,22 @@
     "queueIdleHours": 24
   },
   "cloudWorkspaces": {
-    "marcai": "codai",
-    "codai": ["codai"],
+    "marcai": ["codai", "codai-b2", "codai-b3"],
+    "codai": ["codai", "codai-b2", "codai-b3"],
     "brivio": "brivio",
     "caelia-android": "caelia-android",
     "caelia": "caelia",
     "agentq": ["agentq-lx", "agentq-win"],
     "vitals": ["vitals-win", "vitals-win-2"],
     "watch-faces": "watch-faces",
-    "money": ["money", "codai"],
-    "titi": ["titi", "codai"],
-    "metu": ["metu", "codai"],
-    "mmo": ["mmo", "codai"],
-    "dashy": "codai",
-    "notai": ["notai", "codai"],
-    "freimi": "codai",
-    "adonivo": ["adonivo", "codai"],
+    "money": ["money", "codai", "codai-b2", "codai-b3"],
+    "titi": ["titi", "codai", "codai-b2", "codai-b3"],
+    "metu": ["metu", "codai", "codai-b2", "codai-b3"],
+    "mmo": ["mmo", "codai", "codai-b2", "codai-b3"],
+    "dashy": ["codai", "codai-b2", "codai-b3"],
+    "notai": ["notai", "codai", "codai-b2", "codai-b3"],
+    "freimi": ["codai", "codai-b2", "codai-b3"],
+    "adonivo": ["adonivo", "codai", "codai-b2", "codai-b3"],
     "frontier-kit": "frontiers",
     "frontiers-index": "frontiers",
     "arc-prize-2027": "frontiers",
@@ -334,23 +334,15 @@
     },
     "codai": {
       "project": "codai-training",
-      "zone": "europe-west4-a"
+      "zone": "europe-north1-b"
     },
-    "codai-2": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
+    "codai-b2": {
+      "project": "dragos-devcloud",
+      "zone": "europe-west1-b"
     },
-    "codai-3": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
-    },
-    "codai-4": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
-    },
-    "codai-5": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
+    "codai-b3": {
+      "project": "dragos-devcloud",
+      "zone": "europe-north1-b"
     },
     "money": {
       "project": "codai-training",
@@ -385,16 +377,16 @@
       "zone": "europe-west4-a"
     },
     "agentq-lx": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
+      "project": "dragos-devcloud",
+      "zone": "europe-west8-a"
     },
     "agentq-win": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
+      "project": "dragos-devcloud",
+      "zone": "europe-west12-a"
     },
     "brivio": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
+      "project": "dragos-devcloud",
+      "zone": "europe-west9-a"
     },
     "vitals-win": {
       "project": "codai-training",
@@ -405,12 +397,12 @@
       "zone": "europe-west4-a"
     },
     "watch-faces": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
+      "project": "dragos-devcloud",
+      "zone": "europe-west3-a"
     },
     "frontiers": {
-      "project": "codai-training",
-      "zone": "europe-west4-a"
+      "project": "dragos-devcloud",
+      "zone": "europe-west2-b"
     },
     "adonivo": {
       "project": "codai-training",
@@ -434,13 +426,30 @@
     "enabled": true,
     "reserve": {
       "codai": 2,
-      "brivio": 1
+      "brivio": 0
     },
     "maxNodesPerWs": 6,
+    "maxNodesPerStem": {
+      "agentq-win": 1,
+      "brivio": 1
+    },
     "cooldownMin": 4,
     "idleDeleteHours": 72,
     "diskFloorGB": 24,
-    "standard": false,
-    "_why": "2026-12-17 cloud lane elasticity (owner): reserve = parked nodes KEPT per group; autoscaler = ps/devcloud/devcloud-autoscale.ps1 + task codai-cloud-autoscale"
+    "standard": true,
+    "preferSpawn": false,
+    "machineType": "n2-standard-32",
+    "bootDiskType": "pd-balanced",
+    "bootDiskGb": 250,
+    "bootImage": "ubuntu-2404-noble-amd64-v20261222",
+    "cloneSource": "codai",
+    "maxSpawnsPerDay": 4,
+    "staleQueueMin": 120,
+    "burstTargets": [
+      { "project": "dragos-devcloud", "zone": "europe-west10-a", "serviceAccount": "devcloud-ws@dragos-devcloud.iam.gserviceaccount.com" },
+      { "project": "dragos-devcloud", "zone": "europe-west6-a", "serviceAccount": "devcloud-ws@dragos-devcloud.iam.gserviceaccount.com" },
+      { "project": "dragos-devcloud", "zone": "europe-southwest1-a", "serviceAccount": "devcloud-ws@dragos-devcloud.iam.gserviceaccount.com" }
+    ],
+    "_why": "2026-12-17 cloud lane elasticity (owner): reserve = parked nodes KEPT per group; autoscaler = ps/devcloud/devcloud-autoscale.ps1 + task codai-cloud-autoscale. 2026-12-24 (owner): lanes live in the devcloud project dragos-devcloud, one lane per EU region (codai-b2 west1, codai-b3 north1, brivio west9, agentq-lx west8, agentq-win west12, frontiers west2, watch-faces west3); bursts only in the free dragos-devcloud cells of burstTargets, never in codai-training (training/CI quota). brivio and agentq-win never burst (shallow client clone / Windows)."
   }
 }
