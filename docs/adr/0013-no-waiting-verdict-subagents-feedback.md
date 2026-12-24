@@ -1,7 +1,9 @@
 # 0013 — Working with agentq without waiting: preemption verdict, subagent rule, feedback channel
 
 Status: accepted (2026-11-20). Complements ADR 0012 (lease liveness = work in the slot) and ADR 0002
-(lanes). Does not change any resource capacity.
+(lanes). Does not change any resource capacity. Amended by [ADR 0017](0017-session-liveness-slot-quarantine-land-lock.md)
+(2026-12-24): a subagent writes in its lead's slot through the slot-writer check, which allows a caller that shares
+the holder's agent host or declares `AGENTQ_SUBAGENT_PARENT=<holder session>`.
 
 ## Context
 

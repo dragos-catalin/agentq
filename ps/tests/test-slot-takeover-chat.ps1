@@ -56,8 +56,10 @@ function Takeovers { @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') 
 function LastTakeover { @(Takeovers | Select-Object -Last 1) }
 function ReadLease($f) { Get-Content $f -Raw | ConvertFrom-Json }
 # A fresh unsaved file in the slot, so the next lease really backs something up and `$prevRef` is non-empty
-# (without unsaved work the note is not produced at all, and the assertion would be vacuous).
-function Wip($path, [string]$what) { [IO.File]::WriteAllText((Join-Path $path "wip-$what.txt"), "unsaved $what`n") }
+# (without unsaved work the note is not produced at all, and the assertion would be vacuous). It is as old as the
+# lease's own idle clock (Age 30, below): a file written SECONDS ago in a slot whose lease ends is a live writer's
+# work, which is quarantined for it instead of taken over (B2, ADR 0017) - the slot quarantine suite pins that.
+function Wip($path, [string]$what) { $wf = Join-Path $path "wip-$what.txt"; [IO.File]::WriteAllText($wf, "unsaved $what`n"); [IO.File]::SetLastWriteTimeUtc($wf, [DateTime]::UtcNow.AddMinutes(-60)) }
 
 $bare = Join-Path $tmp 'origin.git'; $repo = Join-Path $tmp 'repo'
 git init -q --bare -b main $bare

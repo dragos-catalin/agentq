@@ -45,7 +45,7 @@ function Fresh {
 function Push-B($r, [string]$file, [string]$text) { W "$($r.b)\$file" $text; git -C $r.b add -A; git -C $r.b commit -qm "b $file"; git -C $r.b push -q origin main 2>$null }
 function Run($r, [string[]]$x = @()) { & pwsh -NoProfile -File $tool -Repo $r.a -ReplayRepos '*' @x *> $null; $LASTEXITCODE }
 function Age($f) { (Get-Item $f).LastWriteTime = (Get-Date).AddHours(-10) }
-function Backups($r) { @(git -C $r.o for-each-ref --format='%(refname)' refs/heads/backup/shared-clone) }
+function Backups($r) { @(git --git-dir $r.o for-each-ref --format='%(refname)' refs/heads/backup/shared-clone) }
 
 # 1 behind only, unrelated dirty edit survives
 $r = Fresh; Push-B $r 'x.txt' "2`n"; W "$($r.a)\y.txt" "local`n"
@@ -77,7 +77,7 @@ Ok ((git -C $r.a diff --cached --name-only) -eq 'z.txt') '3 staged wip kept'
 Ok (@(Get-Content $env:FAKE_LAND_CALLS -ErrorAction SilentlyContinue).Count -eq 1) '3 land called once'
 # agentq's shared-clone guard refuses a land started from the clone without the override (codai drift 2026-11)
 Ok ((Get-Content $env:FAKE_LAND_CALLS -Raw) -match 'shared_ok=1') '3 land runs with AGENTQ_SHARED_CLONE_COMMIT_OK'
-Ok (-not (git -C $r.o for-each-ref refs/heads/autosync)) '3 replay topic cleaned up'
+Ok (-not (git --git-dir $r.o for-each-ref refs/heads/autosync)) '3 replay topic cleaned up'
 
 # 3b unpushed commit that conflicts with upstream -> refuse, nothing moves
 $r = Fresh; W "$($r.a)\x.txt" "mine`n"; git -C $r.a commit -qam 'mine'; $h = git -C $r.a rev-parse HEAD; Push-B $r 'x.txt' "theirs`n"
@@ -93,7 +93,7 @@ Ok ((git -C $r.a rev-parse HEAD) -eq $h) '3c what-if changes nothing'
 Ok ((Run $r @('-ParkConflictingCommits')) -eq 0) '3c exit 0 with the opt-in'
 Ok ((git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main)) '3c moved to upstream'
 Ok ((git -C $r.a cat-file -t $h) -eq 'commit') '3c parked commit still in the object store'
-Ok (@(git -C $r.o for-each-ref --format='%(refname)' | Where-Object { $_ -match 'conflicts' }).Count -ge 1) '3c backup ref pushed to the remote'
+Ok (@(git --git-dir $r.o for-each-ref --format='%(refname)' | Where-Object { $_ -match 'conflicts' }).Count -ge 1) '3c backup ref pushed to the remote'
 $cpatches = @(Get-ChildItem -Recurse -File $env:GIT_AUTOSYNC_PARK -Filter '*.patch' | Where-Object { $_.FullName -like "*$(Split-Path $r.a -Leaf)*" })
 Ok ($cpatches.Count -eq 1) '3c one patch per parked commit'
 Ok ((Get-Content $cpatches[0].FullName -Raw) -match 'mine') '3c the patch carries the commit'
@@ -108,7 +108,7 @@ $r = Fresh; Push-B $r 'x.txt' "theirs`n"; W "$($r.a)\x.txt" "ours`n"; Age "$($r.
 Ok ((Run $r) -eq 0) '4p exit 0'; Ok ((git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main)) '4p at origin'
 Ok (((Get-Content "$($r.a)\x.txt" -Raw) -replace "`r", '') -eq "theirs`n") '4p took upstream'
 $bk = @(Backups $r); Ok ($bk.Count -eq 1) '4p backup branch on origin'
-Ok ($bk.Count -eq 1 -and ((git -C $r.o show "$($bk[0]):x.txt") -join '') -eq 'ours') '4p backup holds the edit'
+Ok ($bk.Count -eq 1 -and ((git --git-dir $r.o show "$($bk[0]):x.txt") -join '') -eq 'ours') '4p backup holds the edit'
 $pf = @(Get-ChildItem -Recurse -File $env:GIT_AUTOSYNC_PARK -Filter x.txt | Where-Object { $_.FullName -like "*$(Split-Path $r.a -Leaf)*" })
 Ok ($pf.Count -eq 1 -and (Get-Content $pf[0].FullName -Raw) -eq "ours`n") '4p parked copy'
 Ok ($pf.Count -eq 1 -and (Test-Path (Join-Path $pf[0].DirectoryName 'MANIFEST.tsv'))) '4p manifest'
@@ -150,16 +150,16 @@ Ok ((git -C $r.a log origin/main --format=%s) -contains 'mine') '3f commit on or
 $r = Fresh; Push-B $r 'x.txt' "theirs`n"; W "$($r.a)\x.txt" "ours`n"; Age "$($r.a)\x.txt"
 $env:GIT_AUTOSYNC_VISIBILITY = 'public'; Ok ((Run $r) -eq 0) '4v exit 0'; $env:GIT_AUTOSYNC_VISIBILITY = 'private'
 Ok (@(Backups $r).Count -eq 0) '4v nothing on public origin'
-$nm = Split-Path $r.a -Leaf; $br = @(git -C $env:GIT_AUTOSYNC_BACKUP_URL for-each-ref --format='%(refname)' "refs/heads/$nm/")
+$nm = Split-Path $r.a -Leaf; $br = @(git --git-dir $env:GIT_AUTOSYNC_BACKUP_URL for-each-ref --format='%(refname)' "refs/heads/$nm/")
 Ok ($br.Count -eq 1) '4v backup in private backup repo'
-Ok ($br.Count -eq 1 -and ((git -C $env:GIT_AUTOSYNC_BACKUP_URL show "$($br[0]):x.txt") -join '') -eq 'ours') '4v backup holds the edit'
+Ok ($br.Count -eq 1 -and ((git --git-dir $env:GIT_AUTOSYNC_BACKUP_URL show "$($br[0]):x.txt") -join '') -eq 'ours') '4v backup holds the edit'
 Ok (@(Get-ChildItem -Recurse -File $env:GIT_AUTOSYNC_PARK -Filter *.bundle | Where-Object { $_.FullName -like "*$nm*" }).Count -eq 1) '4v local bundle written'
 
 # 4r unpushed commit in a NON-replay repo -> refused, nothing pushed
 $r = Fresh; W "$($r.a)\y.txt" "mine`n"; git -C $r.a commit -qam 'mine'; Push-B $r 'x.txt' "r`n"; $h = git -C $r.a rev-parse HEAD
 & pwsh -NoProfile -File $tool -Repo $r.a -ReplayRepos 'codai' *> $null
 Ok ($LASTEXITCODE -eq 3) '4r refused'; Ok ((git -C $r.a rev-parse HEAD) -eq $h) '4r HEAD unchanged'
-Ok (-not ((git -C $r.o log main --format=%s) -contains 'mine')) '4r not pushed'
+Ok (-not ((git --git-dir $r.o log main --format=%s) -contains 'mine')) '4r not pushed'
 
 # 4b stale copy of an INTERMEDIATE upstream version -> superseded, moved, old blob kept
 $r = Fresh; Push-B $r 'x.txt' "v1`n"; W "$($r.a)\x.txt" "v1`n"; Push-B $r 'x.txt' "v2`n"; $old = (git -C $r.a hash-object x.txt)
@@ -235,11 +235,11 @@ $r = Fresh; Push-B $r 'x.txt' "other`n"
 W "$($r.a)\t.md" "row: mine`n"; W "$($r.a)\y.txt" "y2`n"; git -C $r.a add -A; git -C $r.a commit -qm 'feat: L-36 thing'; $orig = git -C $r.a rev-parse HEAD
 git -C $r.b pull -q 2>$null; W "$($r.b)\t.md" "row: theirs`n"; W "$($r.b)\y.txt" "y2`n"; git -C $r.b add -A; git -C $r.b commit -qm 'feat: L-36 thing' --date '2026-01-01T00:00:00'; git -C $r.b push -q origin main 2>$null
 Ok ((Run $r) -eq 0) '10 exit 0'; Ok ((git -C $r.a rev-parse HEAD) -eq (git -C $r.a rev-parse origin/main)) '10 at origin'
-$bk10 = @(git -C $r.o for-each-ref --format='%(objectname) %(refname)' refs/heads/backup/shared-clone | Where-Object { $_ -like '*-twins-*' })
+$bk10 = @(git --git-dir $r.o for-each-ref --format='%(objectname) %(refname)' refs/heads/backup/shared-clone | Where-Object { $_ -like '*-twins-*' })
 Ok ($bk10.Count -eq 1 -and $bk10[0].StartsWith($orig)) '10 original backed up on origin'
 Ok ((Get-Content $env:GIT_AUTOSYNC_LOG -Raw) -match 'dropped 1 local commit\(s\) already republished upstream .*own lines kept in backup: t\.md') '10 logged with own files'
 Ok (@(Get-ChildItem -Recurse $env:GIT_AUTOSYNC_PARK -Filter MANIFEST.tsv | Where-Object { $_.DirectoryName -like '*-twins' -and (Get-Content $_.FullName -Raw) -match $orig }).Count -eq 1) '10 twins manifest'
-Ok (-not (git -C $r.o for-each-ref refs/heads/autosync)) '10 no replay started'
+Ok (-not (git --git-dir $r.o for-each-ref refs/heads/autosync)) '10 no replay started'
 
 # 10b same author+subject upstream, but the local commit ALSO writes a file the twin never touched -> refused
 # (the twin gets its own date: made in the same second as the local commit it has the same author, date and

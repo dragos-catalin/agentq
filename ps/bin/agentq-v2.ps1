@@ -27,6 +27,18 @@ $script:GateExit = $null
 $script:GateFailedMembers = @()
 $script:GateLog = $null
 $script:PregateResult = $null
+# B4 (2026-12-24, ADR 0017): the land ticket this process holds (Invoke-GateRun links its gate's own tickets
+# to it, so the stall reaper can see a holder whose gate is queued or running), the New-Lease abort hook (a
+# land whose ticket was broken stops polling for the land slot), and the once-per-process slot-gate note.
+$script:LandTicketId = $null
+$script:LandTicket = $null
+$script:LeaseAbort = $null
+$script:LandSlotGateSaid = $false
+# B6 (2026-12-24): branch -> revert offences of the last Test-LandRevert (Invoke-LandSet refuses only those).
+$script:LandRevertBy = @{}
+$script:LandRevertUnattributed = @()
+# B1 (2026-12-24): session -> @{ at; read } - the holder session's last working agentq call (Get-SessionBeatAt).
+$script:SessionBeatCache = @{}
 
 # ---- policy -------------------------------------------------------------------------------
 # AGENTQ_CONFIG overrides the file (tests); missing keys fall back to these defaults.
@@ -175,6 +187,17 @@ function Get-TaskSlotBudget {
   $derived = [math]::Max(0, $r.total - $scratchHeld)
   $cap = [math]::Min($ceiling, [math]::Max($floor + 1, $derived))
   [pscustomobject]@{ cap = [int]$cap; floor = $floor; ceiling = $ceiling; derived = [int]$derived; scratchHeld = $scratchHeld; freeGB = $r.freeGB; freeCommitGB = $r.freeCommitGB }
+}
+# B4 (2026-12-24): the INPUTS of the machine task cap, for the SLOT SHARE line and the share refusal - the same
+# instant read 15 in a land's refusal and 48 in `status` (the refusing process held a 30-min-old memory sample,
+# fixed by Get-MemInfo's TTL). Printing what the number was derived from, and when, makes any residual
+# difference explainable at a glance instead of by a forensic dig.
+function Format-TaskCapInputs {
+  try {
+    $tb = Get-TaskSlotBudget
+    $at = if ($script:MemInfoAt) { ([datetime]$script:MemInfoAt).ToUniversalTime().ToString('HH:mm:ss') + 'Z' } else { 'not sampled' }
+    "derived $($tb.derived) from freeCommitGB $($tb.freeCommitGB) / freeGB $($tb.freeGB) sampled $at, minus $($tb.scratchHeld) scratch, clamped $($tb.floor + 1)..$($tb.ceiling)"
+  } catch { '' }
 }
 # HOW BIG THE SLOT POOL REALLY IS (item #10, 2026-11-26). An agent that reads `26/26` takes it for a fixed,
 # too-small pool and asks for more slots. It is not a setting: the number is DERIVED from the machine and
@@ -441,10 +464,30 @@ function Show-LeaseNotices {
       Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
     }
     if (-not $lines) { return }
-    foreach ($ln in $lines) {
-      $n = $ln | ConvertFrom-Json
+    # B2: a lease that ended with its work quarantined for this session arrives as TWO notices (the end, then the
+    # quarantine). They are told as ONE, from the CURRENT record: "do not write to that slot again" is wrong advice for
+    # a slot kept for you, and "it is kept for you" is wrong once it was lifted (the lift notice then says so).
+    $parsed = @($lines | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ })
+    $endedFor = @{}
+    foreach ($n in $parsed) { if ("$($n.event)" -in 'lease-expire', 'lease-break', 'lease-reap') { $endedFor["$($n.repo)/$($n.slot)"] = $true } }
+    foreach ($n in $parsed) {
+      # B1 (2026-12-24): an idle-cap notice is a nudge about a lease that is still YOURS - never "ended".
+      if ("$($n.event)" -eq 'lease-idle-cap') { [Console]::Error.WriteLine("agentq: NOTICE your lease $($n.leaseId) on $($n.repo)/$($n.slot) ('$($n.purpose)') is kept because your session is alive - $($n.reason)"); continue }
+      $liveQ = $null
+      if ("$($n.event)" -in 'slot-quarantine', 'lease-expire', 'lease-break', 'lease-reap') { $liveQ = Read-SlotQuarantine "$($n.repo)" "$($n.slot)"; if ($liveQ -and -not (Test-SlotQuarantineMine $liveQ)) { $liveQ = $null } }
+      # B2 (2026-12-24): the slot still holds this session's uncommitted work and nobody else will be handed it.
+      if ("$($n.event)" -eq 'slot-quarantine') {
+        if ($endedFor.ContainsKey("$($n.repo)/$($n.slot)") -or -not $liveQ) { continue }
+        [Console]::Error.WriteLine("agentq: NOTICE $($n.repo)/$($n.slot) is QUARANTINED for you: $($n.reason). Your uncommitted work is still in that tree and no other lease will be handed it. Take it back AS IT IS from this session: agentq lease -Repo $($n.repo) -Slot $($n.slot) -Purpose '<why>' (then commit or clean it)$(if ($n.ref) { "; or restore $($n.ref) into a slot you hold: agentq recover -Repo $($n.repo) -Ref $($n.ref) -To <your slot> -Apply" }).")
+        continue
+      }
+      if ("$($n.event)" -eq 'slot-quarantine-lift') {
+        [Console]::Error.WriteLine("agentq: NOTICE the quarantine of $($n.repo)/$($n.slot) (your uncommitted work) was lifted - $($n.reason).$(if ($n.ref) { " The tree as it was is saved to $($n.ref): agentq recover -Repo $($n.repo) -Ref $($n.ref) -To <your slot> -Apply." }) Do not write to that slot without a new lease.")
+        continue
+      }
       $restore = if ($n.ref) { " Unsaved state is in $($n.ref): git diff --binary <base> $($n.ref) --output=x.patch, then git apply --3way x.patch in a NEW lease." } else { ' Nothing unsaved was in it.' }
-      [Console]::Error.WriteLine("agentq: NOTICE your lease $($n.leaseId) on $($n.repo)/$($n.slot) ('$($n.purpose)') ended at $($n.ts): $($n.event) - $($n.reason).$restore Do not write to that slot again.")
+      $after = if ($liveQ) { " Your uncommitted work is STILL IN THAT TREE and the slot is QUARANTINED for you - no other lease will be handed it. Take it back AS IT IS from this session before you write to it again: agentq lease -Repo $($n.repo) -Slot $($n.slot) -Purpose '<why>'." } else { ' Do not write to that slot again.' }
+      [Console]::Error.WriteLine("agentq: NOTICE your lease $($n.leaseId) on $($n.repo)/$($n.slot) ('$($n.purpose)') ended at $($n.ts): $($n.event) - $($n.reason).$restore$after")
     }
   } catch {}
 }
@@ -639,6 +682,18 @@ function Test-LeaseChatMine($l) {
   try { return (@((Read-LeaseChat (P $l 'file' '')).chats) -contains $me) } catch { return $false }
 }
 function Test-LeaseOurs($l) { if (-not $l) { return $false }; (Test-LeaseMine $l) -or (Test-LeaseChatMine $l) }
+# B1 (2026-12-24, ADR 0017): when the holder SESSION last made a working agentq call (Touch-SessionBeat in
+# agentq.ps1), or $null when it never did (a non-harness key). Cached 30 s per process: Read-Leases runs on every
+# poll of a long wait, and a beat is a minute-scale signal.
+function Get-SessionBeatAt([string]$s) {
+  if (-not $s) { return $null }
+  $c = $script:SessionBeatCache[$s]
+  if ($c -and ((Now) - $c.read).TotalSeconds -lt 30) { return $c.at }
+  $at = $null
+  try { $f = Get-SessionBeatFile $s; if ([IO.File]::Exists($f)) { $at = [IO.File]::GetLastWriteTimeUtc($f) } } catch { $at = $null }
+  $script:SessionBeatCache[$s] = @{ at = $at; read = (Now) }
+  $at
+}
 # PERF (2026-11-26). `status`, `since` and `show-scale` each read the ALL-repos lease view several
 # times per command (Get-V2Status, Get-TaskSlotBudget -> Get-ScratchLeaseCount, Get-TaskLeaseCount,
 # Show-SlotShare, Test-SlotShareRefusal), and one read used to cost ~0.6 s over 19 lease records, each
@@ -747,6 +802,18 @@ function Read-LeasesUncached([string]$repoName) {
       # the unsaved-work guard stops applying; sweep may then reclaim the slot, and Expire-Lease backs the
       # tree up (fail-closed) BEFORE resetting it.
       $ownerGone = (-not $alive) -and ($idle -gt [double](P $cfg 'leaseOwnerGoneIdleMin' 120))
+      # B1 (2026-12-24, ADR 0017): liveness follows the holder SESSION. A task/pinned/scratch lease whose session
+      # made a working agentq call (Touch-SessionBeat) within the lease's own idle threshold is NOT stale, however
+      # dead its owner pid looks and however long the slot itself has been quiet - the agent is alive and may be
+      # working elsewhere in the repo or thinking. A pre-gate lease (pgDead) is bound to its land process and
+      # never kept this way. The beat is read once per session per process (Get-SessionBeatAt).
+      $sessIdle = $null; $sessionAlive = $false
+      if ($lrole -in 'task', 'pinned', 'scratch' -and -not $pgDead) {
+        $sbAt = Get-SessionBeatAt "$(P $l 'session' '')"
+        if ($sbAt) { $sessIdle = ((Now) - $sbAt).TotalMinutes; $sessionAlive = ($sessIdle -le $deadIdle) }
+      }
+      $sessionKept = $false
+      if ($stale -and $sessionAlive) { $stale = $false; $sessionKept = $true }
       $unsaved = $false
       if ($stale -and -not $pgDead -and -not $ownerGone -and $lrole -in 'task', 'pinned', 'scratch' -and $idle -le [double](P $cfg 'leaseDirtyIdleMin' 240) -and $idle -le [double]$cfg.leaseMaxIdleMin) {
         if (Test-SlotHasWork (P $l 'path' '')) { $stale = $false; $unsaved = $true }
@@ -757,9 +824,14 @@ function Read-LeasesUncached([string]$repoName) {
       $l | Add-Member -NotePropertyName idleMin -NotePropertyValue ([math]::Round($idle, 1)) -Force
       $l | Add-Member -NotePropertyName stale -NotePropertyValue $stale -Force
       $l | Add-Member -NotePropertyName chatIdleMin -NotePropertyValue $(if ($chatAt) { [math]::Round(((Now) - $chatAt).TotalMinutes, 1) } else { $null }) -Force
+      # B1: the holder's session clock, and the one verdict a breaker (the scheduled reaper, agentq-reclaim)
+      # should read instead of guessing from a pid: alive = live owner pid, OR a fresh session beat, OR work in
+      # the slot within the threshold.
+      $l | Add-Member -NotePropertyName sessionIdleMin -NotePropertyValue $(if ($null -ne $sessIdle) { [math]::Round($sessIdle, 1) } else { $null }) -Force
+      $l | Add-Member -NotePropertyName holderAlive -NotePropertyValue ([bool]($alive -or $sessionAlive -or ($idle -le $deadIdle))) -Force
       # why this lease is (or is not) taken by the next sweep: the threshold that applied, the chat grace,
       # -Hold, and a short reason. Used by `who` and by the lease-kept journal line Invoke-Sweep writes.
-      $why = if ($stale) { 'stale' } elseif ($held) { 'held' } elseif ($unsaved) { 'unsaved work' } elseif ($idle -le $deadIdle) { 'recent work' } elseif (-not $chatOld) { 'chat grace' } else { 'ok' }
+      $why = if ($stale) { 'stale' } elseif ($held) { 'held' } elseif ($unsaved) { 'unsaved work' } elseif ($idle -le $deadIdle) { 'recent work' } elseif ($sessionKept -or $sessionAlive) { 'session alive' } elseif (-not $chatOld) { 'chat grace' } else { 'ok' }
       $l | Add-Member -NotePropertyName thresholdMin -NotePropertyValue ([math]::Round($deadIdle, 1)) -Force
       $l | Add-Member -NotePropertyName graceMin -NotePropertyValue ([math]::Round($graceMin, 1)) -Force
       $l | Add-Member -NotePropertyName held -NotePropertyValue $held -Force
@@ -793,6 +865,61 @@ function Find-LeaseForPath([string]$path) {
   $null
 }
 function Touch-Lease($l) { try { if (-not (Test-Path -LiteralPath "$($l.file).hb")) { [IO.File]::WriteAllText("$($l.file).hb", '') }; [IO.File]::SetLastWriteTimeUtc("$($l.file).hb", (Now)) } catch {} }
+# B1 (2026-12-24, coordinator ask): every slot-WRITING verb (commit, publish, run) verifies the caller
+# still holds the slot's lease, and refuses otherwise (`renew` only refreshes a heartbeat; `renew -LeaseId` stays
+# open from anywhere, as test-agentq-lease3 case 5 pins). Measured 2026-12-24: after leases were broken, sessions
+# kept writing into slots they no longer owned - WS2 ran `git reset --hard` + commit in task-8 after WS9 had
+# leased it (7 tracked files of WS9's lost, recovered by hand). Rules, for a standard slot under the wt root:
+#   - the holder, or its own chat after a window reload (Test-LeaseOurs)                 -> allowed;
+#   - an EX-holder of THIS slot (it is in the slot's history, someone else holds it now) -> refused, always;
+#   - the holder's agent HOST (a subagent of the lead: same `copilot` pid, own session id) -> allowed, journalled;
+#   - AGENTQ_SUBAGENT_PARENT naming the holder session                                   -> allowed;
+#   - a process-scoped key (nostable-*) on either side cannot be verified               -> allowed, journalled;
+#   - machinery slots (land, pregate-N, release) are written by their own process tree  -> allowed;
+#   - anything else, or a task/scratch/pinned slot nobody leases                         -> refused (exit 3).
+# The shared clone and any checkout outside the wt root are not slots and are not checked.
+# AGENTQ_NO_SLOT_WRITER_CHECK=1 turns it off (journalled `slot-write-unchecked`).
+function Assert-SlotWriter([string]$path, [string]$verb) {
+  if (-not $path) { return }
+  # `sw`-prefixed locals: PowerShell names are case-insensitive and dynamically scoped, so a local `$root` here WAS the
+  # script's `$Root` (the coord dir) for every callee - Get-SlotHistory then read <wtroot>\slots (and created it), so
+  # an ex-holder was never recognised, and Get-CurrentChatId looked for <wtroot>\chats (found by `lease session
+  # liveness` S4a, 2026-12-24).
+  $swRoot = Norm-Dir (Get-WtRoot); $swPath = Norm-Dir $path
+  if (-not $swPath.StartsWith($swRoot)) { return }
+  $parts = @($swPath.Substring($swRoot.Length).Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries))
+  if ($parts.Count -lt 2) { return }
+  $repoName = $parts[0]; $slot = $parts[1]
+  $role = Get-SlotRole $repoName $slot
+  if (-not $role) { return }
+  if ($env:AGENTQ_NO_SLOT_WRITER_CHECK -eq '1') { Write-Journal @{ event = 'slot-write-unchecked'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = 'AGENTQ_NO_SLOT_WRITER_CHECK=1'; repo = $repoName }; return }
+  $l = @(Read-Leases $repoName | Where-Object { $_.slot -eq $slot }) | Select-Object -First 1
+  if ($role -in 'land', 'pregate', 'release') { return }
+  if (-not $l) {
+    $wq = if ($role -in $script:QuarantineRoles) { Read-SlotQuarantine $repoName $slot } else { $null }
+    if ($wq -and (Test-SlotQuarantineMine $wq)) {
+      [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is QUARANTINED for this session's uncommitted work, but it holds no lease. Take it back first - it is handed back AS IT IS: agentq lease -Repo $repoName -Slot $slot -Purpose '<why>'. Nothing was written.")
+    } elseif ($wq) {
+      [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is QUARANTINED for $(if ("$(P $wq 'holderSession' '')") { "$(P $wq 'holderSession' '')" } else { 'its last writer' })'s uncommitted work ($(P $wq 'cause' '')). Do not write into it: lease a slot of your own (agentq lease -Purpose '<why>'). Nothing was written.")
+    } else {
+      [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is not leased by anyone, so writing into it here would race the next agent that leases it. Lease it first (agentq lease -Repo <clone> -Slot $slot -Purpose '<why>'), or work in a slot you hold. Nothing was written.")
+    }
+    Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $(if ($wq) { 'the slot is quarantined and not leased' } else { 'the slot is not leased' }); repo = $repoName }
+    exit 3
+  }
+  if (Test-LeaseOurs $l) { return }
+  $holder = "$(P $l 'session' '')"
+  $exHolder = @(Get-SlotHistory $repoName $slot 40 | Where-Object { "$(P $_ 'holder' '')" -eq "$Session" }).Count -gt 0
+  if (-not $exHolder) {
+    $hp = [int](P $l 'pid' 0)
+    if ($hp -gt 0 -and $hp -eq [int](Get-DefaultOwner)) { Write-Journal @{ event = 'slot-write-shared-host'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; reason = "the caller shares the holder's agent host (pid $hp): a subagent of the holder"; repo = $repoName }; return }
+    if ($env:AGENTQ_SUBAGENT_PARENT -and "$env:AGENTQ_SUBAGENT_PARENT" -eq $holder) { return }
+    if ($holder -like 'nostable-*' -or "$Session" -like 'nostable-*') { Write-Journal @{ event = 'slot-write-unverified'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; reason = 'a process-scoped session key cannot be verified'; repo = $repoName }; return }
+  }
+  Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName }
+  [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is leased by $holder ($(P $l 'leaseId' ''), '$(P $l 'purpose' '')') and this session ($Session) is not its holder$(if ($exHolder) { ' - you held this slot before, and your lease has ENDED (agentq status shows the loss and its backup ref)' }). Writing here would overwrite another agent's work. Nothing was written: lease a slot of your own (agentq lease -Purpose '<why>'), and if your work is still in this tree, recover it into that slot (agentq recover -Repo $repoName -Slot $slot).")
+  exit 3
+}
 function Renew-ForCwd {
   # Any agentq call from inside a slot (cwd or -Repo) counts as activity for that slot's lease.
   try {
@@ -818,8 +945,12 @@ function Test-SlotFreshWork([string]$path) {
   if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $false }
   $min = [double](P (Get-Config) 'slotFreshWorkMin' 30)
   if ($min -le 0) { return $false }
+  Test-SlotWrittenSince $path ([DateTime]::UtcNow.AddMinutes(-$min))
+}
+# A dirty path of the tree written after $cut (B2: the quarantine's abandonment test uses its own, longer cut).
+function Test-SlotWrittenSince([string]$path, [datetime]$cut) {
+  if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $false }
   try {
-    $cut = [DateTime]::UtcNow.AddMinutes(-$min)
     foreach ($ln in @(& git --no-optional-locks -C $path status --porcelain --untracked-files=normal 2>$null | Where-Object { $_ -and $_.Length -gt 3 } | Select-Object -First 400)) {
       $rel = $ln.Substring(3); $ar = $rel.IndexOf(' -> '); if ($ar -ge 0) { $rel = $rel.Substring($ar + 4) }
       $fp = Join-Path $path $rel.Trim().Trim('"')
@@ -848,6 +979,14 @@ function Test-OnRemote([string]$path, [string]$sha) {
 # commits are worth keeping.
 function Backup-Slot([string]$path, [string]$repoName, [string]$slot, [string]$why, [switch]$CommitsOnly) {
   if (-not $path -or -not (Test-Path -LiteralPath $path)) { return '' }
+  # B2 (2026-12-24): a slot directory that is not a worktree at all and holds nothing but what Initialize-Slot itself
+  # discards (node_modules, .copilot-tmp) has nothing to save - Initialize-Slot re-creates the worktree there. It used
+  # to fail every lease as "no valid HEAD": codai/scratch-1 (empty since 2026-12-21) failed 7 leases of 4 sessions on
+  # 2026-12-24 alone. A listing that fails, or anything else in the directory, still takes the guard below.
+  if (-not (Test-Path -LiteralPath (Join-Path $path '.git'))) {
+    $left = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop | Where-Object { $_.Name -notin 'node_modules', '.copilot-tmp' })
+    if ($left.Count -eq 0) { return '' }
+  }
   $head = Get-SlotHead $path
   if (-not $head) { throw "backup: $path has no valid HEAD (broken worktree) - inspect by hand" }
   $clean = $CommitsOnly -or (Test-GitClean $path)
@@ -1130,9 +1269,22 @@ function Remove-LeaseRecord($l, [string]$event, [string]$why, [string]$backupRef
   # Ending the lease from the holder's own session (a sweep inside its own agentq call) resets no other
   # chat's context, so it is not a loss either.
   $bySelf = ((P $l 'session' '') -eq $Session)
+  # B1 (2026-12-24): the holder is told BEFORE its record goes, so there is never a moment where the slot is
+  # free and its holder has no word of it (the notice is shown on the holder's next agentq call).
+  if ($event -in 'lease-expire', 'lease-break', 'lease-reap' -and (P $l 'session') -ne $Session) { Add-LeaseNotice $l $event $why $backupRef }
+  # B2 (2026-12-24, ADR 0017): a lease that ends UNDER its holder while the tree still holds uncommitted work
+  # quarantines the slot for that holder. Written BEFORE the record goes, so no allocator ever sees the slot free and
+  # unprotected; a quarantine is only read for a slot without a lease, so writing it first changes nothing else.
+  # Which ends: a holder agentq still judged ALIVE that was removed with the deliberate key (-ForceLive), or a tree
+  # written within slotFreshWorkMin (a live writer agentq's clocks did not see - WS9 in codai/task-10). A holder agentq
+  # judged gone (stale), or a chat-grace slot taken with -Reclaim, whose tree nobody has written for that long is taken
+  # over as before: backed up (proven) before the reset, journalled, and the holder told the restore command
+  # (AGENTS.md take-over contract).
+  if ($event -in 'lease-expire', 'lease-break', 'lease-reap' -and -not $bySelf -and (P $l 'role' '') -in $script:QuarantineRoles -and $p -and (Test-SlotTreeDirty $p) -and ((Test-SlotFreshWork $p) -or ($ForceLive -and -not [bool](P $l 'stale' $false)))) {
+    $null = Set-SlotQuarantine $l.repo $l.slot $p $l "$event while the tree held uncommitted work: $why" $backupRef @($f.chats)
+  }
   if ($event -eq 'lease-expire-failed') { Remove-Item -LiteralPath "$($l.file).release" -Force -ErrorAction SilentlyContinue }
-  else { Remove-Item -LiteralPath $l.file, "$($l.file).hb", "$($l.file).chat", "$($l.file).work", "$($l.file).release" -Force -ErrorAction SilentlyContinue }
-  if ($event -in 'lease-expire', 'lease-break' -and (P $l 'session') -ne $Session) { Add-LeaseNotice $l $event $why $backupRef }
+  else { Remove-Item -LiteralPath $l.file, "$($l.file).hb", "$($l.file).chat", "$($l.file).work", "$($l.file).release", "$($l.file).refused", "$($l.file).capnotice" -Force -ErrorAction SilentlyContinue }
   # Slot history (2026-11-21): the holder + the backup ref survive the lease record, so a later takeover
   # can still name whose work it just found and point at the exact ref to restore from.
   Add-SlotHistory $l.repo $l.slot $event (P $l 'session') $backupRef '' $why
@@ -1215,6 +1367,132 @@ function Expire-Lease($l, [string]$why) {
   Remove-LeaseRecord $l 'lease-expire' $why $ref
   $true
 }
+
+# ---- slot quarantine (B2, 2026-12-24, ADR 0017) ----------------------------------------------------
+# A slot whose lease ENDED UNDER ITS HOLDER (break, reap, expiry, -ForceLive) while the tree still held uncommitted
+# work went straight back to the pool, and every new lease handed it aborted on the branch checkout - 2026-12-24
+# 07:15-07:17Z codai/task-10 three times ("Your local changes ... packages/providers/src/translate.ts"), WS9 still
+# writing there after the 07:11Z break, while WS7's lands stalled with the other 12 slots held. Such a slot is now
+# QUARANTINED: a record next to the lease (<LDir>/<repo>/<slot>.quarantine - NOT *.json, so no lease reader ever
+# parses it) keeps it out of allocation, `status` shows it and the holder is told how to take it back. It is lifted
+# when its HOLDER takes it back (a lease from the holder's session or chat hands it back AS IT IS), when the tree is
+# clean, when `agentq recover -Apply` restored its backup elsewhere, by `agentq quarantine -Lift -Reason`, or - the
+# pool's safety valve - when nothing was written in it and its holder session made no agentq call for
+# slotQuarantineMaxHours (default 6, 0 = never) AND a fresh backup of the tree is proven. An unreadable record still
+# quarantines (fail closed). Land, pre-gate and release slots are machinery that is reset by design: never quarantined.
+$script:QuarantineRoles = @('task', 'pinned', 'scratch')
+$script:QuarantineSkipSaid = @{}
+$script:NamedQuarantine = $null
+function Get-SlotQuarantineFile([string]$repoName, [string]$slot) { Join-Path (Join-Path $LDir $repoName) "$slot.quarantine" }
+function Read-SlotQuarantine([string]$repoName, [string]$slot) {
+  $qf = Get-SlotQuarantineFile $repoName $slot
+  if (-not [IO.File]::Exists($qf)) { return $null }
+  $q = Read-JsonFile $qf
+  if ($null -eq $q) { return $null }
+  if ($q -is [string]) { return [pscustomobject]@{ repo = $repoName; slot = $slot; path = (Get-SlotPath $repoName $slot); since = ''; cause = 'the quarantine record is unreadable - kept until it is lifted by hand'; ref = ''; holderSession = ''; chat = ''; leaseId = ''; purpose = ''; branch = ''; dirty = @(); file = $qf; unreadable = $true } }
+  $q | Add-Member -NotePropertyName file -NotePropertyValue $qf -Force
+  $q
+}
+function Get-SlotQuarantines([string]$repoName) {
+  $qdirs = if ($repoName) { @(Join-Path $LDir $repoName) } else { @(Get-ChildItem -LiteralPath $LDir -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName) }
+  foreach ($qd in $qdirs) {
+    if (-not [IO.Directory]::Exists($qd)) { continue }
+    foreach ($qf in @([IO.Directory]::EnumerateFiles($qd, '*.quarantine') | Sort-Object)) {
+      $q = Read-SlotQuarantine (Split-Path $qd -Leaf) ([IO.Path]::GetFileNameWithoutExtension($qf))
+      if ($q) { $q }
+    }
+  }
+}
+function Get-SlotDirtyPaths([string]$path, [int]$max = 20) {
+  @(& git --no-optional-locks -C $path status --porcelain --untracked-files=normal 2>$null | Where-Object { $_ } | Select-Object -First $max | ForEach-Object { "$_".Trim() })
+}
+# Does the tree hold work a reset would discard? Uncommitted (tracked or untracked) work, or a directory that is not
+# a readable worktree but is not empty either (a broken tree is inspected by hand, never handed out).
+function Test-SlotTreeDirty([string]$path) {
+  if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $false }
+  if (-not (Get-SlotHead $path)) {
+    try { return [bool]@(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop | Where-Object { $_.Name -notin 'node_modules', '.copilot-tmp' }).Count } catch { return $true }
+  }
+  -not (Test-GitClean $path)
+}
+# Write (or refresh) the quarantine of $repoName/$slot for $holder (the lease that ended, or $null when only the slot
+# history knows who worked there). Never throws: the caller has already backed the tree up and goes on.
+function Set-SlotQuarantine([string]$repoName, [string]$slot, [string]$path, $holder, [string]$cause, [string]$ref, [string[]]$chats = @()) {
+  try {
+    $qf = Get-SlotQuarantineFile $repoName $slot
+    $prev = Read-SlotQuarantine $repoName $slot
+    $keep = [bool]($prev -and -not (P $prev 'unreadable' $false))
+    if (-not $holder) {
+      $hist = @(Get-SlotHistory $repoName $slot 20 | Where-Object { "$(P $_ 'holder' '')" -and "$(P $_ 'holder' '')" -ne "$Session" })
+      if ($hist.Count) { $holder = [pscustomobject]@{ session = "$(P $hist[-1] 'holder' '')"; leaseId = ''; purpose = ''; branch = ''; chat = '' } }
+    }
+    $pick = { param($k) $v = "$(P $holder $k '')"; if (-not $v -and $keep) { $v = "$(P $prev $k '')" }; $v }
+    $hs = "$(P $holder 'session' '')"; if (-not $hs -and $keep) { $hs = "$(P $prev 'holderSession' '')" }
+    $qref = if ($ref) { $ref } elseif ($keep) { "$(P $prev 'ref' '')" } else { '' }
+    $qChats = @(@($chats) + $(if ($keep) { @(P $prev 'chats' @()) } else { @() }) | ForEach-Object { "$_" } | Where-Object { $_ } | Select-Object -Unique)
+    $rec = [ordered]@{
+      repo = $repoName; slot = $slot; path = $path
+      since = $(if ($keep -and "$(P $prev 'since' '')") { "$(P $prev 'since' '')" } else { Iso (Now) })
+      cause = $cause; ref = $qref; holderSession = $hs; chat = (& $pick 'chat'); chats = @($qChats); leaseId = (& $pick 'leaseId'); purpose = (& $pick 'purpose'); branch = (& $pick 'branch')
+      by = "$Session"; at = (Iso (Now)); dirty = @(Get-SlotDirtyPaths $path 20)
+    }
+    $qParent = Split-Path -Parent $qf
+    if (-not (Test-Path -LiteralPath $qParent)) { New-Item -ItemType Directory -Force $qParent | Out-Null }
+    Write-JsonAtomic $qf $rec
+    if (-not $keep) {
+      Write-Journal @{ event = 'slot-quarantine'; resource = "slot:${repoName}:$slot"; ticket = $rec.leaseId; holderSession = $hs; reason = $cause; ref = $qref; dirty = @($rec.dirty).Count; repo = $repoName }
+      if ($hs -and $hs -ne "$Session") { Add-LeaseNotice ([pscustomobject]@{ repo = $repoName; slot = $slot; leaseId = $rec.leaseId; purpose = $rec.purpose; branch = $rec.branch; session = $hs }) 'slot-quarantine' $cause $qref }
+    }
+    $true
+  } catch { [Console]::Error.WriteLine("agentq: could not quarantine ${repoName}/${slot}: $($_.Exception.Message)"); $false }
+}
+function Clear-SlotQuarantine([string]$repoName, [string]$slot, [string]$why, [string]$ref = '') {
+  $qf = Get-SlotQuarantineFile $repoName $slot
+  if (-not [IO.File]::Exists($qf)) { return $false }
+  $q = Read-SlotQuarantine $repoName $slot
+  try { Remove-Item -LiteralPath $qf -Force -ErrorAction Stop } catch { [Console]::Error.WriteLine("agentq: could not lift the quarantine of ${repoName}/${slot}: $($_.Exception.Message)"); return $false }
+  Write-Journal @{ event = 'slot-quarantine-lift'; resource = "slot:${repoName}:$slot"; ticket = "$(P $q 'leaseId' '')"; holderSession = "$(P $q 'holderSession' '')"; reason = $why; ref = $ref; repo = $repoName }
+  $true
+}
+# The quarantine's holder. D7: the CHAT is the unit that works, so when both the record and the caller name a chat,
+# the chat decides - a sibling chat of the same window (one `term-<pid>` session) is not the holder and must not be
+# handed another chat's tree. Without a chat on either side, the session decides.
+function Test-SlotQuarantineMine($q) {
+  if (-not $q -or (P $q 'unreadable' $false)) { return $false }
+  $qChats = @(@(P $q 'chats' @()) + @("$(P $q 'chat' '')") | ForEach-Object { "$_" } | Where-Object { $_ } | Select-Object -Unique)
+  $me = "$(Get-CurrentChatId)"
+  if ($me -and $qChats.Count) { return [bool]($qChats -contains $me) }
+  $hs = "$(P $q 'holderSession' '')"
+  [bool]($hs -and $hs -eq "$Session")
+}
+# $true while $repoName/$slot must stay out of allocation. Lifts the quarantine (journalled) once its reason is gone.
+function Test-SlotQuarantined([string]$repoName, [string]$slot) {
+  $q = Read-SlotQuarantine $repoName $slot
+  if (-not $q) { return $false }
+  if (P $q 'unreadable' $false) { return $true }
+  $qpath = Get-SlotPath $repoName $slot
+  if (-not (Test-Path -LiteralPath $qpath)) { return -not (Clear-SlotQuarantine $repoName $slot 'the slot directory is gone') }
+  $qhead = Get-SlotHead $qpath
+  if ($qhead -and (Test-GitClean $qpath)) { return -not (Clear-SlotQuarantine $repoName $slot 'the tree is clean now - its holder committed, moved or discarded the work') }
+  $maxH = [double](P (Get-Config) 'slotQuarantineMaxHours' 6)
+  if ($maxH -le 0 -or -not $qhead) { return $true }
+  $cut = (Now).AddHours(-$maxH)
+  $since = ParseUtcOrNull "$(P $q 'since' '')"
+  if (-not $since -or $since -gt $cut) { return $true }
+  $hs = "$(P $q 'holderSession' '')"
+  if ($hs) { $beat = Get-SessionBeatAt $hs; if ($beat -and $beat -gt $cut) { return $true } }
+  if (Test-SlotWrittenSince $qpath $cut) { return $true }
+  try { $qref = Backup-Slot $qpath $repoName $slot "quarantine lifted: nothing written for $maxH h" } catch { return $true }
+  -not (Clear-SlotQuarantine $repoName $slot "abandoned: nothing written in the tree and no agentq call from its holder for $maxH h - backed up first" $qref)
+}
+# One journal line + one stderr line per slot per process: a waiting lease polls every 3 s.
+function Write-QuarantineSkip([string]$repoName, [string]$slot, $q, [string]$purpose) {
+  $k = "${repoName}/$slot"
+  if ($script:QuarantineSkipSaid.ContainsKey($k)) { return }
+  $script:QuarantineSkipSaid[$k] = $true
+  Write-Journal @{ event = 'slot-quarantine-skip'; resource = "slot:${repoName}:$slot"; holderSession = "$(P $q 'holderSession' '')"; purpose = $purpose; reason = "$(P $q 'cause' '')"; repo = $repoName }
+  [Console]::Error.WriteLine("agentq: skipping $k - QUARANTINED since $(P $q 'since' '?') for $(if ("$(P $q 'holderSession' '')") { "$(P $q 'holderSession' '')" } else { 'its last writer' }): $(P $q 'cause' ''). It holds uncommitted work, so it is never handed to a new lease (agentq quarantine lists it).")
+}
 function Get-TaskLeaseCount { @(Read-Leases $null | Where-Object { (P $_ 'role') -eq 'task' }).Count }
 # Machine-wide scratch leases, the mirror of the line above: scratch slots are worktrees too, so they are
 # claimed against the task budget (Get-TaskSlotBudget) while the task leases are claimed against the scratch
@@ -1245,6 +1523,8 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
   # TASK 2: the chats of the lease this call takes over, filled by the candidate loop BEFORE the expire
   # deletes the sidecar (StrictMode 3: initialised here so the read can never throw).
   $script:TakeoverChats = @()
+  # B2: set by the candidate loop when the slot the caller NAMED is quarantined for someone else (refused at once).
+  $script:NamedQuarantine = $null
   # `-Wait` (2026-11-18): the bound is -MaxMin (default 5 min) and expiry exits 7 with one stdout line.
   # Without it the legacy -TimeoutMin (default 60) applies and expiry exits 3, exactly as before.
   $boundMin = if ($wait) { if ($maxMinGiven) { [double]$maxMin } else { 5 } } else { $timeoutMin }
@@ -1287,6 +1567,9 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
   $expire = {
     param([string]$whyWait, [string]$whyLegacy)
     $held = (@(Read-Leases $repoName) | ForEach-Object { "$($_.slot)=$($_.session) '$($_.purpose)' idle $($_.idleMin)m" }) -join '; '
+    # B2: a quarantined slot is neither free nor leased - name it, or a waiter reads a free-looking slot it never gets.
+    $quar = (@(Get-SlotQuarantines $repoName) | ForEach-Object { "$($_.slot)=QUARANTINED for $(if ("$(P $_ 'holderSession' '')") { "$(P $_ 'holderSession' '')" } else { 'its last writer' }) since $(P $_ 'since' '?')" }) -join '; '
+    if ($quar) { $held = if ($held) { "$held; $quar" } else { $quar } }
     if ($wait) {
       Write-Output ("agentq: no free {0} in {1} within {2} min - {3}{4}" -f $(if ($slot) { "slot $slot" } else { "$role slot" }), $repoName, $boundMin, $whyWait, $(if ($held) { "; held: $held" } else { '' }))
       Write-Output "  next: agentq eval -Resource '$($role):$repoName' tells you whether a holder can be preempted (and the exact command), or agentq propose -Reason '...' breaks a hung one automatically."
@@ -1343,7 +1626,7 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
       # competing sessions) floored at 1 - and only while ANOTHER live session holds a slot, so a lone
       # session keeps every slot (no regression). This runs BEFORE the candidate loop because the loop WRITES
       # the lease record: refusing afterwards would leave the slot taken, which is exactly the leak.
-      $sw = Test-SlotShareRefusal $repoName $role
+      $sw = if ($role -eq 'land') { $null } else { Test-SlotShareRefusal $repoName $role }
       if ($sw) { $script:SlotShareWhy = $sw; return 'SHARE' }
       $cands = if (-not $slotValid) { @() }
       elseif ($slot) { @($slot) }
@@ -1370,14 +1653,14 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
       else { @($role) }
       $capHit = $false
       $budgetHit = $false
-      # 2026-12-20 (codai/task-1): an UNLEASED task slot with fresh unsaved work is tried LAST - its chat lost
-      # the lease to the reaper and is still writing there. A deferred slot is re-queued once, so it is still
-      # handed out (backed up, announced) when nothing else is free.
+      # 2026-12-20 (codai/task-1): an UNLEASED task slot with fresh unsaved work used to be tried LAST - its chat lost
+      # the lease to the reaper and is still writing there - and was still handed out when nothing else was free.
+      # B2 (2026-12-24) closes that last door: such a slot is quarantined for its writer and skipped (see below).
       $queue = [System.Collections.Generic.List[string]]::new(); foreach ($c in $cands) { $queue.Add("$c") }
-      $deferred = @{}
       for ($qi = 0; $qi -lt $queue.Count; $qi++) {
         $s = $queue[$qi]
-        $cur = if ($deferred.ContainsKey($s)) { $null } else { $leases | Where-Object { $_.slot -eq $s } | Select-Object -First 1 }
+        $ownRelease = $false
+        $cur = $leases | Where-Object { $_.slot -eq $s } | Select-Object -First 1
         # TASK 2: capture the chats of the lease we are about to take over BEFORE it is expired.
         # Expire-Lease -> Remove-LeaseRecord deletes the <lease>.json.chat sidecar, so reading it later (in
         # New-Lease, after the reset) always came back empty: measured 2026-11-27, holderChats=[] and every
@@ -1410,7 +1693,14 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         # deploying from (the ~25 min race won back only by luck on 2026-11-29). The provably-dead-owner
         # takeover below is untouched, so an exclusive lease still reclaims a slot whose pid is gone.
         $exclusiveLive = [bool]($Exclusive -and $cur -and (P $cur 'alive' $false))
-        if ($cur -and $cur.stale -and -not $exclusiveLive) { if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }; $cur = $null }
+        if ($cur -and $cur.stale -and -not $exclusiveLive) {
+          $wasDead = -not (P $cur 'alive' $true)
+          if (-not (Expire-Lease $cur "stale (idle $($cur.idleMin) min, owner alive=$($cur.alive)) - reclaimed by $Session")) { continue }
+          # B1 (2026-12-24): a dead owner's lease is reclaimed HERE once agentq judges it stale - the inline branch below
+          # no longer takes a lease whose slot or session is still active. Journalled as the dead takeover it is.
+          if ($wasDead) { Write-Journal @{ event = 'lease-dead-takeover'; resource = "slot:${repoName}:$s"; ticket = (P $cur 'leaseId'); by = $Session; purpose = $purpose; holderSession = (P $cur 'session'); idleMin = $cur.idleMin; repo = $repoName; via = 'stale' } }
+          $cur = $null
+        }
         # DEAD-OWNER INLINE TAKEOVER (2026-11-29): a lease whose owner pid is PROVABLY dead is reclaimed by
         # the very `lease` call that needs the slot, in seconds - not only by the 1-minute reaper. The stale
         # model above makes a dead owner wait deadIdle (~45 min task) before `$stale`, and `$cur.unsaved` is
@@ -1421,14 +1711,22 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         # stale lease above is never expired twice. The takeover-chat capture ran just above, before Expire-Lease.
         # A caller who EXPLICITLY asked to reclaim (-Reclaim -Reason) keeps the `lease-reclaim` path below: an
         # explicit request must not be silently downgraded to this no-reason takeover. (-not $Reclaim) is that guard.
-        elseif ($cur -and -not $Reclaim -and -not $chatBoundElsewhere -and -not (P $cur 'alive' $true) -and -not (P $cur 'held' $false) -and (($cur.idleMin -gt [double](P $cfg 'leaseOwnerGoneIdleMin' 120)) -or (-not (Test-SlotHasWork (P $cur 'path' ''))))) {
+        # B4 (2026-12-24): a LAND lease whose land process is dead is reclaimed at once, work or not - the land slot
+        # holds nothing but picks of topics that live on their branches, and Expire-Lease backs it up first. Waiting
+        # for its 3-min staleness inside the cap-1 lock is the wait the land-slot bound must never spend.
+        # B1 (2026-12-24): only for a lease whose holder agentq cannot see working - a dead owner PID with recent
+        # slot work or a live holder SESSION is not a dead holder (the 2026-12-24 03:10Z mass break). A LAND lease
+        # is bound to its land process, so a dead land owner is reclaimed at once.
+        elseif ($cur -and -not $Reclaim -and -not $chatBoundElsewhere -and -not (P $cur 'alive' $true) -and -not (P $cur 'held' $false) -and ((P $cur 'role' '') -eq 'land' -or "$(P $cur 'why' '')" -notin 'recent work', 'session alive') -and (($cur.idleMin -gt [double](P $cfg 'leaseOwnerGoneIdleMin' 120)) -or (-not (Test-SlotHasWork (P $cur 'path' ''))) -or ((P $cur 'role' '') -eq 'land'))) {
           if (-not (Expire-Lease $cur "dead owner - reclaimed inline by $Session (pid gone/reused, alive=false, idle $($cur.idleMin) min, role $((P $cur 'role' '')))")) { continue }
           Write-Journal @{ event = 'lease-dead-takeover'; resource = "slot:${repoName}:$s"; ticket = (P $cur 'leaseId'); by = $Session; purpose = $purpose; holderSession = (P $cur 'session'); idleMin = $cur.idleMin; repo = $repoName }
           $cur = $null
         }
         # -Reclaim (idea 8): a live lease whose ONLY protection is a chat grace (idle past its threshold,
         # not held) is taken for a blocked agent instead of a foreign `unlease` break. Requires -Reason.
-        if ($cur -and $Reclaim -and -not (P $cur 'held' $false) -and $cur.idleMin -gt (P $cur 'thresholdMin' 0)) {
+        # B1 (2026-12-24): ONLY a chat grace - a lease kept by its holder SESSION, recent slot work or unsaved work
+        # is a live holder, never reclaimable by another session.
+        if ($cur -and $Reclaim -and -not (P $cur 'held' $false) -and $cur.idleMin -gt (P $cur 'thresholdMin' 0) -and "$(P $cur 'why' '')" -eq 'chat grace') {
           $rcWhy = "reclaimed by $Session for '$purpose' ($Reason): idle $($cur.idleMin) min > threshold $((P $cur 'thresholdMin' 0)) min, why='$(P $cur 'why' '')'"
           if (Expire-Lease $cur $rcWhy) {
             Write-Journal @{ event = 'lease-reclaim'; resource = "slot:${repoName}:$s"; ticket = (P $cur 'leaseId'); by = $Session; purpose = $purpose; reason = $Reason; idleMin = $cur.idleMin; repo = $repoName }
@@ -1449,16 +1747,43 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         if ($cur -and $Slot -and $Slot -eq $s -and ((Test-LeaseOurs $cur) -or (Test-LeaseChatMine $cur))) {
           $script:TakeoverChats = @()   # the same owner keeps its tree: this is not a takeover
           $cur = $null
+          $ownRelease = $true
         }
         if ($cur) { continue }
-        if ($role -eq 'task' -and -not $slot -and -not $deferred.ContainsKey($s) -and (Test-SlotFreshWork (Get-SlotPath $repoName $s))) {
-          $deferred[$s] = $true; $queue.Add($s)
-          if (-not (Get-Variable -Name FreshDeferSaid -Scope Script -ErrorAction SilentlyContinue)) { $script:FreshDeferSaid = @{} }
-          if (-not $script:FreshDeferSaid.ContainsKey($s)) {
-            $script:FreshDeferSaid[$s] = $true
-            Write-Journal @{ event = 'slot-defer-fresh-work'; resource = "slot:${repoName}:$s"; by = $Session; purpose = $purpose; repo = $repoName }
+        # B2 (2026-12-24, ADR 0017): never hand a new lease a slot whose tree still holds someone's uncommitted work.
+        # A QUARANTINED slot (its lease ended under its holder with the work in it) goes back to that holder only - as
+        # it is - and stays out of allocation for everyone else until Test-SlotQuarantined lifts it. An UNLEASED slot
+        # whose tree is being written right now is a lost lease's live work (2026-12-20 codai/task-1; 2026-12-24
+        # codai/task-10, where three leases in 80 s failed on it): it is quarantined for its last holder instead of
+        # being reset. The caller's own re-lease (above) is its own tree and is never judged here.
+        $handBack = $null
+        if (-not $ownRelease -and $role -in $script:QuarantineRoles) {
+          $sp = Get-SlotPath $repoName $s
+          $q = Read-SlotQuarantine $repoName $s
+          if ($q -and (Test-SlotQuarantineMine $q)) { $handBack = $q }
+          elseif ($q -and (Test-SlotQuarantined $repoName $s)) { Write-QuarantineSkip $repoName $s $q $purpose; if ($slot) { $script:NamedQuarantine = $q }; continue }
+          elseif (Test-SlotFreshWork $sp) {
+            # Only work whose lease ended WITHOUT its holder giving the slot back: a holder that ran `unlease` itself
+            # gave the tree up (it was backed up), so that slot is free as before - a self-release that leaves a log
+            # file behind must not quarantine the slot for whoever comes next.
+            $lastH = @(Get-SlotHistory $repoName $s 20 | Where-Object { "$(P $_ 'holder' '')" }) | Select-Object -Last 1
+            $gaveBack = [bool]($lastH -and "$(P $lastH 'event' '')" -eq 'unlease')
+            # D7: whose tree it is - the chats bound to the lease that just ended (captured before its expiry), else the
+            # last holder session. A sibling chat of the same window is NOT the writer and must not be handed the tree.
+            $freshChats = @($script:TakeoverChats | ForEach-Object { "$_" } | Where-Object { $_ })
+            $meChat = "$($script:MineChat.v)"
+            $mineFresh = if ($meChat -and $freshChats.Count) { [bool]($freshChats -contains $meChat) } else { [bool]($lastH -and "$(P $lastH 'holder' '')" -eq "$Session") }
+            if ($gaveBack) { }
+            elseif ($mineFresh) { $handBack = [pscustomobject]@{ since = ''; cause = "this session's own unleased tree with fresh work"; ref = '' } }
+            else {
+              Write-Journal @{ event = 'slot-defer-fresh-work'; resource = "slot:${repoName}:$s"; by = $Session; purpose = $purpose; repo = $repoName }
+              $freshHolder = if ($lastH) { [pscustomobject]@{ session = "$(P $lastH 'holder' '')"; leaseId = ''; purpose = ''; branch = ''; chat = "$(@($freshChats) | Select-Object -First 1)" } } else { $null }
+              $null = Set-SlotQuarantine $repoName $s $sp $freshHolder "no lease, but its tree holds unsaved work written within slotFreshWorkMin ($([double](P $cfg 'slotFreshWorkMin' 30)) min) - someone is still writing in it" '' $freshChats
+              $qNew = Read-SlotQuarantine $repoName $s
+              if ($qNew) { Write-QuarantineSkip $repoName $s $qNew $purpose; if ($slot) { $script:NamedQuarantine = $qNew } }
+              continue
+            }
           }
-          continue
         }
         if ($role -eq 'task') {
           $taskN = Get-TaskLeaseCount
@@ -1499,11 +1824,30 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         Write-JsonAtomic $f $l
         [IO.File]::WriteAllText("$f.hb", '')
         Write-Journal @{ event = 'lease'; resource = "slot:${repoName}:$s"; ticket = $l.leaseId; purpose = $purpose; branch = "$branch"; repo = $repoName; loadWaitSec = (Get-LoadWaitSec) }
-        return ([pscustomobject]$l | Add-Member -NotePropertyName file -NotePropertyValue $f -PassThru | Add-Member -NotePropertyName prevChats -NotePropertyValue @($prevChats) -PassThru)
+        $ret = [pscustomobject]$l | Add-Member -NotePropertyName file -NotePropertyValue $f -PassThru | Add-Member -NotePropertyName prevChats -NotePropertyValue @($prevChats) -PassThru
+        # B2: the holder's own quarantined tree - the quarantine ends with the hand-back, and Invoke-Lease keeps the tree.
+        if ($handBack) {
+          if (Read-SlotQuarantine $repoName $s) { $null = Clear-SlotQuarantine $repoName $s "handed back to its holder $Session (lease $($l.leaseId))" "$(P $handBack 'ref' '')" }
+          $ret | Add-Member -NotePropertyName handBack -NotePropertyValue $true
+          $ret | Add-Member -NotePropertyName quarantineSince -NotePropertyValue "$(P $handBack 'since' '')"
+          $ret | Add-Member -NotePropertyName quarantineRef -NotePropertyValue "$(P $handBack 'ref' '')"
+        }
+        return $ret
       }
       if ($capHit) { 'MACHINE-CAP' } elseif ($budgetHit) { 'SLOT-BUDGET' } else { $null }
     }
     if ($got -and $got -isnot [string]) { return $got }
+    # B2 (2026-12-24): a slot the caller NAMED is quarantined for someone else's uncommitted work. Waiting the legacy
+    # 60 min for it is a hidden hang - it frees only when its holder takes it back or the work is saved elsewhere -
+    # so the call is refused at once (exit 3, like a frozen slot), naming the holder and how the quarantine ends.
+    if (-not $got -and $script:NamedQuarantine) {
+      $nq = $script:NamedQuarantine
+      $nqHolder = if ("$(P $nq 'holderSession' '')") { "$(P $nq 'holderSession' '')" } else { 'its last writer' }
+      $nqMsg = "agentq: refused - $repoName/$slot is QUARANTINED since $(P $nq 'since' '?') for $nqHolder's uncommitted work ($(P $nq 'cause' '')). It is never handed to another lease: its holder takes it back with agentq lease -Repo $repoName -Slot $slot, or the work is restored elsewhere (agentq recover); agentq quarantine shows it. Lease another slot (omit -Slot)."
+      if ($wait) { Write-Output $nqMsg } else { [Console]::Error.WriteLine($nqMsg) }
+      Write-Journal @{ event = 'lease-refused-quarantine'; resource = "slot:${repoName}:$slot"; purpose = $purpose; holderSession = "$(P $nq 'holderSession' '')"; reason = "$(P $nq 'cause' '')"; repo = $repoName }
+      exit 3
+    }
     # D5: over my session's share. This is NOT a slot shortage, so say what it is rather than blaming a holder.
     if ($got -eq 'SHARE' -and -not $shareWaitSaid) {
       [Console]::Error.WriteLine('agentq: my session is at its slot share - waiting for one of its slots to free or for the bound to expire')
@@ -1540,6 +1884,10 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
       & $expire $whyWait $why
     }
     if (-not $announced) { [Console]::Error.WriteLine("agentq: waiting for a free $role slot in $repoName ..."); $announced = $true }
+    # B4 (2026-12-24): a land whose TICKET was broken while it waited here stops at once - it no longer holds
+    # land:<repo>, and a ticketless land polling for the slot would jump the queue the moment it frees
+    # (2026-12-24 08:40-08:43Z: two of them, stopped by hand). The hook throws; Invoke-Land maps it to exit 3.
+    if ($script:LeaseAbort) { & $script:LeaseAbort }
     if (-not $escalated -and ((Now) - $waitStart).TotalMinutes -ge 10) {
       $escalated = $true
       [Console]::Error.WriteLine('agentq: waited 10 min - trying the sanctioned remedies once (propose + sweep)')
@@ -1850,7 +2198,15 @@ function Invoke-Lease {
     # lost and rebuilt it. Now the takeover is printed, journalled, notified, and `agentq recover` can list
     # and restore it. The backup still aborts the lease when it cannot be proven (fail closed).
     $prevRef = ''
-    if (Test-Path -LiteralPath $l.path) {
+    $handBack = [bool](P $l 'handBack' $false)
+    $hbBranch = ''
+    if ($handBack) {
+      # B2 (2026-12-24): the HOLDER's own quarantined tree comes back AS IT IS - no backup round-trip (the quarantine
+      # kept one), no reset, no branch switch: the uncommitted work in it is the reason it was kept for this session.
+      $hbBranch = "$(& git -C $l.path symbolic-ref --quiet --short HEAD 2>$null)".Trim()
+      $hbSince = "$(P $l 'quarantineSince' '')"
+      $script:SlotKept = "slot $($l.path): LEFT AS IT IS - handed back to this session: it was kept out of the pool for this session's uncommitted work$(if ($hbSince) { " since $hbSince" }); nothing was reset$(if ($Branch -and $hbBranch -ne $Branch) { ". It is on '$(if ($hbBranch) { $hbBranch } else { 'a detached HEAD' })', not '$Branch' - commit, then switch" }). Commit or clean it here."
+    } elseif (Test-Path -LiteralPath $l.path) {
       $prevRef = Backup-Slot $l.path $repo.Name $l.slot "pre-reset for new lease $($l.leaseId)" -CommitsOnly:($l.role -eq 'release')
       # Nothing unique left in the dir (the reclaim/expire that preceded us already saved it) is NOT
       # "nothing to report": the slot history holds the ref that path recorded, so the take-over is still
@@ -1867,10 +2223,10 @@ function Invoke-Lease {
     # clean tree, because `Backup-Slot` above has already saved the previous holder's work and left its
     # half-finished edits in place would only confuse the new occupant.
     $mineTree = (Test-LeaseOurs $l) -or (Test-LeaseChatMine $l)
-    Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY) -Preserve:$mineTree -BackupRef $prevRef
+    if (-not $handBack) { Initialize-Slot $main $l.path $baseTip $Branch (-not $env:AGENTQ_NO_ENV_COPY) -Preserve:$mineTree -BackupRef $prevRef }
     if ($script:SlotKept -and -not $Json) { Write-Output $script:SlotKept }
-    $slotTip = if ($Branch) { "$(& git -C $l.path rev-parse --verify HEAD)".Trim() } else { $baseTip }
-    if ($Branch -and $slotTip -and $slotTip -ne $baseTip) {
+    $slotTip = if ($handBack) { Get-SlotHead $l.path } elseif ($Branch) { "$(& git -C $l.path rev-parse --verify HEAD)".Trim() } else { $baseTip }
+    if ($Branch -and $slotTip -and $slotTip -ne $baseTip -and -not $handBack) {
       & git -C $l.path merge-base --is-ancestor $slotTip $baseTip 2>$null
       if ($LASTEXITCODE -eq 0) {
         & git -C $l.path merge --ff-only --quiet $baseTip
@@ -1882,13 +2238,23 @@ function Invoke-Lease {
     if (@($Claims).Count) { Show-ClaimOverlaps $repo.Name $l @($Claims) }
     Add-SlotHistory $repo.Name $l.slot 'lease' $Session '' '' $Purpose
   } catch {
+    $lfErr = "$($_.Exception.Message)"
     if ($script:TakeoverNote) { Write-Output $script:TakeoverNote }
-    Remove-LeaseRecord $l 'lease-failed' "$($_.Exception.Message)" ''
+    Remove-LeaseRecord $l 'lease-failed' $lfErr ''
+    # B2 (2026-12-24): a slot this lease could not set up whose tree still holds work - a writer re-dirtied it under the
+    # reset ("Your local changes ... would be overwritten by checkout"), or its backup could not be proven - is
+    # quarantined for its last holder, so the next lease is not handed it and does not fail the same way (codai/task-10
+    # failed three leases in 80 s on 2026-12-24). A hand-back is the holder's own tree: never quarantined against it.
+    if ((P $l 'role' '') -in $script:QuarantineRoles -and -not (P $l 'handBack' $false) -and (Test-SlotTreeDirty $l.path)) {
+      $lastH = @(Get-SlotHistory $l.repo $l.slot 20 | Where-Object { "$(P $_ 'event' '')" -ne 'lease-failed' -and "$(P $_ 'holder' '')" }) | Select-Object -Last 1
+      $qh = if ($lastH) { [pscustomobject]@{ session = "$(P $lastH 'holder' '')"; leaseId = ''; purpose = ''; branch = ''; chat = '' } } else { $null }
+      $null = Set-SlotQuarantine $l.repo $l.slot $l.path $qh "a new lease ($($l.leaseId) for $Session) could not set it up and its tree still holds work: $lfErr" ''
+    }
     throw
   }
   # An existing topic can have commits of its own. Report its actual checkout.
-  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip; keptTree = [bool]$script:SlotKept }
-  if ($slotTip -ne $baseTip) {
+  $res = [pscustomobject]@{ leaseId = $l.leaseId; repo = $l.repo; slot = $l.slot; role = $l.role; path = $l.path; branch = "$Branch"; head = (Short $slotTip 12); base = $baseTip; keptTree = [bool]$script:SlotKept; handBack = $handBack }
+  if ($slotTip -ne $baseTip -and -not $handBack) {
     & git -C $l.path merge-base --is-ancestor $baseTip $slotTip 2>$null
     if ($LASTEXITCODE) { [Console]::Error.WriteLine("agentq: branch '$Branch' does not contain $refToUse @ $(Short $baseTip 12). Reconcile in this slot before editing or publishing.") }
   }
@@ -1933,6 +2299,27 @@ function Invoke-Unlease {
     [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)') and its chat was active $($f.idle) min ago (chat $who). That is the loss the SLO counts as slotsLostLiveChat: the holder's context is still alive while the slot is reset under it. Coordinate with it (agentq status -All, hub /ops/agentq) or wait; if the holder is genuinely gone and only the chat file is stale-fresh, re-run with -Force -Reason '<why>' (journalled, and the holder is notified).")
     exit 3
   }
+  # B1 (2026-12-24, ADR 0017): a foreign break of a lease that agentq ITSELF does not judge stale is refused,
+  # -Force or not. The scheduled dead-lease reaper breaks through `unlease` ("pid N does not exist", then a
+  # retry with -Force) and the pid guards below only knew the OWNER PROCESS - but the owner pid is the agent
+  # host (a shared `copilot` server, or a detached task's shell that exits at once), so a restart or a detached
+  # lease made every holder look dead: 2026-12-24 03:10Z 13 of 15 leases freed with holders still working
+  # (idle 1-141 min, 10 of them journaled 0.5-41 min before), and 07:11Z codai/task-10 six minutes after its slot
+  # was touched. `stale` is the one verdict that weighs slot work, the holder SESSION's own heartbeat and the
+  # unsaved-work guard (Read-LeasesUncached); a breaker never overrules it with a pid. Not affected: the holder's
+  # own chat giving the slot back (byChat), a lease whose only protection is a chat grace (the chat guard above
+  # owns that), and the deliberate second key -ForceLive (journalled, the holder is notified, a dirty slot is
+  # quarantined for it). Journalled `lease-break-refused` at most once an hour per lease.
+  if ($foreign -and -not $ForceLive -and -not $f.byChat -and -not $l.stale -and "$(P $l 'why' '')" -ne 'chat grace') {
+    $rf = "$($l.file).refused"
+    if (-not (Test-Path -LiteralPath $rf) -or ((Now) - (Get-Item -LiteralPath $rf).LastWriteTimeUtc).TotalMinutes -ge 60) {
+      try { [IO.File]::WriteAllText($rf, "$Session") } catch {}
+      Write-Journal @{ event = 'lease-break-refused'; resource = "slot:${repoName}:$Slot"; ticket = $l.leaseId; holderSession = (P $l 'session'); pid = (P $l 'pid'); alive = [bool](P $l 'alive' $false); why = "$(P $l 'why' '')"; idleMin = $l.idleMin; sessionIdleMin = (P $l 'sessionIdleMin' $null); reason = $(if ($Reason) { $Reason } else { '' }); repo = $repoName }
+    }
+    $sessTxt = if ($null -ne (P $l 'sessionIdleMin' $null)) { "its session's last agentq call $(P $l 'sessionIdleMin') min ago" } else { 'no session heartbeat on record' }
+    [Console]::Error.WriteLine("agentq: NOT released - $repoName/$Slot is held by $($l.session) ('$($l.purpose)') and that holder is STILL ALIVE by agentq's own verdict (why=$(P $l 'why' ''): slot activity $($l.idleMin) min ago, $sessTxt, owner pid $(P $l 'pid' '') alive=$($l.alive), stale=False). A dead owner PID is not a dead holder: the pid is the agent host, and agent tool calls run in fresh processes. The lease is released by its holder, or by the sweep once agentq itself judges it stale; a deliberate steal needs -ForceLive -Reason '<why>' (journalled; the holder is notified and a dirty slot is quarantined for it).")
+    exit 3
+  }
   # A LIVE OWNER PROCESS ALSO OUTRANKS A QUIET CHAT (2026-12-20). The chat guard above lets a foreign break
   # through once the holder's chat has been silent past the live window, and the process guard below only
   # looked at -Force - so a foreign `unlease -Reason` with NO -Force ended a lease whose owner process was
@@ -1955,7 +2342,7 @@ function Invoke-Unlease {
     exit 3
   }
   $why = if ($Reason) { $Reason } else { 'released by holder' }
-  if ($foreign -and $ForceLive -and (P $l 'alive' $true)) { Write-Journal @{ event = 'lease-forcelive'; resource = "slot:$repoName/$Slot"; ticket = $l.leaseId; holderSession = (P $l 'session'); pid = (P $l 'pid'); reason = $why } }
+  if ($foreign -and $ForceLive -and ((P $l 'alive' $true) -or -not $l.stale)) { Write-Journal @{ event = 'lease-forcelive'; resource = "slot:$repoName/$Slot"; ticket = $l.leaseId; holderSession = (P $l 'session'); pid = (P $l 'pid'); stale = [bool]$l.stale; why = "$(P $l 'why' '')"; reason = $why } }
   try { $ref = Backup-Slot (P $l 'path') $repoName $Slot $why -CommitsOnly:((P $l 'role') -eq 'release') }
   catch { [Console]::Error.WriteLine("agentq: NOT released - backup failed: $($_.Exception.Message)"); exit 3 }
   Remove-LeaseRecord $l $(if ($foreign) { 'lease-break' } else { 'unlease' }) $why $ref
@@ -1979,6 +2366,14 @@ function Invoke-Reap {
   }
   $n = 0; $skipped = 0
   foreach ($l in $rows) {
+    # B1 (2026-12-24): `reap -All` also lists leases that are idle but NOT stale - a holder agentq still judges
+    # alive (its session beat, slot work, unsaved work). Those are listed, never released, unless the caller
+    # turns the second key (-ForceLive), exactly as a foreign `unlease` of them is refused.
+    if (-not $l.stale -and -not $ForceLive) {
+      $skipped++
+      Write-Output "SKIP $($l.repo)/$($l.slot): idle $($l.idleMin)m but NOT stale (why=$(P $l 'why' ''), holderAlive=$(P $l 'holderAlive' '')) - its holder is alive by agentq's own verdict; -ForceLive -Reason '<why>' releases it deliberately"
+      continue
+    }
     $f = Get-LeaseChatFacts $l
     if ($f.live -and -not $Force) {
       $skipped++
@@ -2381,6 +2776,21 @@ function Invoke-Recover {
   $how = if ($head -eq $parent) { "exact - your slot is at the backup's parent $p8" } else { "only the backup's own change ($own path(s)) onto HEAD $h8 - files it did not touch keep your slot's version" }
   Write-Output "recovered $s8 into $top ($mode, $how): $($after.Count) changed path(s), unstaged (was $($before.Count)). Review: git -C `"$top`" status"
   Write-Journal @{ event = 'recover'; resource = $resource; ref = $res.Ref; sha = $res.Sha; repo = $repoName; by = $Session; mode = $mode; head = $head; parent = $parent; unpushedNotApplied = $unp.Count }
+  # B2 (2026-12-24): restoring a quarantined slot's backup into another slot is the documented way its work moves on, so
+  # the source slot's quarantine is lifted - after a FRESH backup of whatever that tree holds now (it may be newer than
+  # the ref restored), and never while someone is still writing there.
+  if ("$($res.Ref)" -match '^refs/backup/wt/[^/]+/([^/]+)/') {
+    $srcSlot = $Matches[1]
+    if ((Norm-Dir (Get-SlotPath $repoName $srcSlot)) -ne (Norm-Dir $top) -and (Read-SlotQuarantine $repoName $srcSlot)) {
+      $srcPath = Get-SlotPath $repoName $srcSlot
+      if (Test-SlotFreshWork $srcPath) { Write-Output "  $repoName/$srcSlot stays QUARANTINED: its tree was written within slotFreshWorkMin - someone is still working there (agentq quarantine shows it)." }
+      else {
+        $liftRef = try { Backup-Slot $srcPath $repoName $srcSlot "quarantine lifted by agentq recover into $top" } catch { "FAILED: $($_.Exception.Message)" }
+        if ("$liftRef" -like 'FAILED:*') { Write-Output "  $repoName/$srcSlot stays QUARANTINED: its tree could not be backed up before the lift ($liftRef)." }
+        elseif (Clear-SlotQuarantine $repoName $srcSlot "its work was restored into $top by agentq recover ($s8)" $liftRef) { Write-Output "  lifted the quarantine of $repoName/$srcSlot - its work is restored here$(if ($liftRef) { "; the tree it held is also saved to $liftRef" })." }
+      }
+    }
+  }
 }
 
 function Invoke-Sweep {
@@ -2391,7 +2801,17 @@ function Invoke-Sweep {
       # exactly the case that made `sweep: expired=0` opaque (2026-11-19: 17 leases, 0 stale, several idle
       # 5-7 h because a bound chat was fresh). One journal line per such lease, keyed to the sweep.
       if ($l.idleMin -gt (P $l 'thresholdMin' 0)) {
-        Write-Journal @{ event = 'lease-kept'; resource = "slot:$($l.repo):$($l.slot)"; ticket = (P $l 'leaseId'); idleMin = $l.idleMin; thresholdMin = (P $l 'thresholdMin' 0); chatIdleMin = (P $l 'chatIdleMin' $null); graceMin = (P $l 'graceMin' 0); held = [bool](P $l 'held' $false); why = "$(P $l 'why' '')"; repo = $l.repo }
+        Write-Journal @{ event = 'lease-kept'; resource = "slot:$($l.repo):$($l.slot)"; ticket = (P $l 'leaseId'); idleMin = $l.idleMin; thresholdMin = (P $l 'thresholdMin' 0); chatIdleMin = (P $l 'chatIdleMin' $null); graceMin = (P $l 'graceMin' 0); held = [bool](P $l 'held' $false); why = "$(P $l 'why' '')"; sessionIdleMin = (P $l 'sessionIdleMin' $null); repo = $l.repo }
+      }
+      # B1 (2026-12-24, ADR 0017, D2): a lease kept ONLY by its live holder session past the leaseMaxIdleMin cap
+      # is never reaped (its session is alive), but the holder is TOLD once - a slot it may have forgotten.
+      if ("$(P $l 'why' '')" -eq 'session alive' -and [double]$l.idleMin -gt [double](P (Get-Config) 'leaseMaxIdleMin' 360)) {
+        $cn = "$($l.file).capnotice"
+        if (-not (Test-Path -LiteralPath $cn)) {
+          try { [IO.File]::WriteAllText($cn, "$Session") } catch {}
+          Add-LeaseNotice $l 'lease-idle-cap' "your session is alive, so this slot is kept, but nothing has touched it for $([math]::Round([double]$l.idleMin / 60.0, 1)) h (past leaseMaxIdleMin). Give it back if you are done: agentq unlease -Repo `"$(P $l 'path' '')`" -LeaseId $(P $l 'leaseId' '')" ''
+          Write-Journal @{ event = 'lease-idle-cap-notice'; resource = "slot:$($l.repo):$($l.slot)"; ticket = (P $l 'leaseId'); idleMin = $l.idleMin; holderSession = (P $l 'session'); repo = $l.repo }
+        }
       }
       continue
     }
@@ -2459,6 +2879,45 @@ function Invoke-Sweep {
 # `agentq who [<repo>]` (ADR 0012): one line per lease answering "is this slot really in use?" - who holds
 # it, for what, how long the SLOT has been idle (the work clock) and whether the next sweep takes it.
 # Read-only: it never expires or renews anything, so it is safe to run from any session.
+# `agentq quarantine` (B2, 2026-12-24, ADR 0017): list the slots kept out of allocation, or lift one by hand. A lift
+# backs the tree up first (a failed backup lifts nothing), is refused while the tree is being written (someone is still
+# working there) unless -Force, and the holder is told. The HOLDER never needs it: its own lease hands the slot back.
+function Invoke-Quarantine {
+  $repoName = $null
+  if ($RepoArg) { $r = Get-RepoInfo $RepoArg; $repoName = if ($r) { $r.Name } else { (Split-Path -Leaf $RepoArg).ToLowerInvariant() } }
+  if ($Lift) {
+    if (-not $repoName -or -not $Slot -or -not $Reason) { [Console]::Error.WriteLine("agentq quarantine: -Lift needs -Repo <repo> -Slot <slot> -Reason '<why>'"); exit 2 }
+    $q = Read-SlotQuarantine $repoName $Slot
+    if (-not $q) { Write-Output "$repoName/$Slot is not quarantined"; return }
+    $qp = Get-SlotPath $repoName $Slot
+    if (-not $Force -and -not (Test-SlotQuarantineMine $q) -and (Test-SlotFreshWork $qp)) {
+      [Console]::Error.WriteLine("agentq quarantine: NOT lifted - $repoName/$Slot was written within slotFreshWorkMin: someone is still working in it (holder $(if ("$(P $q 'holderSession' '')") { "$(P $q 'holderSession' '')" } else { 'unknown' })). Its holder takes it back with agentq lease -Repo $repoName -Slot $Slot; lift it anyway only if you know the writer is gone: -Force -Lift -Reason '<why>'.")
+      exit 3
+    }
+    $liftRef = ''
+    if (Test-Path -LiteralPath $qp) {
+      try { $liftRef = Backup-Slot $qp $repoName $Slot "quarantine lifted by $($Session): $Reason" }
+      catch { [Console]::Error.WriteLine("agentq quarantine: NOT lifted - the tree could not be backed up first: $($_.Exception.Message)"); exit 3 }
+    }
+    if (-not (Clear-SlotQuarantine $repoName $Slot "lifted by hand ($Session): $Reason" $liftRef)) { exit 3 }
+    $hs = "$(P $q 'holderSession' '')"
+    if ($hs -and $hs -ne "$Session") { Add-LeaseNotice ([pscustomobject]@{ repo = $repoName; slot = $Slot; leaseId = "$(P $q 'leaseId' '')"; purpose = "$(P $q 'purpose' '')"; branch = "$(P $q 'branch' '')"; session = $hs }) 'slot-quarantine-lift' "lifted by $($Session): $Reason" $liftRef }
+    Write-Output "lifted the quarantine of $repoName/$Slot$(if ($liftRef) { " - the tree it held is saved to $liftRef (agentq recover -Repo $repoName -Ref $liftRef)" } else { ' - the tree held nothing that was not already saved' }). The next lease that is handed it backs it up again and resets it."
+    return
+  }
+  $rows = @(Get-SlotQuarantines $repoName)
+  if ($Json) { @{ quarantine = @($rows | ForEach-Object { $_ | Select-Object * -ExcludeProperty file }) } | ConvertTo-Json -Depth 5; return }
+  if (-not $rows.Count) { Write-Output "no quarantined slots$(if ($repoName) { " in $repoName" })"; return }
+  foreach ($q in $rows) {
+    $hs = "$(P $q 'holderSession' '')"
+    Write-Output ("{0}/{1}  QUARANTINED since {2}  holder {3}  {4} dirty path(s){5}" -f $q.repo, $q.slot, (P $q 'since' '?'), $(if ($hs) { $hs } else { '(unknown - last writer)' }), @(P $q 'dirty' @()).Count, $(if ("$(P $q 'ref' '')") { "  backup $(P $q 'ref' '')" } else { '' }))
+    Write-Output "  cause: $(P $q 'cause' '')"
+    Write-Output "  holder takes it back AS IT IS: agentq lease -Repo $($q.repo) -Slot $($q.slot) -Purpose '<why>'   |   lift by hand: agentq quarantine -Repo $($q.repo) -Slot $($q.slot) -Lift -Reason '<why>'"
+  }
+  $maxH = [double](P (Get-Config) 'slotQuarantineMaxHours' 6)
+  Write-Output "$($rows.Count) quarantined. A quarantine also ends when the tree is clean, when agentq recover -Apply restored its backup into another slot, or $(if ($maxH -gt 0) { "after $maxH h with no write in the tree and no agentq call from its holder (backed up first)" } else { 'never on its own (slotQuarantineMaxHours = 0)' })."
+}
+
 function Invoke-Who {
   $only = $null
   if ($RepoArg) { $r = Get-RepoInfo $RepoArg; if ($r) { $only = $r.Name } }
@@ -2479,16 +2938,18 @@ function Invoke-Who {
     $ci = Get-LeaseChatInfo $l
     $chatId = $(if ($ci.key -eq 'chat') { $ci.id } else { '' })
     # why the next sweep takes it or not (idea 4): held | recent work | chat grace | stale.
-    $row = [ordered]@{ repo = $l.repo; slot = $l.slot; role = (P $l 'role' ''); session = (P $l 'session' ''); idleMin = $l.idleMin; chatIdleMin = (P $l 'chatIdleMin' $null); chatId = $chatId; chatAgeMin = $ci.ageMin; alive = [bool]$l.alive; stale = [bool]$l.stale; why = "$(P $l 'why' '')"; purpose = (P $l 'purpose' ''); path = (P $l 'path' '') }
+    $row = [ordered]@{ repo = $l.repo; slot = $l.slot; role = (P $l 'role' ''); session = (P $l 'session' ''); idleMin = $l.idleMin; chatIdleMin = (P $l 'chatIdleMin' $null); chatId = $chatId; chatAgeMin = $ci.ageMin; alive = [bool]$l.alive; stale = [bool]$l.stale; why = "$(P $l 'why' '')"; purpose = (P $l 'purpose' ''); path = (P $l 'path' ''); sessionIdleMin = (P $l 'sessionIdleMin' $null); holderAlive = [bool](P $l 'holderAlive' $false) }
     if ($Json) { $jsonRows += $row; continue }
-    Write-Output ("{0,-10} {1,-10} {2,-8} {3,-13} idle {4,7}m  chat {5,-40} alive {6,-5} {7,-5} why={8,-12} {9}" -f `
-      $l.repo, $l.slot, (P $l 'role' ''), (P $l 'session' ''), $l.idleMin, (Format-LeaseChatCell $l), [bool]$l.alive, $(if ($l.stale) { 'STALE' } else { '' }), "$(P $l 'why' '')", $purp)
+    Write-Output ("{0,-10} {1,-10} {2,-8} {3,-13} idle {4,7}m  chat {5,-40} alive {6,-5} {7,-5} why={8,-12} {9}{10}" -f `
+      $l.repo, $l.slot, (P $l 'role' ''), (P $l 'session' ''), $l.idleMin, (Format-LeaseChatCell $l), [bool]$l.alive, $(if ($l.stale) { 'STALE' } else { '' }), "$(P $l 'why' '')", $purp, $(if ($null -ne (P $l 'sessionIdleMin' $null)) { "  [session beat $(P $l 'sessionIdleMin')m ago]" } else { '' }))
   }
-  if ($Json) { @{ leases = $jsonRows } | ConvertTo-Json -Depth 4 }
+  if ($Json) { @{ leases = $jsonRows; quarantine = @(Get-SlotQuarantines $only | ForEach-Object { [ordered]@{ repo = "$(P $_ 'repo' '')"; slot = "$(P $_ 'slot' '')"; since = "$(P $_ 'since' '')"; holderSession = "$(P $_ 'holderSession' '')"; cause = "$(P $_ 'cause' '')" } }) } | ConvertTo-Json -Depth 4 }
   else {
     $stale = @($rows | Where-Object stale).Count
     Write-Output ""
     Write-Output "total $($rows.Count) lease(s), $stale stale (the next sweep backs them up and takes them). idle = work clock: minutes since anyone touched that SLOT (a tool call naming it, an agentq call for its repo, or git activity in it)."
+    # B2: a quarantined slot has no lease row, so it is listed under the table (agentq quarantine shows the detail).
+    foreach ($q in @(Get-SlotQuarantines $only)) { Write-Output ("QUARANTINED {0}/{1} since {2} for {3}: {4}" -f $q.repo, $q.slot, (P $q 'since' '?'), $(if ("$(P $q 'holderSession' '')") { "$(P $q 'holderSession' '')" } else { 'its last writer' }), (P $q 'cause' '')) }
   }
 }
 
@@ -2783,11 +3244,80 @@ function Get-LandWaitMin {
 # measured 2026-12-03 a MUX-0024 flip waited exactly 10 min for slot:brivio:land, exited 3 with "no free
 # land slot in brivio", and the ticket went to the next waiter. A land is already bounded end-to-end by
 # landWaitMin (the ticket) and landMergeWaitMin (the merge mutex), so this bound only has to outlast a
-# neighbour's hold. Config `landSlotWaitMin` (default 30); an explicit value <= 0 falls back to 30.
+# neighbour's hold. Config `landSlotWaitMin`; an explicit value <= 0 falls back to the default.
+# B4 (2026-12-24): the default is 2 min (was 30). This wait runs INSIDE the cap-1 land lock, so every land of
+# the repo waits with it: measured 2026-12-24 07:22-07:52Z a land held land:codai for the whole 30 min and
+# exited 3. A dead land owner is now reclaimed at once and a live one is not admitted to the lock at all
+# (Test-LandSlotBusy, the admission gate), so the bound only covers a race - wait <= 120 s, then give the lock
+# back (exit 3) naming the holder.
 function Get-LandSlotWaitMin {
   $c = Get-Config
   if ($c -and $c.ContainsKey('landSlotWaitMin') -and [int]$c['landSlotWaitMin'] -gt 0) { return [int]$c['landSlotWaitMin'] }
-  30
+  2
+}
+# B4 ext (b), 2026-12-24 (coordinator): NO waiter takes land:<repo> while ANOTHER live land process still holds
+# the repo's `land` slot. Measured 08:38-08:43Z: a waiter took the lock from a holder that had been reaped but
+# was still alive and still in the slot, waited in New-Lease for that slot, and was reaped in turn - a chain.
+# Config `landSlotAdmission` (default true) turns the gate off. Applied at land capacity 1 (the default): at
+# capacity 2 the merge mutex is the designed serialiser.
+function Get-LandSlotAdmission { $c = Get-Config; if ($c -and $c.ContainsKey('landSlotAdmission')) { return [bool]$c['landSlotAdmission'] }; $true }
+# The live OTHER holder of the repo's `land` slot, or $null when the slot is free, ours, held by a DEAD process
+# (reclaimed at once by New-Lease) or stale (no heartbeat for the land lease's 3 min - reclaimed, backed up).
+# Runs under the scheduler mutex (Wait-All's admission gate), so it reads ONE file and its heartbeat, no git.
+# An unreadable lease file holds (fail closed): one poll later it is readable again.
+function Test-LandSlotBusy([string]$repoName) {
+  $lf = Get-LeaseFile $repoName 'land'
+  if (-not [IO.File]::Exists($lf)) { return $null }
+  $l = Read-JsonFile $lf
+  if ($null -eq $l) { return $null }
+  if ($l -is [string]) { return [pscustomobject]@{ pid = 0; session = '?'; purpose = 'unreadable land lease'; leaseId = '?'; idleSec = 0 } }
+  $lpid = [int](P $l 'pid' 0)
+  if ($lpid -eq $PID) { return $null }
+  if (-not (Test-Alive ([pscustomobject]@{ pid = $lpid; procStart = (P $l 'procStart' $null) }))) { return $null }
+  $hbf = "$lf.hb"
+  $beat = if ([IO.File]::Exists($hbf)) { [IO.File]::GetLastWriteTimeUtc($hbf) } else { [IO.File]::GetLastWriteTimeUtc($lf) }
+  $idle = ((Now) - $beat).TotalSeconds
+  if ($idle -gt 180) { return $null }
+  [pscustomobject]@{ pid = $lpid; session = "$(P $l 'session' '')"; purpose = "$(P $l 'purpose' '')"; leaseId = "$(P $l 'leaseId' '')"; idleSec = [int]$idle }
+}
+# The admission GATE Invoke-Land hands to Wait-Turn (evaluated under the scheduler mutex, only when the ticket
+# could otherwise take the lock): $true admits. A script function, so its notes reach the script scope.
+function Test-LandSlotAdmitGate([string]$repoName) {
+  $busy = Test-LandSlotBusy $repoName
+  if (-not $busy) { $script:AdmitGateWhy = $null; return $true }
+  $script:AdmitGateWhy = "the land slot is still held by pid $($busy.pid) (session $($busy.session), '$($busy.purpose)', heartbeat $($busy.idleSec) s ago) - the lock is not taken until that land process ends or goes stale"
+  if (-not $script:LandSlotGateSaid) {
+    $script:LandSlotGateSaid = $true
+    Write-Journal @{ event = 'land-slot-wait'; resource = "land:$repoName"; ticket = "$($script:LandTicketId)"; holderPid = $busy.pid; holderSession = "$($busy.session)"; lease = "$($busy.leaseId)"; reason = 'the cap-1 land lock is not granted while another live land process still holds the land slot'; repo = $repoName }
+  }
+  $false
+}
+# B4 ext (c), 2026-12-24 (coordinator): a land whose TICKET is gone - reaped, broken - no longer holds
+# land:<repo> and must STOP at its next step instead of merging, pushing or polling without a ticket. Measured
+# 08:38-08:43Z: reaped holders kept going (one bisected and pushed) and two ticketless ones kept polling for
+# the land slot. Throws OperationCanceledException with the whole story; Invoke-Land maps it to exit 3.
+function Get-TicketBreakText([string]$id, [string]$res = '') {
+  # Read FRESH (not the per-process journal-tail cache): a land runs for many minutes, and the row that broke
+  # its ticket was written after any tail this process may have cached.
+  try {
+    $jf = Get-JournalFor @{ resource = $res }
+    if ($jf -and (Test-Path -LiteralPath $jf)) {
+      # Read-JournalTail returns its list as ONE pipeline object (`, $out`): enumerate it, never pipe it.
+      $lines = [System.Collections.Generic.List[string]]::new()
+      foreach ($s in (Read-JournalTail $jf 4000)) { if ($s -and $s.Contains("`"$id`"")) { $lines.Add($s) } }
+      $hit = @(ConvertFrom-JournalLines $lines | Where-Object { "$(P $_ 'ticket' '')" -eq $id -and "$(P $_ 'event' '')" -in 'break', 'holder-reap', 'land-autoreap', 'reap', 'timeout', 'giveup' } | Select-Object -Last 1)
+      if ($hit.Count) { return "$(P $hit[0] 'event' '') by $(P $hit[0] 'session' '?') at $(P $hit[0] 'ts' ''): $(P $hit[0] 'reason' '')" }
+    }
+  } catch {}
+  'removed by another process (agentq log shows who)'
+}
+function Assert-LandTicketHeld($t, [string]$step) {
+  if (-not $t) { return }
+  $tf = "$(P $t 'file' '')"
+  if (-not $tf -or [IO.File]::Exists($tf)) { return }
+  $byTxt = Get-TicketBreakText "$(P $t 'id' '')" "$(P $t 'resource' '')"
+  Write-Journal @{ event = 'land-ticket-lost'; resource = "$(P $t 'resource' '')"; ticket = "$(P $t 'id' '')"; step = $step; reason = $byTxt; repo = "$(Get-ResourceRepo "$(P $t 'resource' '')")" }
+  throw [System.OperationCanceledException]::new("land: this land's ticket $(P $t 'id' '') on $(P $t 'resource' '') is gone ($byTxt). It no longer holds the lock, so it stops before $step - nothing more is merged or pushed, and its land slot is given back. Re-run the land (a green pre-gate stays in the ledger).")
 }
 # ---- land batching (ADR 0003 W2-5) ----------------------------------------------------------------
 # Opt-in per repo (config landBatch { repo: true }; defaults codai + brivio; AGENTQ_LAND_BATCH=0 off).
@@ -2818,10 +3348,84 @@ function Get-LandBatchSize([string]$repoName) {
   if ($recent.Count -ge 4 -and (@($recent | Where-Object { $_.bisected }).Count / $recent.Count) -gt 0.3) { return 2 }
   $max
 }
+# B3 (2026-12-24): WHICH tip of <topic> a land merges. The old rule was "refs/heads/<b> always wins", so after
+# `agentq publish` pushed the real commit to origin ONLY, the stale local branch `lease -Branch` had created at
+# an old main made the land a silent no-op ("nothing to pick", exit 0) - measured on WS9's P7a c8fe61a42668
+# and P7b fce777446384. Now:
+#   one side only, or both equal                       -> that tip (the local NAME when equal, as before)
+#   one side is an ANCESTOR of the other               -> the DESCENDANT (origin ahead = the published tip)
+#   diverged, one side's unlanded commits all have a patch-equivalent on the other side (a rebase in the
+#   slot, or an old topic name reused after it landed)  -> the side that carries everything
+#   diverged with unlanded work on BOTH sides          -> kind 'diverged', ref $null: the caller refuses
+#                                                         (exit 5) and names `-Ref` - never a silent pick.
+# "Unlanded" is Get-LandPicks (the very list the land picks), so the rule and the land cannot disagree.
+function Get-LandSideOnly([string]$dir, [string]$other, [string]$ref) {
+  $unl = @(Get-LandPicks $dir $ref | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+  if (-not $unl.Count) { return @() }
+  $notInOther = @{}
+  foreach ($c in @(& git -C $dir rev-list --no-merges --cherry-pick --right-only "$other...$ref" 2>$null | Where-Object { $_ })) { $notInOther["$c".Trim()] = $true }
+  @($unl | Where-Object { $notInOther.ContainsKey($_) })
+}
+function Resolve-LandTopic([string]$main, [string]$b) {
+  $loc = "$(& git -C $main rev-parse --verify -q "refs/heads/$b^{commit}" 2>$null)".Trim()
+  $rem = "$(& git -C $main rev-parse --verify -q "refs/remotes/origin/$b^{commit}" 2>$null)".Trim()
+  $r = [ordered]@{ ref = $null; kind = 'none'; local = $loc; remote = $rem; note = ''; localOnly = 0; remoteOnly = 0 }
+  if (-not $loc -and -not $rem) { return [pscustomobject]$r }
+  if (-not $rem) { $r.ref = "refs/heads/$b"; $r.kind = 'local'; return [pscustomobject]$r }
+  if (-not $loc) { $r.ref = "refs/remotes/origin/$b"; $r.kind = 'remote'; return [pscustomobject]$r }
+  if ($loc -eq $rem) { $r.ref = "refs/heads/$b"; $r.kind = 'same'; return [pscustomobject]$r }
+  & git -C $main merge-base --is-ancestor $loc $rem 2>$null
+  if ($LASTEXITCODE -eq 0) {
+    $n = "$(& git -C $main rev-list --count "$loc..$rem" 2>$null)".Trim()
+    $r.ref = "refs/remotes/origin/$b"; $r.kind = 'remote-ahead'
+    $r.note = "origin/$b ($(Short $rem 12)) is $n commit(s) ahead of the local branch $b ($(Short $loc 12)) - landing the published tip"
+    return [pscustomobject]$r
+  }
+  & git -C $main merge-base --is-ancestor $rem $loc 2>$null
+  if ($LASTEXITCODE -eq 0) { $r.ref = "refs/heads/$b"; $r.kind = 'local-ahead'; return [pscustomobject]$r }
+  $remOnly = @(Get-LandSideOnly $main "refs/heads/$b" "refs/remotes/origin/$b")
+  $locOnly = @(Get-LandSideOnly $main "refs/remotes/origin/$b" "refs/heads/$b")
+  $r.localOnly = $locOnly.Count; $r.remoteOnly = $remOnly.Count
+  if (-not $remOnly.Count) {
+    $r.ref = "refs/heads/$b"; $r.kind = 'diverged-local'
+    $r.note = "the local branch $b ($(Short $loc 12)) and origin/$b ($(Short $rem 12)) diverged, but every unlanded commit of origin/$b has an equivalent on the local branch - landing the local tip"
+    return [pscustomobject]$r
+  }
+  if (-not $locOnly.Count) {
+    $r.ref = "refs/remotes/origin/$b"; $r.kind = 'diverged-remote'
+    $r.note = "the local branch $b ($(Short $loc 12)) and origin/$b ($(Short $rem 12)) diverged, but every unlanded commit of the local branch has an equivalent on origin/$b - landing the published tip"
+    return [pscustomobject]$r
+  }
+  $r.kind = 'diverged'
+  [pscustomobject]$r
+}
+# The ref every land path merges: an explicit `land -Ref <ref>` for the land's own topic, else the rule above
+# ($null when the topic is missing or diverged - the callers say which).
 function Resolve-LandRef([string]$main, [string]$b) {
-  if ((& git -C $main rev-parse --verify -q "refs/heads/$b" 2>$null)) { return "refs/heads/$b" }
-  if ((& git -C $main rev-parse --verify -q "refs/remotes/origin/$b" 2>$null)) { return "refs/remotes/origin/$b" }
-  $null
+  if ($Ref -and $b -eq $Branch) { return $Ref }
+  (Resolve-LandTopic $main $b).ref
+}
+function Write-LandDivergedRefusal([object]$rt, [string]$b, [string]$onto, [string]$repoName, [string]$res) {
+  Write-Journal @{ event = 'land-topic-diverged'; resource = $res; branch = $b; local = "$($rt.local)"; remote = "$($rt.remote)"; reason = "the local branch and origin/$b each carry unlanded work the other lacks ($($rt.localOnly) local-only, $($rt.remoteOnly) published-only)"; repo = $repoName }
+  [Console]::Error.WriteLine("land: REFUSED - $b has DIVERGED: the local branch refs/heads/$b ($(Short $rt.local 12), $($rt.localOnly) unlanded commit(s) origin/$b lacks) and origin/$b ($(Short $rt.remote 12), $($rt.remoteOnly) unlanded commit(s) the local branch lacks). Landing either one silently would drop the other's work. Nothing queued, nothing pushed.`n  Choose the tip explicitly:  agentq land -Branch $b -Onto $onto -Ref refs/heads/$b   (the local tip)`n                          or  agentq land -Branch $b -Onto $onto -Ref refs/remotes/origin/$b   (the published tip)`n  or reconcile them first (push the local branch, or 'git branch -f $b origin/$b' to take the published tip).")
+}
+# B3: a land that would pick NOTHING while origin/<topic> still has unlanded commits must never report success
+# ("already on origin") - that is exactly the silent no-op of a stale local tip. Returns the published tip and
+# its unlanded count, or $null when the land is honestly empty (or the published tip IS the ref).
+function Get-LandEmptyRefusal([string]$dir, [string]$b, [string]$ref) {
+  if (-not $b -or -not $ref -or "$ref" -eq "refs/remotes/origin/$b") { return $null }
+  $rem = "$(& git -C $dir rev-parse --verify -q "refs/remotes/origin/$b^{commit}" 2>$null)".Trim()
+  if (-not $rem) { return $null }
+  $mine = "$(& git -C $dir rev-parse --verify -q "$ref^{commit}" 2>$null)".Trim()
+  if ($mine -and $mine -eq $rem) { return $null }
+  if (@(Get-LandPicks $dir $ref).Count) { return $null }
+  $n = @(Get-LandPicks $dir "refs/remotes/origin/$b").Count
+  if (-not $n) { return $null }
+  [pscustomobject]@{ remote = $rem; count = $n }
+}
+function Write-LandEmptyRefusal([object]$er, [string]$b, [string]$ref, [string]$onto, [string]$repoName, [string]$res) {
+  Write-Journal @{ event = 'land-empty-refused'; resource = $res; branch = $b; ref = "$ref"; remote = "$($er.remote)"; count = [int]$er.count; reason = "$ref has nothing to land on origin/$onto but origin/$b still has $($er.count) unlanded commit(s)"; repo = $repoName }
+  [Console]::Error.WriteLine("land: REFUSED - $ref has nothing to land on origin/$onto, but origin/$b ($(Short $er.remote 12)) still has $($er.count) unlanded commit(s). Reporting success here would silently drop published work. Nothing queued, nothing pushed.`n  Land the published tip:  agentq land -Branch $b -Onto $onto -Ref refs/remotes/origin/$b")
 }
 # The land slot is rebased and the topic merged onto it, but its node_modules are whatever the previous
 # land left: when the merged result changes a lockfile the slot's deps are stale, and only the pre-push
@@ -3075,17 +3679,80 @@ function Test-ProgressEvent([string]$e) {
 # legitimately read ~0 while the gate makes progress.
 # The declaration is TIME-BOUNDED, so a crashed or wedged gate cannot hide behind it for ever, and the
 # stale/futile branches of the reaper are untouched: this suppresses only the "no step event" reading.
-function Test-GateDeclaredActive([string]$repoName, [string]$res) {
+function Test-GateDeclaredActive([string]$repoName, [string]$res, [object]$holder = $null) {
   if (-not $res) { return $false }
+  # B4 (2026-12-24): scoped to THIS holder when one is given - its own gate (or push, `land-push-progress`)
+  # declared by its own process (holderPid) or for its own ticket. A sibling's pre-gate declares on the same
+  # resource every few minutes, so an unscoped read would shield a PARKED holder for as long as anyone else
+  # gates, which is the 2026-11-29 wedge this reaper exists for.
+  $hp = if ($holder) { [int](P $holder 'pid' 0) } else { 0 }
+  $hid = if ($holder) { "$(P $holder 'id' '')" } else { '' }
   try {
     foreach ($ln in @(Read-Journal 0 (Now).AddHours(-6) $repoName)) {
-      if ("$(JProp $ln 'event')" -ne 'land-gate-progress') { continue }
+      $ev = "$(JProp $ln 'event')"
+      if ($ev -ne 'land-gate-progress' -and $ev -ne 'land-push-progress') { continue }
       if ("$(JProp $ln 'resource')" -ne $res) { continue }
+      if ($holder) {
+        $lt = "$(JProp $ln 'ticket')"; $lp = 0; [void][int]::TryParse("$(JProp $ln 'holderPid')", [ref]$lp)
+        if (-not (($lt -and $hid -and $lt -eq $hid) -or ($hp -gt 0 -and $lp -eq $hp))) { continue }
+      }
       $u = ParseUtc "$(JProp $ln 'until' '')"
       if ($u -and $u -gt (Now)) { return $true }
     }
-  } catch { return $false }
+  } catch { return $true }   # B4: an unreadable journal must never read as "no gate in flight" - fail CLOSED
   $false
+}
+# B4 (2026-12-24): the repo NAME a reaper filters the journal by. Every journal line names a repo by its NAME
+# (`repo = codai`, `resource = land:codai`), while a ticket's `repo` is the clone or slot PATH (New-Ticket's
+# $repoTop, e.g. E:\gh\codai) - so Get-StalledHolderReason, which filtered by the ticket's `repo`, read NOTHING
+# for every real ticket: no step event, no gate declaration, and only the 12 s CPU sample decided. A holder
+# waiting in verify:<repo> for its gate burns ~0.3 s per 12 s and was reaped as STALLED (2026-12-24 08:38Z,
+# 47d7fe6e, its own `until` 09:09:20Z ignored). The test fixture planted `repo = 'repo'` (a name) and hid it.
+function Get-HolderRepoName([object]$h, [string]$res) {
+  $n = Get-ResourceRepo $res
+  if ($n) { return "$n" }
+  $p = "$(P $h 'repo' '')"
+  if (-not $p) { return '' }
+  if ($p -match '[\\/]') { return (Split-Path -Leaf ($p.TrimEnd('\', '/'))) }
+  $p
+}
+# B4 (2026-12-24): how long a ticket has HELD its resource - since Wait-All GRANTED it (`acquired`), not since
+# it was queued (`created`). Measured from `created`, a waiter that queued 35 min and took the lock 2 min ago
+# was "held 37.2 min" and reaped at once (2026-12-24 08:40:53Z, cb8b0c4d). A ticket with no `acquired` (an
+# old writer) keeps the old reading.
+function Get-HolderSince([object]$h) {
+  $a = "$(P $h 'acquired' '')"
+  if ($a) { $t = ParseUtcOrNull $a; if ($t) { return $t } }
+  ParseUtcOrNull "$(P $h 'created' '')"
+}
+# B4 (2026-12-24): the holder's OWN gate (or push) is alive - a live ticket anywhere whose `gateFor` names this
+# holder (Invoke-GateRun links the in-lock gate's tickets to the land ticket), queued or running. A holder whose
+# gate waits in verify:<repo> is not parked, however quiet its own process tree is.
+function Test-HolderGateTicketLive([object]$h) {
+  $hid = "$(P $h 'id' '')"
+  if (-not $hid) { return $false }
+  try {
+    foreach ($d in @(Get-ChildItem -LiteralPath $QDir -Directory -ErrorAction SilentlyContinue)) {
+      foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $raw = $null
+        try { $raw = [IO.File]::ReadAllText($f.FullName) } catch { continue }
+        if (-not $raw -or -not $raw.Contains($hid)) { continue }
+        $gt = $null
+        try { $gt = $raw | ConvertFrom-Json -DateKind String } catch { continue }
+        if ("$(P $gt 'gateFor' '')" -ne $hid) { continue }
+        if (Test-Alive $gt) { return $true }
+      }
+    }
+  } catch { return $true }   # unreadable queue store: fail CLOSED (no reap)
+  $false
+}
+# B4 (2026-12-24): a live holder is never reaped while its gate or its push is in flight (coordinator ask,
+# 2026-12-24): its own declaration (`land-gate-progress` / `land-push-progress`, bounded by `until`) or a live
+# gate ticket of its own. The stalled, futile and stale branches all ask this one question.
+function Test-HolderBusy([object]$h, [string]$res) {
+  $rn = Get-HolderRepoName $h $res
+  if ($rn -and (Test-GateDeclaredActive $rn $res $h)) { return $true }
+  Test-HolderGateTicketLive $h
 }
 # CPU seconds burned by the WHOLE process tree rooted at $RootPid over $Sec seconds. A working tree runs
 # gates/turbo/git and burns CPU; a wedged one is parked on a wait. Returns -1 when it cannot be measured,
@@ -3161,8 +3828,10 @@ function Get-StalledHolderReason([object]$h, [string]$Res, [double]$StallMin) {
   if (-not ($StallMin -gt 0)) { return '' }
   if ($h.stale) { return '' }                                  # the stale path owns that case
   if (-not (Test-Alive $h)) { return '' }                      # a dead pid is reaped by the dead-pid path
-  $hnRepo = "$(P $h 'repo' '')"; if (-not $hnRepo) { return '' }
-  $since = ParseUtc (P $h 'created' $null)
+  # B4: the repo NAME the journal uses (see Get-HolderRepoName - the ticket's `repo` is a PATH), and the hold
+  # measured from the GRANT (see Get-HolderSince), not from the queue.
+  $hnRepo = Get-HolderRepoName $h $Res; if (-not $hnRepo) { return '' }
+  $since = Get-HolderSince $h
   if (-not $since) { return '' }
   $heldMin = ((Now) - $since).TotalMinutes
   if ($heldMin -lt $StallMin) { return '' }
@@ -3177,7 +3846,9 @@ function Get-StalledHolderReason([object]$h, [string]$Res, [double]$StallMin) {
   # ...and a gate that DECLARED itself in flight (bounded, see Test-GateDeclaredActive) is not a wedged
   # holder either. Checked BEFORE the CPU sample on purpose: a gate is I/O bound, so a quiet 12 s sample
   # says nothing, and the declared window is what bounds the exemption.
-  if (Test-GateDeclaredActive $hnRepo $Res) { $script:StallStreak["$($h.id)"] = 0; return '' }
+  if (Test-GateDeclaredActive $hnRepo $Res $h) { $script:StallStreak["$($h.id)"] = 0; return '' }
+  # B4: the holder's own gate tickets (queued or running in verify:<repo>) are alive - not parked.
+  if (Test-HolderGateTicketLive $h) { $script:StallStreak["$($h.id)"] = 0; return '' }
   # One CPU sample per minute at most: callers poll often and the tree walk is not cheap.
   if (-not (Get-Variable -Name StallProbeAt -Scope Script -ErrorAction SilentlyContinue)) { $script:StallProbeAt = [datetime]::MinValue }
   if (((Now) - $script:StallProbeAt).TotalSeconds -lt 60) { return '' }
@@ -3347,6 +4018,16 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue
   $viaVerify = [bool]($repoName -and (Test-Path $agentqExe))
   if ($viaVerify) { $env:AGENTQ_HELD = (@($prevHeld, "build:$repoName") | Where-Object { $_ }) -join ',' }
+  # B4 (2026-12-24): the IN-LOCK gate (this process holds land:<repo>; a pre-gate does not) tells its
+  # `agentq run` which land ticket it gates for and to rank at least `high` - ONE hop only (Invoke-Run clears
+  # both before it starts the command). The link is what lets the stall reaper see a holder whose gate is
+  # waiting in verify:<repo>: 2026-12-24 08:38Z a holder was reaped as STALLED while its gate sat in that queue.
+  $prevGateFor = $env:AGENTQ_GATE_FOR; $prevGateClass = $env:AGENTQ_GATE_CLASS
+  $inLock = [bool]($repoName -and (@("$prevHeld" -split ',') -contains "land:$repoName"))
+  if ($inLock) {
+    if ($script:LandTicketId) { $env:AGENTQ_GATE_FOR = "$($script:LandTicketId)" }
+    $env:AGENTQ_GATE_CLASS = 'high'
+  }
   # DECLARE THE GATE IN FLIGHT, bounded (2026-12-16). A gate journals nothing while it works (its suite
   # lines go to the slot's build log), and agentq's own gate legitimately runs 22-26 min (measured; a
   # full-list run over 45), so the stall reaper read a healthy land as WEDGED and killed it mid-gate - its
@@ -3355,7 +4036,7 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
   # crashed gate cannot hide behind a stale declaration for ever.
   if ($repoName) {
     $dm = [double](P (Get-Config) 'gateDeclareMin' 45)
-    Write-Journal @{ event = 'land-gate-progress'; resource = "land:$repoName"; until = (Iso ((Now).AddMinutes($dm))); declareMin = $dm; gate = "$Gate"; holderPid = $PID }
+    Write-Journal @{ event = 'land-gate-progress'; resource = "land:$repoName"; until = (Iso ((Now).AddMinutes($dm))); declareMin = $dm; gate = "$Gate"; holderPid = $PID; ticket = "$(if ($inLock) { $script:LandTicketId })"; repo = $repoName }
   }
   try {
     if ($viaVerify) {
@@ -3370,6 +4051,8 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
     if ($prevHeld) { $env:AGENTQ_HELD = $prevHeld } else { Remove-Item Env:AGENTQ_HELD -ErrorAction SilentlyContinue }
     if ($prevWhere) { $env:AGENTQ_WHERE = $prevWhere } else { Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue }
     if ($prevNoFairshare) { $env:AGENTQ_NO_FAIRSHARE = $prevNoFairshare } else { Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue }
+    if ($prevGateFor) { $env:AGENTQ_GATE_FOR = $prevGateFor } else { Remove-Item Env:\AGENTQ_GATE_FOR -ErrorAction SilentlyContinue }
+    if ($prevGateClass) { $env:AGENTQ_GATE_CLASS = $prevGateClass } else { Remove-Item Env:\AGENTQ_GATE_CLASS -ErrorAction SilentlyContinue }
   }
   $script:GateExit = [int]$LASTEXITCODE
   $script:GateSec = [int][math]::Round($sw.Elapsed.TotalSeconds)
@@ -4083,6 +4766,65 @@ function Get-PushFailureVerdict([object[]]$Lines) {
   if (-not $m.Success) { return '' }
   return ($m.Groups[1].Value -replace '\s+', ' ').Trim()
 }
+# B5 (2026-12-24): did the push fail because THIS PROCESS could not run the hook's toolchain? The signatures are
+# the hooks' OWN words (codai's build-perf: "environment, not a budget verdict" / "environment error, not a
+# typecheck result ... os error 448, restricted token"; a tool the hook could not execute: "xargs: rustfmt:
+# Permission denied"), plus config `landPushEnvPatterns` (regexes) for another repo's hook. Returns the matched
+# text, '' when the failure is a real hook verdict. Pure, so a suite drives it with the measured text.
+function Get-PushFailureEnvHit([object[]]$Lines) {
+  $txt = (@($Lines) | ForEach-Object { "$_" }) -join "`n"
+  if (-not $txt) { return '' }
+  $pats = @('environment, not a (budget|typecheck) ', 'environment error, not a ', 'os error 448', 'restricted token', 'ERR_INVALID_PACKAGE_CONFIG', 'xargs: \S+: [Pp]ermission denied')
+  $c = Get-Config
+  if ($c -and $c.ContainsKey('landPushEnvPatterns') -and $c['landPushEnvPatterns']) { $pats += @($c['landPushEnvPatterns'] | ForEach-Object { "$_" } | Where-Object { $_ }) }
+  foreach ($p in $pats) {
+    $m = $null
+    try { $m = [regex]::Match($txt, $p) } catch { continue }
+    if ($m -and $m.Success) { return $m.Value.Trim() }
+  }
+  ''
+}
+# B5 (2026-12-24): can THIS process run the repo's pre-push toolchain? Some agent processes on this machine run
+# with a restricted token (Windows RedirectionGuard, os error 448 - a HOST mitigation, never bypassed): they
+# cannot traverse pnpm's links, so a hook that typechecks fails with an environment error. The probe is an
+# in-process read of node_modules/<landToolchainProbe> (default typescript)/package.json in the given dirs: a
+# link that EXISTS but cannot be READ means restricted. No such link anywhere = nothing to judge ('' = OK).
+# Returns '' when the toolchain resolves, else the reason. AGENTQ_LAND_TOOLCHAIN_PROBE=0 turns it off.
+function Test-LandToolchainRestricted([string[]]$dirs) {
+  if ($env:AGENTQ_LAND_TOOLCHAIN_PROBE -eq '0') { return '' }
+  # Test seam: a restricted token is a property of a PROCESS, and a fixture cannot give one process a token the
+  # next does not have - so a suite marks the land process it wants restricted. Never set it outside a test.
+  if ($env:AGENTQ_TEST_TOOLCHAIN_RESTRICTED) { return "$env:AGENTQ_TEST_TOOLCHAIN_RESTRICTED" }
+  $c = Get-Config
+  $pkg = if ($c -and $c.ContainsKey('landToolchainProbe') -and "$($c['landToolchainProbe'])") { "$($c['landToolchainProbe'])" } else { 'typescript' }
+  foreach ($d in @($dirs | Where-Object { $_ })) {
+    $link = Join-Path (Join-Path $d 'node_modules') $pkg
+    $item = $null
+    try { $item = Get-Item -LiteralPath $link -Force -ErrorAction Stop } catch { $item = $null }
+    if (-not $item) { continue }
+    try { $null = [IO.File]::ReadAllText((Join-Path $link 'package.json')); return '' }
+    catch { return "node_modules/$pkg in $d exists but this process cannot read it ($("$($_.Exception.Message)".Trim()))" }
+  }
+  ''
+}
+# B5: the paths whose push makes the repo's pre-push hook run the toolchain (config `landHookToolchainPaths`
+# { repo: [globs] }). With -Conservative (the batch filter), a repo that declares none counts EVERY topic, so a
+# restricted holder absorbs nothing rather than guessing; without it (the caller's own pre-queue refusal) an
+# undeclared repo refuses nothing - the push itself then says so, classified exit 12.
+function Get-LandToolchainPaths([string]$repoName, [string]$dir, [string]$onto, [string]$ref, [switch]$Conservative) {
+  $c = Get-Config
+  $globs = @()
+  $m = if ($c -and $c.ContainsKey('landHookToolchainPaths')) { $c['landHookToolchainPaths'] } else { $null }
+  if ($m -is [Collections.IDictionary] -and $m.Contains($repoName)) { $globs = @($m[$repoName] | ForEach-Object { "$_" } | Where-Object { $_ }) }
+  if (-not $globs.Count) { if ($Conservative) { return @('(no landHookToolchainPaths declared for this repo)') }; return @() }
+  $mb = "$(& git -C $dir merge-base "origin/$onto" $ref 2>$null)".Trim()
+  if (-not $mb) { return @('(no merge base)') }
+  $hits = @()
+  foreach ($p in @(& git -C $dir diff --name-only $mb $ref 2>$null | Where-Object { $_ })) {
+    foreach ($g in $globs) { if ("$p" -like ($g -replace '\*\*', '*')) { $hits += "$p"; break } }
+  }
+  @($hits | Select-Object -Unique)
+}
 function Invoke-LandSet([object[]]$set) {
   $o = @{ results = @{}; failExit = 0; failSet = @(); dropped = @(); sha = '' }
   $script:LandSetOut = $o
@@ -4099,6 +4841,13 @@ function Invoke-LandSet([object[]]$set) {
     foreach ($tp in @($active)) {
       $picks = @(Get-LandPicks $wt $tp.ref)
       if (-not $picks.Count) {
+        # B3: "nothing to pick" is a success ONLY when the published tip has nothing unlanded either.
+        $erSet = Get-LandEmptyRefusal $wt $tp.branch $tp.ref
+        if ($erSet) {
+          Write-LandEmptyRefusal $erSet $tp.branch $tp.ref $Onto $repo.Name $res
+          $o.results[$tp.branch] = @{ exit = 5; sha = ''; nothing = $true; reason = "nothing to land on $($tp.ref) while origin/$($tp.branch) has $($erSet.count) unlanded commit(s)" }
+          $active = @($active | Where-Object { $_.branch -ne $tp.branch }); continue
+        }
         Write-Output "land: $($tp.branch) is already on origin/$Onto (nothing to pick)"
         $o.results[$tp.branch] = @{ exit = 0; sha = "$(& git -C $wt rev-parse HEAD)".Trim(); nothing = $true }
         $active = @($active | Where-Object { $_.branch -ne $tp.branch }); continue
@@ -4143,8 +4892,19 @@ function Invoke-LandSet([object[]]$set) {
         }
         $active = @($active | Where-Object { $_.branch -ne $tp.branch })
         if ($tp.own -or $set.Count -eq 1) {
-          Write-Journal @{ event = 'land-conflict'; resource = $res; sha = $bad.sha; paths = @($bad.paths); reason = "conflict picking $(Short $bad.sha) onto origin/$Onto"; repo = $repo.Name }
+          # B5.2 (2026-12-24): the land REPLAYS the topic commit by commit (Get-LandPicks), while the precheck and
+          # a human's `merge-tree` judge the TIP. A topic whose tip merges cleanly can still conflict on an
+          # intermediate commit (it edited a file in several commits, or merged origin/<onto> into itself) -
+          # WS8 2026-12-24 07:53Z read "conflict" on a tip that merged clean. Still exit 5 (the replay really
+          # conflicts), but classified `replay` and given the one recipe that works.
+          $ckind = 'conflict'
+          & git -C $wt merge-tree --write-tree --no-messages "origin/$Onto" $tp.ref *> $null
+          if ($LASTEXITCODE -eq 0) { $ckind = 'replay' }
+          Write-Journal @{ event = 'land-conflict'; resource = $res; sha = $bad.sha; paths = @($bad.paths); kind = $ckind; reason = "conflict picking $(Short $bad.sha) onto origin/$Onto$(if ($ckind -eq 'replay') { ' (the tip merges clean; the commit-by-commit replay conflicts)' })"; repo = $repo.Name }
           Write-LandConflictNote $bad $tp.branch $Onto $rebaseNote
+          if ($ckind -eq 'replay') {
+            [Console]::Error.WriteLine("land: note - the TIP of $($tp.branch) merges cleanly onto origin/$Onto; only the commit-by-commit replay conflicts (at $(Short $bad.sha 10)). Flatten the topic into ONE commit on origin/$Onto and land that:`n    git fetch origin; git checkout -B $($tp.branch)-flat origin/$Onto; git merge --squash $($tp.branch); git commit -m '<the topic message>'`n    agentq land -Branch $($tp.branch)-flat -Onto $Onto -Purpose '<why>'   (after pushing it, or land it with -Ref refs/heads/$($tp.branch)-flat)")
+          }
           $o.results[$tp.branch] = @{ exit = 5; sha = ''; nothing = $false }
         } else {
           Write-Journal @{ event = 'land-batch-drop'; resource = $res; sha = $bad.sha; paths = @($bad.paths); branch = $Onto; reason = "$($tp.branch) conflicts with an earlier topic of the batch; it lands on its own turn"; repo = $repo.Name }
@@ -4162,14 +4922,32 @@ function Invoke-LandSet([object[]]$set) {
     # Before paying for a gate: does this result UNDO work main already has? (2026-12-16, see Test-LandRevert)
     $reverts = @(Test-LandRevert $wt $Onto @($picked))
     if ($reverts.Count) {
-      Write-Journal @{ event = 'land-revert-refused'; resource = $res; paths = @($reverts); reason = "the result would remove lines origin/$Onto gained after the topic forked - the topic is built on a stale base"; branches = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
-      [Console]::Error.WriteLine("land: REFUSED - this would REVERT work already on origin/${Onto}:")
+      # B6 (2026-12-24): refuse only the member(s) whose OWN change carries the stale base, and land the rest.
+      # Measured 2026-12-24 08:49Z: one absorbed member (WS7's publish/a877b9dd, stale on two files) made the
+      # guard refuse ffad2294's whole batch - exit 7 for every topic, nothing pushed. An offence no member's
+      # change touched cannot be charged to anyone, so it still refuses the whole pick (the old, safe answer).
+      $revBy = $script:LandRevertBy
+      $offenders = @($picked | Where-Object { $revBy -and $revBy.ContainsKey("$($_.branch)") })
+      $unattributed = @($reverts | Where-Object { $rv = $_; -not @($revBy.Values | ForEach-Object { $_ } | Where-Object { $_ -eq $rv }).Count })
+      if (-not $offenders.Count -or $unattributed.Count) { $offenders = @($picked) }
+      $offNames = @($offenders | ForEach-Object { $_.branch })
+      $innocent = @($picked | Where-Object { $offNames -notcontains $_.branch })
+      Write-Journal @{ event = 'land-revert-refused'; resource = $res; paths = @($reverts); reason = "the result would remove lines origin/$Onto gained after the topic forked - the topic is built on a stale base"; branches = $offNames; kept = @($innocent | ForEach-Object { $_.branch }); repo = $repo.Name }
+      [Console]::Error.WriteLine("land: REFUSED $($offNames -join ', ') - landing it would REVERT work already on origin/${Onto}:")
       $reverts | ForEach-Object { [Console]::Error.WriteLine("  $_") }
       [Console]::Error.WriteLine("  A topic built on a base older than origin/$Onto carries the older blob of every file it touched, so landing it deletes what main gained meanwhile (measured 2026-12-16: ps/devcloud/gate.ps1 lost two lines this way). Rebase the topic in its slot and land again:")
-      foreach ($tp in @($picked | ForEach-Object { $_.branch })) { [Console]::Error.WriteLine("    git rebase origin/$Onto          # on $tp") }
-      [Console]::Error.WriteLine("  Nothing was pushed and the topic is NOT quarantined; it is a rebase, not a red gate. Set AGENTQ_NO_LAND_REVERT_GUARD=1 only if the removal is intended.")
-      $active = @($active | Where-Object { $_.branch -notin @($picked | ForEach-Object { $_.branch }) })
-      foreach ($tp in $picked) { $o.results[$tp.branch] = @{ exit = 7; sha = ''; nothing = $false } }
+      foreach ($tp in $offNames) { [Console]::Error.WriteLine("    git rebase origin/$Onto          # on $tp") }
+      [Console]::Error.WriteLine("  Nothing of it was pushed and the topic is NOT quarantined; it is a rebase, not a red gate. Set AGENTQ_NO_LAND_REVERT_GUARD=1 only if the removal is intended.")
+      $active = @($active | Where-Object { $offNames -notcontains $_.branch })
+      foreach ($tp in $offenders) {
+        $mine = @($(if ($revBy -and $revBy.ContainsKey("$($tp.branch)")) { $revBy["$($tp.branch)"] } else { $reverts }))
+        $o.results[$tp.branch] = @{ exit = 7; sha = ''; nothing = $false; reason = "revert refused (stale base, rebase onto origin/$Onto): $(@($mine | Select-Object -First 3) -join '; ')" }
+      }
+      if ($innocent.Count) {
+        Write-Output "land: $($offNames -join ', ') dropped from the batch (stale base); landing the rest: $(@($innocent | ForEach-Object { $_.branch }) -join ', ')"
+        # rebuilt without the dropped member(s) on a fresh round; that is not a push race, so it costs none
+        $round--
+      }
       continue
     }
     $greenForPush = $null
@@ -4202,6 +4980,7 @@ function Invoke-LandSet([object[]]$set) {
             Write-Journal @{ event = 'land-gate-narrow-skipped'; resource = $res; branch = $picked[0].branch; base = $preGateTree; reason = 'the pre-gate tree does not resolve in the land worktree'; repo = $repo.Name }
           }
         }
+        Assert-LandTicketHeld $script:LandTicket 'the gate'
         try { Invoke-GateRun $wt "land gate $names" $repo.Name }
         finally { if ($narrowed) { Remove-Item Env:\AGENTQ_GATE_BASE_TREE -ErrorAction SilentlyContinue } }
         $gx = $script:GateExit
@@ -4215,7 +4994,7 @@ function Invoke-LandSet([object[]]$set) {
           $kindLog = $null
           if ($script:GateLog) { try { $kindLog = Get-Content -LiteralPath $script:GateLog -Raw -ErrorAction SilentlyContinue } catch { $kindLog = $null } }
           $gkind = Get-GateFailureKind -ExitCode $gx -DurSec $script:GateSec -FailedMembers $script:GateFailedMembers -LogText $kindLog
-          Write-Journal @{ event = 'land-gate-failed'; resource = $res; exit = $gx; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $Gate; kind = $gkind.kind; why = $gkind.why; paths = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
+          Write-Journal @{ event = 'land-gate-failed'; resource = $res; exit = $gx; members = @($script:GateFailedMembers); log = $script:GateLog; reason = $Gate; kind = $gkind.kind; why = $gkind.why; paths = @($picked | ForEach-Object { $_.branch }); ticket = "$($script:LandTicketId)"; repo = $repo.Name }
           # 2026-11-29: when the pick is a SINGLE topic it is the culprit by construction (the batch was
           # already bisected down to it), so quarantine the branch. Without this a topic that fails the
           # LAND gate kept being re-absorbed into the next batch and re-failing under the cap-1 mutex:
@@ -4262,7 +5041,7 @@ function Invoke-LandSet([object[]]$set) {
       $fo | ForEach-Object { Write-Output "  finalize: $_" }
       if ($frc) {
         $why2 = "$(@($fo | Select-Object -Last 3) -join ' | ')"
-        Write-Journal @{ event = 'land-finalize-failed'; resource = $res; exit = $frc; branch = $Onto; reason = $why2.Substring(0, [math]::Min(500, $why2.Length)); repo = $repo.Name }
+        Write-Journal @{ event = 'land-finalize-failed'; resource = $res; exit = $frc; branch = $Onto; reason = $why2.Substring(0, [math]::Min(500, $why2.Length)); ticket = "$($script:LandTicketId)"; repo = $repo.Name }
         [Console]::Error.WriteLine("land: scripts/land-finalize.ps1 exit $frc - nothing pushed. Fix the fragment(s) on $names and land again.")
         Initialize-Slot $main $wt "origin/$Onto" '' $false
         $o.failExit = 9; return
@@ -4289,6 +5068,12 @@ function Invoke-LandSet([object[]]$set) {
       $o.failExit = 11; return
     }
     $pushed = $false; $noVerify = $false; $isRace = $false
+    # B4 ext (c): the push is the irreversible step - a land whose ticket was broken while it gated stops here.
+    Assert-LandTicketHeld $script:LandTicket 'the push'
+    # B4c (2026-12-24): a push runs the repo's pre-push hook for minutes and journals nothing meanwhile, so it
+    # DECLARES itself in flight (bounded by the push timeout), like a gate does: a live holder is never reaped
+    # while its push runs (Test-HolderBusy).
+    Write-Journal @{ event = 'land-push-progress'; resource = $res; until = (Iso ((Now).AddSeconds((Get-GitPushTimeoutSec)))); holderPid = $PID; ticket = "$($script:LandTicketId)"; paths = @($picked | ForEach-Object { $_.branch }); repo = $repo.Name }
     # The pre-push hook may re-run the land gate (codai .husky/pre-push runs `pnpm gate:platform`): tell it
     # which tree just passed which gate so it can skip a second run of the same check on the SAME tree. A
     # finalize commit changes the tree, so the hook compares HEAD^{tree} and gates anything else.
@@ -4296,7 +5081,8 @@ function Invoke-LandSet([object[]]$set) {
     $out = @(Invoke-GitNet @('-C', $wt, 'push', 'origin', "HEAD:$Onto") -TimeoutSec (Get-GitPushTimeoutSec))
     if (-not $LASTEXITCODE) { $pushed = $true } else {
       $isRace = [bool]($out -match $LandRaceRe)
-      if (-not $isRace -and -not $flakeRetried) {
+      # B5: an ENVIRONMENT failure is not retried in the same process - it would fail the same way.
+      if (-not $isRace -and -not $flakeRetried -and -not (Get-PushFailureEnvHit $out)) {
         $fr = Record-Flakes $repo.Name $wt $out 1
         $flake = Test-InfraFlake $out
         $retryWhy = if ($flake) { "infra: $flake" } elseif ($fr -and $fr.allQuarantined) { "only quarantined tests failed: $(@($fr.failed) -join '; ')" } else { $null }
@@ -4339,8 +5125,19 @@ function Invoke-LandSet([object[]]$set) {
     # failure, so the reason named no step at all (see Get-PushFailureVerdict).
     $verdict = Get-PushFailureVerdict $out
     $why = if ($verdict) { "pre-push failed: $verdict | $tail" } else { $tail }
+    $pickedNames = @($picked | ForEach-Object { $_.branch })
+    # B5 (2026-12-24): a push that failed because THIS PROCESS cannot run the repo's pre-push toolchain is no
+    # verdict on any topic: exit 12, journaled `land-push-env`, never bisected, never quarantined, and the
+    # absorbed topics go back to the queue unblamed (Invoke-LandBisect). Measured 2026-12-24: four restricted
+    # holders (os error 448) failed pushes this way and the batch was bisected and reported as exit 7.
+    $envHit = Get-PushFailureEnvHit $out
+    if ($envHit) {
+      Write-Journal @{ event = 'land-push-env'; resource = $res; exit = 12; branch = $Onto; log = $pushLog; kind = 'env'; match = $envHit; paths = $pickedNames; ticket = "$($script:LandTicketId)"; reason = $why.Substring(0, [math]::Min(500, $why.Length)); repo = $repo.Name }
+      [Console]::Error.WriteLine("land: the push of $names could not run in THIS process's environment - the pre-push hook said so ('$envHit'). That is not a verdict on the topic(s): nothing is quarantined, bisected or blamed, and nothing was pushed (exit 12). Land from a session whose process can run the repo's hook toolchain; never disable the host mitigation to get past it.")
+      $o.failExit = 12; return
+    }
     if ($verdict) { [Console]::Error.WriteLine("land: the hook rejected the push: $verdict") }
-    Write-Journal @{ event = 'land-push-failed'; resource = $res; exit = 7; branch = $Onto; log = $pushLog; reason = $why.Substring(0, [math]::Min(500, $why.Length)); repo = $repo.Name }
+    Write-Journal @{ event = 'land-push-failed'; resource = $res; exit = 7; branch = $Onto; log = $pushLog; reason = $why.Substring(0, [math]::Min(500, $why.Length)); paths = $pickedNames; ticket = "$($script:LandTicketId)"; repo = $repo.Name }
     $o.failExit = 7; return
   }
   [Console]::Error.WriteLine("land: origin kept moving (3 rounds) - try again ($label)")
@@ -4355,6 +5152,26 @@ function Invoke-LandBisect([object[]]$set) {
   if ($r.sha) { $script:LandAcc.shas += $r.sha }
   if (-not $r.failExit) { return }
   $fs = @($r.failSet)
+  # B5 (2026-12-24): an ENVIRONMENT push failure (exit 12) says nothing about any topic, so it is never bisected
+  # (a bisect re-pushes from the same process and fails the same way - measured 2026-12-24 08:03-08:04Z, a
+  # restricted holder split a 3-topic batch and reported exit 7 for a topic nothing was wrong with). The
+  # absorbed topics get NO result here, so Invoke-Land hands them back to the queue unblamed and each lands from
+  # its own session; this holder's own topic is retried ALONE once (its own push may not touch the toolchain).
+  if ($r.failExit -eq 12) {
+    $own12 = @($fs | Where-Object { $_.own })
+    $others12 = @($fs | Where-Object { -not $_.own })
+    if ($others12.Count) {
+      Write-Journal @{ event = 'land-batch-env-requeue'; resource = $res; branch = $Onto; paths = @($others12 | ForEach-Object { $_.branch }); reason = 'the push failed in this process''s environment (exit 12); absorbed topics go back to the queue unblamed'; repo = $repo.Name }
+      Write-Output "land: $((@($others12 | ForEach-Object { $_.branch })) -join ', ') - back to the queue unblamed (this process could not run the push hook's toolchain)"
+    }
+    if ($own12.Count -and $fs.Count -gt 1 -and -not $script:LandAcc.ContainsKey('envRetried')) {
+      $script:LandAcc['envRetried'] = $true
+      Invoke-LandBisect $own12
+      return
+    }
+    foreach ($tp in $own12) { $script:LandAcc.results[$tp.branch] = @{ exit = 12; sha = ''; nothing = $false; reason = 'the push could not run in the holder process environment (exit 12)' } }
+    return
+  }
   if ($fs.Count -gt 1 -and $r.failExit -in 6, 7, 8, 9, 10) {
     $bc = Get-Config
     $maxRuns = if ($bc.ContainsKey('landGateRunsMax')) { [math]::Max(1, [int]$bc['landGateRunsMax']) } else { 4 }
@@ -4395,6 +5212,7 @@ function Invoke-LandWedgeReap($repo) {
   foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
     if (-not $h.stale) { continue }                                # only within the stale window
     if (-not (Test-Alive $h)) { continue }                         # a dead pid is reaped by Get-Live already
+    if (Test-HolderBusy $h $res) { continue }                      # B4: its own gate/push is in flight
     $sess = "$(P $h 'session' '')"; if (-not $sess) { continue }
     if (-not (Test-GreenBySession $repo.Name $sess)) { continue }   # gate not green -> could be a real long gate
     $since = ParseUtc $h.created
@@ -4419,13 +5237,26 @@ function Invoke-LandWedgeReap($repo) {
       if ($h.stale) { continue }                                  # the stale branch above owns that case
       if (-not (Test-Alive $h)) { continue }
       $sess2 = "$(P $h 'session' '')"; if (-not $sess2) { continue }
-      $since2 = ParseUtc $h.created
+      # B4c (2026-12-24): the budget runs from the GRANT, not the queue (Get-HolderSince), and only THIS
+      # holder's own failures count: a failure row of THIS ticket (`ticket`), of a SINGLE topic (an absorbed
+      # member's fault fails a batch, and the batch is bisected - that is not the holder looping), and never an
+      # environment push failure (B5, exit 12) or an infra gate verdict (the runner, not the topic). Measured
+      # 2026-12-24: 695af28f (granted 08:40:54Z) and 8334bffe (granted 08:43:18Z) were reaped as FUTILE within
+      # minutes, for failures earlier holders had run while they still waited in the queue.
+      $since2 = Get-HolderSince $h
+      if (-not $since2) { continue }
       $heldMin = ((Now) - $since2).TotalMinutes
       if ($heldMin -lt $futileMin) { continue }
+      if (Test-HolderBusy $h $res) { continue }                   # B4c: never while its gate or push runs
       $evs2 = @(Read-Journal 0 $since2 $repo.Name | Where-Object { "$(JProp $_ 'resource')" -eq $res })
       # A rejected PUSH is as fatal to progress as a failed gate, and until 2026-11-29 it was not counted
       # here: a holder whose gate stayed green while `.husky/pre-push` kept rejecting had no bound at all.
-      $fails2 = @($evs2 | Where-Object { $e2 = "$(JProp $_ 'event')"; $e2 -eq 'land-gate-failed' -or $e2 -eq 'land-push-failed' }).Count
+      $hid2 = "$($h.id)"
+      $fails2 = @($evs2 | Where-Object {
+          $e2 = "$(JProp $_ 'event')"
+          ($e2 -eq 'land-gate-failed' -or $e2 -eq 'land-push-failed') -and "$(JProp $_ 'ticket')" -eq $hid2 -and
+          "$(JProp $_ 'kind')" -notin 'infra', 'env' -and @(JProp $_ 'paths' | Where-Object { $_ }).Count -le 1
+        }).Count
       if ($fails2 -lt 2) { continue }                             # fewer failures may still be a long gate
       if (@($evs2 | Where-Object { $e2 = "$(JProp $_ 'event')"; $e2 -eq 'land' -or $e2 -eq 'land-batch' }).Count) { continue }
       $heldSec2 = [int][math]::Round(((Now) - $since2).TotalSeconds)
@@ -4562,7 +5393,63 @@ function Invoke-Land {
   # told the user to rebase what they had already rebased. Judging a ref land does not merge is worse than
   # no precheck: it either false-refuses (this bug) or false-passes and still ends in exit 5 in the slot.
   Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', $Onto) | Out-Null
-  $preRef = Resolve-LandRef $main $Branch
+  # B3 (2026-12-24): refresh the TOPIC as well - `publish` pushes the real commit to origin only, so the
+  # remote-tracking ref is the one that can be stale here. A src-only refspec obeys the clone's configured
+  # mapping (a narrowed remote.origin.fetch keeps its ref untouched, test-land-pregate-stale-ref S2); a topic
+  # that is not on origin at all just fails the fetch, which is fine.
+  Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', $Branch) | Out-Null
+  if ($Ref) {
+    $refSha = "$(& git -C $main rev-parse --verify -q "$Ref^{commit}" 2>$null)".Trim()
+    if (-not $refSha) { [Console]::Error.WriteLine("land: -Ref $Ref does not name a commit in $main (fetched origin/$Branch first). Nothing queued."); $script:LandExit = 2; return }
+    if (-not $WhatIf) { Write-Journal @{ event = 'land-ref-explicit'; resource = $res; branch = $Branch; ref = $Ref; sha = $refSha; reason = $why; repo = $repo.Name } }
+    Write-Output "land: landing the explicit tip $Ref ($(Short $refSha 12)) for $Branch"
+    $preRef = $Ref
+  } else {
+    $preTopic = Resolve-LandTopic $main $Branch
+    if ($preTopic.kind -eq 'diverged') {
+      if ($WhatIf) {
+        Write-Output "land -WhatIf: $Branch -> origin/$Onto"
+        Write-Output "  REFUSED before the queue: the local branch ($(Short $preTopic.local 12), $($preTopic.localOnly) unlanded) and origin/$Branch ($(Short $preTopic.remote 12), $($preTopic.remoteOnly) unlanded) diverged - choose one with -Ref refs/heads/$Branch or -Ref refs/remotes/origin/$Branch"
+        Write-Output '  (dry run: no ticket, no slot, no gate, nothing pushed)'
+        $script:LandExit = 0; return
+      }
+      Write-LandDivergedRefusal $preTopic $Branch $Onto $repo.Name $res
+      $script:LandExit = 5; return
+    }
+    $preRef = $preTopic.ref
+    if ($preTopic.note) {
+      Write-Output "land: $($preTopic.note)"
+      if (-not $WhatIf) { Write-Journal @{ event = 'land-topic-ref'; resource = $res; branch = $Branch; chosen = $(if ("$($preTopic.ref)" -like 'refs/remotes/*') { 'remote' } else { 'local' }); kind = $preTopic.kind; local = "$($preTopic.local)"; remote = "$($preTopic.remote)"; reason = $preTopic.note; repo = $repo.Name } }
+    }
+  }
+  if ($preRef) {
+    $preEmpty = Get-LandEmptyRefusal $main $Branch $preRef
+    if ($preEmpty) {
+      if ($WhatIf) {
+        Write-Output "land -WhatIf: $Branch ($preRef) -> origin/$Onto"
+        Write-Output "  REFUSED before the queue: $preRef has nothing to land but origin/$Branch has $($preEmpty.count) unlanded commit(s) - land it with -Ref refs/remotes/origin/$Branch"
+        Write-Output '  (dry run: no ticket, no slot, no gate, nothing pushed)'
+        $script:LandExit = 0; return
+      }
+      Write-LandEmptyRefusal $preEmpty $Branch $preRef $Onto $repo.Name $res
+      $script:LandExit = 5; return
+    }
+  }
+  # B5 (2026-12-24): a caller whose PROCESS cannot run the repo's pre-push toolchain (a restricted token, os error
+  # 448 - a host mitigation, never bypassed) cannot land a topic whose push makes the hook run it: the push fails
+  # with an environment error after the whole queue wait (measured 2026-12-24: four sessions). Refuse up front with
+  # the environment code - nothing queued, nothing quarantined. AGENTQ_LAND_TOOLCHAIN_PROBE=0 skips the probe.
+  if ($preRef -and -not $WhatIf) {
+    $callerEnv = Test-LandToolchainRestricted @($main, (Get-SlotPath $repo.Name 'land'), (Get-Location).Path)
+    if ($callerEnv) {
+      $ownTc = @(Get-LandToolchainPaths $repo.Name $main $Onto $preRef)
+      if ($ownTc.Count) {
+        Write-Journal @{ event = 'land-push-env-refused'; resource = $res; branch = $Branch; exit = 12; paths = @($ownTc | Select-Object -First 5); reason = "this process cannot run the repo's pre-push toolchain ($callerEnv) and $Branch touches it"; repo = $repo.Name }
+        [Console]::Error.WriteLine("land: REFUSED (exit 12) - this process cannot run $($repo.Name)'s pre-push toolchain ($callerEnv), and $Branch touches $(@($ownTc | Select-Object -First 3) -join ', '), so its push would fail in the hook with an environment error after the whole queue wait. Nothing queued, nothing pushed, nothing quarantined. Land it from a session whose process can run the toolchain (another agent, or the coordinator); never disable the host mitigation to get past it.")
+        $script:LandExit = 12; return
+      }
+    }
+  }
   # ONE read of the repo's regenerated surfaces for BOTH filters below (the conflict list and the
   # stale-base one). Hoisted out of the precheck branch on purpose: the stale-base filter also uses it, and
   # a variable that only exists on one path is how the two copies of this rule drifted apart in the first
@@ -4768,6 +5655,8 @@ function Invoke-Land {
     $script:LandExit = 3; return
   }
   $t = New-Ticket $res $why "land $Branch -> $Onto" $main
+  # B4: this land's ticket, for the gate link (Invoke-GateRun) and the ticket-lost checkpoints.
+  $script:LandTicketId = $t.id; $script:LandTicket = $t
   $cwdN = Norm-Dir (Get-Location).Path
     $srcLease = Read-Leases $repo.Name | Where-Object { $_.role -in 'task', 'pinned' -and $cwdN.StartsWith((Norm-Dir "$(P $_ 'path')")) } | Select-Object -First 1
   if (-not $srcLease) { $srcLease = Read-Leases $repo.Name | Where-Object { (Test-LeaseOurs $_) -and $_.role -in 'task', 'pinned' } | Sort-Object { "$(P $_ 'created' '')" } | Select-Object -First 1 }
@@ -4780,7 +5669,9 @@ function Invoke-Land {
     $wb = "$(& git -C $wp rev-parse --abbrev-ref HEAD 2>$null)".Trim()
     if ($wb -and $wb -ne 'HEAD') { $reapOcc += $wb }
   }
-  try { Update-Ticket $t @{ landBranch = $Branch; landOnto = $Onto; landGate = "$Gate"; claims = $tc; leaseCreated = $(if ($srcLease) { "$(P $srcLease 'created' '')" } else { '' }) } } catch {}
+  $tkSet = @{ landBranch = $Branch; landOnto = $Onto; landGate = "$Gate"; claims = $tc; leaseCreated = $(if ($srcLease) { "$(P $srcLease 'created' '')" } else { '' }) }
+  if ($Ref) { $tkSet.landRef = "$Ref" }
+  try { Update-Ticket $t $tkSet } catch {}
   Write-Journal @{ event = 'queued'; resource = $res; ticket = $t.id; purpose = $why; repo = $repo.Name }
   $landQueuedAt = Now
   $lease = $null; $hb = $null; $hbTicket = $null; $set = @(); $peersDone = $false; $mergeLock = $null
@@ -4794,7 +5685,16 @@ function Invoke-Land {
     # WEDGED holder (gate green, no land event, heartbeat stale) so the cap-1 lock is not stuck forever
     # (2026-11-23). Cleared on BOTH the absorbed-in-a-batch return and the finally.
     $script:WaitPoll = { Invoke-LandWedgeReap $repo }.GetNewClosure()
-    try { Wait-Turn $t (Get-LandWaitMin) $null } finally { $script:WaitPoll = $null }
+    # B4 ext (b): at capacity 1 the lock is not GRANTED while another live land process still holds the `land`
+    # slot - the waiter keeps its place in the queue instead of holding land:<repo> while it waits for the slot.
+    $slotGate = $null
+    if ((Get-LandCapacity) -eq 1 -and (Get-LandSlotAdmission)) {
+      # The closure only CALLS a script function: inside a GetNewClosure() block `$script:` is the closure's own
+      # module scope, so the script-scope notes must be written by a function (Test-LandSlotAdmitGate).
+      $gateRepo = $repo.Name
+      $slotGate = { Test-LandSlotAdmitGate $gateRepo }.GetNewClosure()
+    }
+    try { Wait-Turn $t (Get-LandWaitMin) $slotGate } finally { $script:WaitPoll = $null; $script:AdmitGateWhy = $null }
     $script:WaitAbort = $null
     $landAcquiredAt = Now
       # Priority preemption checkpoint (2026-11-30): a critical waiter SIGNALS a running land (never kills
@@ -4823,12 +5723,13 @@ function Invoke-Land {
     # land then waited out New-Lease's own 10 min for a holder that was already gone instead of reclaiming
     # the slot (measured 2026-11-27: test-land-reclaim red on exactly those two checks, and the suite itself
     # took 609 s ~= that 10 min wait - before the change the lease heartbeat started only AFTER New-Lease had
-    # taken the slot over). The lease's own heartbeat resumes below, once the lease exists. At the default
-    # capacity 1 there is no mutex to wait for, so no early job is started and the path stays the old one.
-    $hbTicket = $null
-    if ((Get-LandCapacity) -gt 1) {
-      $hbTicket = Start-ThreadJob -ArgumentList (, @("$($t.file).hb")) -ScriptBlock { param($fs) while ($true) { foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; Start-Sleep -Seconds 20 } }
-    }
+    # taken the slot over). The lease's own heartbeat resumes below, once the lease exists.
+    # B4 (2026-12-24): at EVERY capacity, from the moment the lock is granted. At capacity 1 there was no beat
+    # until New-Lease returned, so a land waiting there for its slot showed STALE(16.9m) while it held the lock
+    # (2026-12-24). Both beats STOP the moment the ticket file is gone (a reap, a break): a reaped land that is
+    # parked must not keep its land lease fresh for ever - its slot then goes stale and is reclaimed.
+    $hbScript = { param($fs, $tk) while ($true) { if ($tk -and -not [IO.File]::Exists($tk)) { break }; foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; Start-Sleep -Seconds 20 } }
+    $hbTicket = Start-ThreadJob -ArgumentList @(@("$($t.file).hb"), "$($t.file)") -ScriptBlock $hbScript
     # TASK 1: only ONE land may be in its merge/push phase per repo, whatever `land:<repo>` capacity says.
     # At the default capacity 1 the ticket is already exclusive, so nothing is taken and the path is
     # byte-for-byte the old one. At capacity 2 the second land waits here (bounded) instead of racing the
@@ -4844,18 +5745,32 @@ function Invoke-Land {
       }
       Write-Journal @{ event = 'land-merge-enter'; resource = $res; branch = $Onto; ticket = $t.id; repo = $repo.Name }
     }
+    Assert-LandTicketHeld $t 'taking the land slot'
+    # B4: the land role is exempt from the per-session share (New-Lease), a dead land owner is reclaimed at once,
+    # and a ticket broken while this waits stops the wait (LeaseAbort, a plain scriptblock: it must see the
+    # script scope). The bound (Get-LandSlotWaitMin, 2 min) only covers a race the admission gate cannot see.
+    # The TICKET keeps beating through this wait ($hbTicket); the LEASE beat starts only once the lease exists.
+    $script:LeaseAbort = { Assert-LandTicketHeld $script:LandTicket 'taking the land slot' }
+    try { $lease = New-Lease $repo 'land' 'land' $why '' $PID (Get-LandSlotWaitMin) $false } finally { $script:LeaseAbort = $null }
+    $hb = Start-ThreadJob -ArgumentList @(@("$($t.file).hb", "$($lease.file).hb"), "$($t.file)") -ScriptBlock $hbScript
     if ($hbTicket) { Stop-Job $hbTicket -ErrorAction SilentlyContinue; Remove-Job $hbTicket -Force -ErrorAction SilentlyContinue; $hbTicket = $null }
-    $lease = New-Lease $repo 'land' 'land' $why '' $PID (Get-LandSlotWaitMin) $false
-    $hb = Start-ThreadJob -ArgumentList (, @("$($t.file).hb", "$($lease.file).hb")) -ScriptBlock { param($fs) while ($true) { foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; Start-Sleep -Seconds 20 } }
+    Assert-LandTicketHeld $t 'the merge'
     $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $res) | Where-Object { $_ }) -join ','
     $wt = $lease.path
     Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin') | Out-Null
     $topicRef = Resolve-LandRef $main $Branch
-    if (-not $topicRef) { throw "land: branch $Branch not found locally or on origin" }
+    if (-not $topicRef) {
+      # B3: the topic may have DIVERGED while this land waited (a push to origin/<b> from elsewhere) - say so,
+      # never "not found", and never pick a side silently.
+      $rtNow = Resolve-LandTopic $main $Branch
+      if ($rtNow.kind -eq 'diverged') { Write-LandDivergedRefusal $rtNow $Branch $Onto $repo.Name $res; $script:LandExit = 5; return }
+      throw "land: branch $Branch not found locally or on origin"
+    }
     $set = @(@{ branch = $Branch; ref = $topicRef; own = $true; session = $Session; purpose = $why; ticket = $null })
     if (Get-LandBatchOn $repo.Name) {
       $max = Get-LandBatchSize $repo.Name
       $cand = @(Get-Live $res | Where-Object { $_.id -ne $t.id -and -not (P $_ 'held' $false) -and "$(P $_ 'landOnto' '')" -eq $Onto -and "$(P $_ 'landGate' '')" -eq "$Gate" -and (P $_ 'landBranch' '') -and -not (P $_ 'batchedBy' '') } | Sort-Object { [long]$_.seq })
+      $envRestricted = $null   # B5: probed lazily, once, when the first candidate needs it
       foreach ($w in $cand) {
         if ($set.Count -ge $max) { break }
         $wb = "$($w.landBranch)"
@@ -4869,10 +5784,25 @@ function Invoke-Land {
           Write-Output "land: $wb is quarantined (pre-gate failed $(P $qq 'at'): $(P $qq 'reason')) - not absorbed into this batch"
           continue
         }
+        # B3: a waiter that named its tip explicitly (`land -Ref`) lands on its own turn with exactly that tip,
+        # and a DIVERGED topic resolves to $null here - neither is ever absorbed on a guess.
+        if ("$(P $w 'landRef' '')") { continue }
         $wr = Resolve-LandRef $main $wb
         if (-not $wr) { continue }
         & git -C $main merge-tree --write-tree --name-only --no-messages "origin/$Onto" $wr 2>$null | Out-Null
         if ($LASTEXITCODE) { continue }
+        # B5 (2026-12-24): a holder whose process cannot run the repo's pre-push toolchain (a restricted token,
+        # os error 448) does not absorb a topic whose push makes the hook run it - that push would fail with an
+        # environment error and take the batch down (WS8 2026-12-24 08:03Z). The topic lands from its own session.
+        if ($null -eq $envRestricted) { $envRestricted = "$(Test-LandToolchainRestricted @($wt, $main))" }
+        if ($envRestricted) {
+          $tcp = @(Get-LandToolchainPaths $repo.Name $main $Onto $wr -Conservative)
+          if ($tcp.Count) {
+            Write-Journal @{ event = 'land-batch-skip-env'; resource = $res; branch = $wb; ticket = $w.id; paths = @($tcp | Select-Object -First 5); reason = "this holder cannot run the repo's hook toolchain ($envRestricted) and $wb touches it; it lands from its own session"; repo = $repo.Name }
+            Write-Output "land: $wb not absorbed - its push runs the repo's hook toolchain, which this process cannot run ($envRestricted)"
+            continue
+          }
+        }
         try { Update-Ticket $w @{ batchedBy = $t.id } } catch { continue }
         $set += @{ branch = $wb; ref = $wr; own = $false; session = "$($w.session)"; purpose = "$($w.purpose)"; ticket = $w }
       }
@@ -4895,7 +5825,8 @@ function Invoke-Land {
     foreach ($tp in @($set | Where-Object { -not $_.own })) {
       $r = $acc.results[$tp.branch]
       if ($r) {
-        Write-JsonAtomic (Join-Path $bdir "$($tp.ticket.id).json") @{ exit = [int]$r.exit; sha = "$($r.sha)"; by = $Session; holder = $t.id; reason = "$(if ($r.exit) { 'failed on its own after bisection' })" }
+        $rReason = if ($r -is [System.Collections.IDictionary] -and $r.Contains('reason') -and "$($r['reason'])") { "$($r['reason'])" } elseif ($r.exit) { 'failed on its own after bisection' } else { '' }
+        Write-JsonAtomic (Join-Path $bdir "$($tp.ticket.id).json") @{ exit = [int]$r.exit; sha = "$($r.sha)"; by = $Session; holder = $t.id; reason = $rReason }
         # A batched topic that landed is reaped here: its own waiter returned early on the batch result, so
         # it never reaches its own success block - same rule, same helper (2026-11-24).
         if ($r.exit -eq 0 -and -not $r.nothing) { Reap-LandedBranch -Top $main -Target $Onto -BranchName $tp.branch -RepoName $repo.Name -Occupied $reapOcc }
@@ -4911,7 +5842,13 @@ function Invoke-Land {
     }
     $tl = Format-LandTiming $landQueuedAt $landAcquiredAt; if ($tl) { Write-Output $tl }
     $script:LandExit = [int]$own.exit
+  } catch [System.OperationCanceledException] {
+    # B4 ext (c): this land's ticket is gone (Assert-LandTicketHeld) - it stopped before its next step. The
+    # finally below hands absorbed waiters back, releases the land slot (backed up) and records the run.
+    [Console]::Error.WriteLine("$($_.Exception.Message)")
+    $script:LandExit = 3
   } finally {
+    $script:LeaseAbort = $null
     $script:WaitAbort = $null
     $script:WaitPoll = $null
     # A holder that dies mid-batch hands every absorbed waiter back to the queue.
@@ -4920,7 +5857,7 @@ function Invoke-Land {
     if ($hb) { Stop-Job $hb -ErrorAction SilentlyContinue; Remove-Job $hb -Force -ErrorAction SilentlyContinue }
     if ($lease) {
       $l = (Read-Leases $repo.Name | Where-Object { $_.slot -eq 'land' -and $_.leaseId -eq $lease.leaseId } | Select-Object -First 1)
-      if ($l) { $ref = try { Backup-Slot $l.path $repo.Name 'land' 'land finished' } catch { "backup-failed: $($_.Exception.Message)" }; Remove-LeaseRecord $l 'unlease' 'land finished' $ref }
+      if ($l) { $landBkRef = try { Backup-Slot $l.path $repo.Name 'land' 'land finished' } catch { "backup-failed: $($_.Exception.Message)" }; Remove-LeaseRecord $l 'unlease' 'land finished' $landBkRef }
     }
     # TASK 1: the per-repo merge mutex is given back LAST, after the `land` slot lease is gone. The next land
     # that wins the mutex immediately leases the single `land` slot, and there is exactly one of those per
@@ -4937,6 +5874,7 @@ function Invoke-Land {
     $pfExit = if ($null -ne $script:LandExit) { [int]$script:LandExit } else { $script:PerfNoExit }
     Complete-TicketRun $t $(if ($pfExit -eq 0) { 'done' } elseif ($pfExit -eq $script:PerfNoExit) { 'ended' } else { 'fail' }) $pfExit
     Remove-Item -LiteralPath $t.file, "$($t.file).hb" -Force -ErrorAction SilentlyContinue
+    $script:LandTicketId = $null; $script:LandTicket = $null
   }
 }
 
@@ -4979,6 +5917,11 @@ function Get-PubTreeMap([string]$top, [string]$rev) {
 # of git calls, and a clean result pays none.
 # Returns one string per offending path ("<path> (<n> line(s) ... (<branch>)"), '' when nothing is wrong.
 function Test-LandRevert([string]$wt, [string]$onto, [object[]]$picked) {
+  # B6 (2026-12-24): WHICH topic of the pick each offence belongs to (branch -> offences), for Invoke-LandSet
+  # to refuse only that member; offences no member's own commits touched go to LandRevertUnattributed. Reset
+  # first, so an early return never leaves a previous verdict behind.
+  $script:LandRevertBy = @{}
+  $script:LandRevertUnattributed = @()
   if ($env:AGENTQ_NO_LAND_REVERT_GUARD -eq '1') { return @() }
   $c = Get-Config
   if ($c -and $c.ContainsKey('landRevertGuard') -and -not [bool]$c['landRevertGuard']) { return @() }
@@ -4988,6 +5931,12 @@ function Test-LandRevert([string]$wt, [string]$onto, [object[]]$picked) {
   $tipMap = Get-PubTreeMap $wt $tip
   $resMap = Get-PubTreeMap $wt 'HEAD'
   $blobOf = { param($m, $p) if ($m.ContainsKey($p)) { ($m[$p] -split ' ')[1] } else { '' } }
+  # Attribution is by PATH: a batch compares the COMBINED result against each member's fork point, so one
+  # member's stale file is seen from every member that forked before main moved it. The offence belongs to
+  # the member(s) whose OWN commits touched that path (git log, not the net diff: a topic that added and later
+  # removed a line touched the file even if its net diff is empty).
+  $flagged = [ordered]@{}
+  $touchedBy = @{}
   foreach ($tp in $picked) {
     $ref = "$(P $tp 'ref' '')"; $branch = "$(P $tp 'branch' '')"
     if (-not $ref) { continue }
@@ -4996,6 +5945,8 @@ function Test-LandRevert([string]$wt, [string]$onto, [object[]]$picked) {
     # main's own blob at the fork point, needed only for paths main moved since the fork
     $mbMap = Get-PubTreeMap $wt $mb
     $movedSinceFork = @(& git -C $wt diff --name-only "$mb" $tip 2>$null)
+    $touched = @{}; foreach ($x in @(& git -C $wt log --no-merges --format= --name-only "$mb..$ref" 2>$null | Where-Object { $_ })) { $touched["$x"] = $true }
+    $touchedBy[$branch] = $touched
     foreach ($p in $movedSinceFork) {
       $onTip = & $blobOf $tipMap $p; $ours = & $blobOf $resMap $p; $onMb = & $blobOf $mbMap $p
       if (-not $onTip -or -not $ours -or $onTip -eq $ours) { continue }   # unchanged by the result, or gone
@@ -5005,13 +5956,18 @@ function Test-LandRevert([string]$wt, [string]$onto, [object[]]$picked) {
       $dropped = @(& git -C $wt diff --no-color --unified=0 $onTip $ours 2>$null | Where-Object { $_ -match '^-[^-]' } | ForEach-Object { $_.Substring(1) })
       if (-not $dropped.Count) { continue }
       $lost = @($tipAdds | Where-Object { $dropped -contains $_ })
-      if ($lost.Count) { $bad.Add("$p ($($lost.Count) line(s) landed on $tip after $branch forked would be removed)") }
+      if ($lost.Count) { $msg = "$p ($($lost.Count) line(s) landed on $tip after $branch forked would be removed)"; $bad.Add($msg); if (-not $flagged.Contains($p)) { $flagged[$p] = @() }; $flagged[$p] += $msg }
     }
     # a path main ADDED after the fork that the result does not have at all is the same defect, worse
     foreach ($p in $movedSinceFork) {
       $onTip = & $blobOf $tipMap $p; $ours = & $blobOf $resMap $p; $onMb = & $blobOf $mbMap $p
-      if ($onTip -and -not $ours -and -not $onMb) { $bad.Add("$p (added on $tip after $branch forked, and the result deletes it)") }
+      if ($onTip -and -not $ours -and -not $onMb) { $msg = "$p (added on $tip after $branch forked, and the result deletes it)"; $bad.Add($msg); if (-not $flagged.Contains($p)) { $flagged[$p] = @() }; $flagged[$p] += $msg }
     }
+  }
+  foreach ($p in @($flagged.Keys)) {
+    $owners = @($touchedBy.Keys | Where-Object { $touchedBy[$_].ContainsKey($p) })
+    if (-not $owners.Count) { $script:LandRevertUnattributed += @($flagged[$p]); continue }
+    foreach ($ow in $owners) { if (-not $script:LandRevertBy.ContainsKey($ow)) { $script:LandRevertBy[$ow] = @() }; $script:LandRevertBy[$ow] += @($flagged[$p]) }
   }
   @($bad | Sort-Object -Unique)
 }
@@ -5090,6 +6046,8 @@ function Invoke-Publish {
   $repo = Get-RepoInfo $RepoArg
   Assert-ExpectedRepo $repo
   if (-not $repo) { throw 'agentq publish: not in a git repo' }
+  # B1 (2026-12-24): publishing a slot's files is publishing the holder's work - only the holder may.
+  Assert-SlotWriter $repo.Top 'publish'
   if (-not $Purpose -or -not $Message) { throw 'agentq publish -Paths a,b -Message "type(scope): msg" -Purpose "why" [-Onto main] [-Base <ref>] [-Land] [-NoPush]' }
   $plist = @($Paths | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() -replace '\\', '/' } | Where-Object { $_ })
   if (-not $plist) { throw 'agentq publish: -Paths a,b,c is required' }
@@ -5285,7 +6243,9 @@ function Invoke-Publish {
 function Get-V2Status([string]$repoName) {
   $leases = @(Read-Leases $repoName)
   $rels = @(Read-Releases $repoName | Where-Object { (P $_ 'state') -in 'running', 'preempting' -or ((Now) - (ParseUtc (P $_ 'phaseAt' (Iso (Now))))).TotalHours -lt 6 })
-  [pscustomobject]@{ leases = $leases; releases = $rels }
+  # B2: read-only - `status` lists quarantines, it never lifts one (Test-SlotQuarantined is the allocator's job).
+  $quar = @(Get-SlotQuarantines $repoName)
+  [pscustomobject]@{ leases = $leases; releases = $rels; quarantine = $quar }
 }
 function Format-V2Status($v) {
   # The machine-wide task-slot cap IN FORCE is a measurement since 2026-11-23 - min(agent limit, derived
@@ -5326,6 +6286,11 @@ function Format-V2Status($v) {
     # made a tool call. Without the first column, 18 leases under one `term-<pid>` are indistinguishable rows.
     $v.leases | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, role, @{n = 'state'; e = { if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne $_.chatIdleMin -and $_.chatIdleMin -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' } } }, idleMin, @{n = 'chat'; e = { $c = "$(P $_ 'chat' '')"; if ($c) { ($c -split '-')[0] } else { '' } } }, @{n = 'chatMin'; e = { if ($null -ne $_.chatIdleMin) { $_.chatIdleMin } else { '-' } } }, branch, session, purpose, leaseId -AutoSize | Out-String -Width 230 | Write-Output
   }
+  # B2 (2026-12-24, ADR 0017): slots kept OUT of allocation because they hold a lost lease's uncommitted work.
+  if (@(P $v 'quarantine' @()).Count) {
+    Write-Output '== SLOT QUARANTINE (uncommitted work of a lease that ended under its holder - never handed to a new lease; the holder takes it back with agentq lease -Slot <slot>)'
+    @(P $v 'quarantine' @()) | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, @{n = 'since'; e = { "$(P $_ 'since' '')".Substring(0, [math]::Min(16, "$(P $_ 'since' '')".Length)) } }, @{n = 'holder'; e = { "$(P $_ 'holderSession' '')" } }, @{n = 'dirty'; e = { @(P $_ 'dirty' @()).Count } }, @{n = 'ref'; e = { "$(P $_ 'ref' '')" } }, @{n = 'cause'; e = { "$(P $_ 'cause' '')" } } -AutoSize | Out-String -Width 260 | Write-Output
+  }
 }
 function ConvertTo-V2Json($v) {
   $chatWin = [double](P (Get-Config) 'leaseChatGraceMin' 30)
@@ -5340,9 +6305,14 @@ function ConvertTo-V2Json($v) {
         # table was fine, because the table already read it through P. Read both through P here too.
         state = $(if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne (P $_ 'chatIdleMin' $null) -and (P $_ 'chatIdleMin' $null) -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' })
         idleMin = (P $_ 'idleMin' $null); chatIdleMin = (P $_ 'chatIdleMin' $null); chat = (P $_ 'chat' ''); branch = $_.branch; session = $_.session; purpose = $_.purpose
-        path = $_.path; pid = $_.pid; created = $_.created; beat = (Iso $_.beat); alive = $_.alive; stale = $_.stale } })
+        path = $_.path; pid = $_.pid; created = $_.created; beat = (Iso $_.beat); alive = $_.alive; stale = $_.stale
+        # B1 (2026-12-24): the engine's own liveness verdict, so a consumer (agentq-reclaim, the hub, a reaper) judges a
+        # holder the way agentq does - `alive` above is only the owner PID. Additive; read through P (StrictMode).
+        why = "$(P $_ 'why' '')"; holderAlive = [bool](P $_ 'holderAlive' $false); sessionIdleMin = (P $_ 'sessionIdleMin' $null) } })
     releases = @($v.releases | ForEach-Object { $_ | Select-Object * -ExcludeProperty file })
     slotBudget = (Get-TaskSlotBudget)
+    # B2: optional, so a reader written before 2026-12-24 is unaffected.
+    slotQuarantine = @(@(P $v 'quarantine' @()) | ForEach-Object { [pscustomobject]@{ repo = "$(P $_ 'repo' '')"; slot = "$(P $_ 'slot' '')"; since = "$(P $_ 'since' '')"; holderSession = "$(P $_ 'holderSession' '')"; leaseId = "$(P $_ 'leaseId' '')"; purpose = "$(P $_ 'purpose' '')"; cause = "$(P $_ 'cause' '')"; ref = "$(P $_ 'ref' '')"; dirty = @(P $_ 'dirty' @()); path = "$(P $_ 'path' '')"; unreadable = [bool](P $_ 'unreadable' $false) } })
   }
 }
 
@@ -5471,7 +6441,18 @@ function New-Ticket([string]$res, [string]$purpose, [string]$cmd, [string]$repoT
   $t = & $script:__AgentqNewTicket $res $purpose $cmd $repoTop
   try {
     $cls = Resolve-PriorityClass $res (Get-TicketBranch $repoTop) "$script:PClass"
-    Update-Ticket $t @{ pclass = $cls; preemptible = [bool]$script:Preemptible }
+    # B4 (2026-12-24): the in-lock gate of a land holder (Invoke-GateRun sets AGENTQ_GATE_CLASS for that one
+    # `agentq run`) ranks at least `high`: it runs INSIDE the cap-1 land lock, so every land of the repo waits
+    # on it, while the pre-gates ahead of it in verify:<repo> hold no lock at all (measured 2026-12-24: an
+    # in-lock gate queued 16 min behind four pre-gates). Never LOWERS a class the caller asked for.
+    if ($env:AGENTQ_GATE_CLASS) {
+      $gc = ConvertTo-PriorityClass $env:AGENTQ_GATE_CLASS
+      if ([array]::IndexOf($script:PriorityClassOrder, $gc) -gt [array]::IndexOf($script:PriorityClassOrder, $cls)) { $cls = $gc }
+    }
+    $tset = @{ pclass = $cls; preemptible = [bool]$script:Preemptible }
+    # ...and records WHICH land ticket it gates for, so the stall reaper sees the holder's gate is alive.
+    if ($env:AGENTQ_GATE_FOR) { $tset.gateFor = "$env:AGENTQ_GATE_FOR" }
+    Update-Ticket $t $tset
     # The IN-MEMORY ticket the same process then waits on must carry the class too: Wait-All hands the very
     # object New-Ticket returned to the preemptor, and a missing `pclass` there reads as `normal`.
     $t | Add-Member -NotePropertyName pclass -NotePropertyValue $cls -Force

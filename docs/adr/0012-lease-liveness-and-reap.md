@@ -1,7 +1,10 @@
 # 0012 — Lease liveness is WORK IN THE SLOT (and the reap that follows)
 
 Status: accepted (2026-11-19). Supersedes the chat-keepalive wording of ADR 0009 stage 0 for the
-staleness rule; the rest of ADR 0009 stands.
+staleness rule; the rest of ADR 0009 stands. Amended by [ADR 0017](0017-session-liveness-slot-quarantine-land-lock.md)
+(2026-12-24): a lease whose holder SESSION beats is not stale (a dead owner pid is not a dead holder), a live
+session's lease is kept past `leaseMaxIdleMin` with a notice, the inline dead-owner takeover no longer takes a
+recently active lease, and a slot whose lease ends under its holder with uncommitted work is quarantined.
 
 ## Context
 

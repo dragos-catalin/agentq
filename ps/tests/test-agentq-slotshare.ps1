@@ -350,6 +350,9 @@ try {
 
   # =============================== B4: derived share - a session at its share is REFUSED
   Clear-Leases; Reset-Journal
+  # B3's unsaved file is B3's premise only. Left behind in a slot whose lease record is gone, it is FRESH unsaved
+  # work with no lease - someone's live work, which is quarantined for it (B2, ADR 0017) - and B8 names scratch-1.
+  Remove-Item -LiteralPath (Join-Path $slot1 'unsaved.txt') -Force -ErrorAction SilentlyContinue
   # taskSlotsMachineFloor 0 -> floor+1 = 1; AGENTQ_TEST_SLOT_BUDGET '8,8' -> derived 0 -> cap 1 -> with
   # 2 competing sessions the derived share is ceil(1/2) = 1.
   Set-Cfg '{"taskSlotsPerRepo":12,"taskSlotsMachine":2,"taskSlotsMachineFloor":0,"scratchSlots":3,"scratchSlotsMax":6,"scratchMinFreeGB":0,"minFreeCommitGB":0,"leaseIdleMin":45,"leaseOwnerIdleMin":90,"leaseScratchIdleMin":15,"leaseChatGraceMin":20,"leaseMaxIdleMin":1440,"machineCap":2,"fairShare":{"enabled":true}}'

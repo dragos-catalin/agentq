@@ -31,7 +31,7 @@ function New-Fx([string]$n) {
   @{ bare = $bare; repo = $repo }
 }
 function GitAt([string]$r, [string[]]$a) { & git -C $r @a 2>&1 | Out-Null; if ($LASTEXITCODE) { throw "git $($a -join ' ') in $r failed" } }
-function Bare-Tip($f) { "$(& git -C $f.bare rev-parse main)".Trim() }
+function Bare-Tip($f) { "$(& git --git-dir $f.bare rev-parse main)".Trim() }
 
 # ---- A: MUST REFUSE - the no-op. main gets T's exact change through a DIFFERENT commit (it also prepends
 # a line), so the patch-id differs and --cherry-pick KEEPS the pick, but the cherry-pick onto main is empty.
@@ -54,7 +54,7 @@ try { $o = AQ land -Branch topic -Onto main -Purpose 'no-op topic' } finally { P
 Check 'A: refused a silent no-op (exit 11)' ($code -eq 11) "$code :: $o"
 Check 'A: says REFUSED a silent no-op' ($o -match 'REFUSED a silent no-op') $o
 Check 'A: main did NOT move' ((Bare-Tip $fa) -eq $t0a) $o
-$topicStillThere = (& git -C $fa.bare rev-parse --verify -q refs/heads/topic 2>$null)
+$topicStillThere = (& git --git-dir $fa.bare rev-parse --verify -q refs/heads/topic 2>$null)
 Check 'A: the topic branch was NOT reaped' ([bool]$topicStillThere)
 $ja = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json })
 Check 'A: journaled land-noop-refused' (@($ja | Where-Object event -eq 'land-noop-refused').Count -ge 1)

@@ -115,6 +115,13 @@ try {
   $gdir = Join-Path $env:AGENTQ_HOME 'leases\garbage'; New-Item -ItemType Directory -Force $gdir | Out-Null
   [IO.File]::WriteAllText((Join-Path $gdir 'garbage.json'), '{ this is not json')
 
+  # B1 (2026-12-24, ADR 0017): a dead owner PID whose holder SESSION made an agentq call a moment ago is a live
+  # holder (the pid is the agent host; tool calls run in fresh processes) - agentq's own verdict keeps it.
+  $deadL = Get-DeadPid; $slotL = New-SlotRepo 'keepsession' 'dirty'
+  [void](Write-Lease 'keepsession' @{ leaseId = 'll1'; repo = 'keepsession'; slot = 'keepsession'; role = 'task'; path = $slotL; branch = ''; purpose = 'dead pid, live session'; session = 'sibalive'; pid = $deadL; procStart = $null; created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @() })
+  $beatDir = Join-Path $env:AGENTQ_HOME 'sessions'; New-Item -ItemType Directory -Force $beatDir | Out-Null
+  [IO.File]::WriteAllText((Join-Path $beatDir 'sibalive.beat'), 'sibalive')
+
   # sanity: every slot's git view is as intended
   Check 'setup: dead pid is really gone' ($deadD -gt 0 -and -not (Get-Process -Id $deadD -ErrorAction SilentlyContinue)) "deadD=$deadD"
   Check 'setup: keepdirty is dirty' (@(& git -C $slotA status --porcelain).Count -gt 0)
@@ -134,6 +141,7 @@ try {
   Check 'b alive+clean+unpushed => kept (unpushed)' ($null -ne $w['keepunpushed'] -and -not $w['keepunpushed'].safe -and $w['keepunpushed'].reason -match 'unpushed') $w['keepunpushed'].reason
   Check 'f future pregateUntil => kept (pre-gate)' ($null -ne $w['keeppregate'] -and -not $w['keeppregate'].safe -and $w['keeppregate'].reason -match 'pre-gate') $w['keeppregate'].reason
   Check 'g unreadable JSON => kept and reported' ($null -ne $w['garbage'] -and -not $w['garbage'].safe -and $w['garbage'].reason -match 'unreadable') $w['garbage'].reason
+  Check "l dead pid but a live holder session => kept (agentq's own verdict)" ($null -ne $w['keepsession'] -and -not $w['keepsession'].safe -and $w['keepsession'].reason -match "alive by agentq's own verdict") $w['keepsession'].reason
 
   # ---- predicate: releasable cases --------------------------------------------------------------------
   Check 'c alive+clean+pushed+idle => would-release' ($null -ne $w['relidle'] -and $w['relidle'].safe -and $w['relidle'].verdict -eq 'would-release') $w['relidle'].reason
@@ -176,6 +184,7 @@ try {
   Check 'b still kept after apply' (Test-Path (LeasePath 'keepunpushed'))
   Check 'f still kept after apply' (Test-Path (LeasePath 'keeppregate'))
   Check 'g still kept after apply' (Test-Path (LeasePath 'garbage'))
+  Check 'l still kept after apply (a live session is never reclaimed)' (Test-Path (LeasePath 'keepsession'))
   Check 'c lease record removed' (-not (Test-Path (LeasePath 'relidle')))
   Check 'd lease record removed' (-not (Test-Path (LeasePath 'reldead')))
   Check 'e lease record removed' (-not (Test-Path (LeasePath 'relrecycled')))

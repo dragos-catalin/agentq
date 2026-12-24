@@ -210,8 +210,19 @@ $out = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Com
   git -C "$fx\repo" remote set-url origin "$fx\unreachable.git"
   $o = Run -File $Deploy -Root "$fx\repo" -NoEnvCopy -NoInstall -Target web -Command 'Write-Host DEPLOY-PAYLOAD-RAN'
   Check 'release stops before payload when origin fetch fails' ($code -ne 0 -and $o -match 'freshness cannot be verified' -and $o -notmatch 'DEPLOY-PAYLOAD-RAN') $o
+  # The LEASE side of the same outage is deliberately not fatal. 93f4f507 (2026-12-20, landing the 16-18 Dec lease
+  # fixes) replaced Update-LeaseOrigin's `throw "... Cached refs cannot be used for a fresh checkout."` (a3436582,
+  # 2026-12-05) with a warning and a `lease-fetch-failed` row marked nonFatal, giving its reason in the code: "the
+  # FATAL part was the real defect ... a failure that WARNS and continues on cached refs ... what must never happen
+  # again is a lease that cannot be taken because the network was slow" (measured 2026-12-16: six rc-124 rows in
+  # ~15 min across three repos). This check kept asserting the 12-05 refusal and was red on main from 12-20 -
+  # VERIFIED identical on the unmodified engine. It now pins the 12-20 contract (exit 0 on cached refs, the warning,
+  # the non-fatal row); nothing is weakened, and the deploy check above keeps the refusal where freshness IS the work.
   $o = Run -File $Aq lease -Repo "$fx\repo" -Slot scratch-2 -Purpose 'unavailable remote' -Json
-  Check 'fresh lease refuses an unavailable origin even with a cached origin/main' ($code -ne 0 -and $o -match 'git fetch origin failed' -and -not (Test-Path "$fx\coord\leases\repo\scratch-2.json")) $o
+  $fetchFailed = @(Get-Content "$fx\coord\journal.jsonl" -ErrorAction SilentlyContinue | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } | Where-Object { $_ -and $_.event -eq 'lease-fetch-failed' -and $_.nonFatal -eq $true })
+  $cachedLease = @($o -split "\n" | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1 | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } }) | Select-Object -First 1
+  Check 'a lease with an unavailable origin continues on the cached refs, says so, and journals it non-fatal' ($code -eq 0 -and $cachedLease -and $cachedLease.slot -eq 'scratch-2' -and $o -match 'git fetch origin failed' -and $o -match 'CACHED refs' -and $fetchFailed.Count -ge 1) $o
+  if ($cachedLease) { Run -File $Aq unlease -Repo $cachedLease.path -LeaseId $cachedLease.leaseId | Out-Null }
   git -C "$fx\repo" remote set-url origin "$fx\remote.git"
   $o = Run -File $Aq unlease -Repo $freshLease.path -LeaseId $freshLease.leaseId
   Pop-Location

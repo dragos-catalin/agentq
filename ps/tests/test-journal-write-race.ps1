@@ -24,6 +24,10 @@ $store = Join-Path ([IO.Path]::GetTempPath()) ('aq-journal-' + [guid]::NewGuid()
 New-Item -ItemType Directory -Force -Path $store | Out-Null
 $journal = Join-Path $store 'journal.jsonl'
 $env:AGENTQ_HOME = $store
+# ...and a throwaway worktree root: the runs below start in this checkout, and when that checkout is a leased slot
+# (the normal place to run the suites) the B1 slot-writer check (ADR 0017) would judge it against THIS store, where
+# nobody leases it, and refuse the run (exit 3). The slot's ownership belongs to the machine's store, not this one.
+$env:CODAI_WT_ROOT = Join-Path $store 'wt'
 $env:AGENTQ_NO_JOBOBJ = '1'
 # Both behaviours are properties of a LOCAL run (its own journal write, its own process priority). Since the
 # cloud-default placement (e95218f) an unpinned `agentq run` goes to the pool and journals only

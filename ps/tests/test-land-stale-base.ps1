@@ -31,7 +31,7 @@ function New-Fx([string]$n) {
   @{ bare = $bare; repo = $repo }
 }
 function GitAt([string]$r, [string[]]$a) { & git -C $r @a 2>&1 | Out-Null; if ($LASTEXITCODE) { throw "git $($a -join ' ') in $r failed" } }
-function Bare-Tip($f) { "$(& git -C $f.bare rev-parse main)".Trim() }
+function Bare-Tip($f) { "$(& git --git-dir $f.bare rev-parse main)".Trim() }
 
 # ---- A: MUST REFUSE. main has X with a MAIN-CHANGE line; the topic is built from an older base, merges
 # a commit already in main, and its resolution writes X back to the older content. merge-tree sees a

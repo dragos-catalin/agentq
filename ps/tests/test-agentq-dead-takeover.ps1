@@ -1,12 +1,15 @@
 # DEAD-OWNER INLINE TAKEOVER (2026-11-29). A lease whose owner pid is PROVABLY dead is reclaimed by the
 # very `agentq lease` call that needs the slot (seconds), not only by the 1-minute reaper, WITHOUT ever
-# resetting a tree that carries unsaved work. The staleness model makes a dead owner wait deadIdle
-# (leaseIdleMin 45 for a task) before `$stale`, so a fresh dead lease is NOT stale - the new
-# `elseif` branch is the ONLY thing that can reclaim it. This suite drives the three discriminating
-# cases over real files, isolated in a unique %TEMP% dir (two sessions share %TEMP%):
-#   a. dead-owner lease, CLEAN slot tree                                  -> `lease` TAKES OVER (journals it)
-#   b. dead-owner lease, slot tree HAS unsaved work, idle < leaseOwnerGoneIdleMin -> NOT taken over
-#   c. LIVE-owner lease (a real Start-Sleep child, pid + real start time)  -> NOT taken over
+# resetting a tree that carries unsaved work. This suite drives the discriminating cases over real files,
+# isolated in a unique %TEMP% dir (two sessions share %TEMP%):
+#   a0. dead-owner lease, CLEAN tree, slot touched a moment ago            -> NOT taken over (B1, 2026-12-24)
+#   a.  dead-owner lease, CLEAN tree, slot untouched past leaseIdleMin      -> `lease` TAKES OVER (journals it)
+#   b.  dead-owner lease, slot tree HAS unsaved work, idle < leaseOwnerGoneIdleMin -> NOT taken over
+#   c.  LIVE-owner lease (a real Start-Sleep child, pid + real start time)  -> NOT taken over
+# B1 (2026-12-24, ADR 0017): a dead owner PID is not a dead holder. The pid is the agent host (or a detached task's
+# shell that exits at once) and agent tool calls run in fresh processes, so a lease whose slot was just touched
+# belongs to a holder that is still working: 2026-12-24 07:11Z codai/task-10 was taken six minutes after its holder
+# touched it. (a0) pins that; (a) is the takeover once agentq itself judges the lease stale.
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
@@ -57,14 +60,27 @@ Set-Cfg '{"taskSlotsPerRepo":3,"taskSlotsMachine":5,"leaseIdleMin":45,"leaseOwne
 
 Push-Location $repo
 try {
-  # ------------------------------ (a) dead owner + CLEAN tree -> INLINE takeover
+  # ------------------------------ (a0) dead owner + CLEAN tree, touched a moment ago -> NOT taken (B1)
+  Clear-Leases
+  $env:AGENTQ_SESSION = 'owner-dead-a0'
+  $o = AQ lease -Purpose 'dead owner pid, holder still working'
+  Check 'a0: seed lease granted on task-1' ($script:code -eq 0 -and (Test-Path (LFile 'task-1'))) $o
+  $oldIdA0 = (Lease 'task-1').leaseId
+  Set-OwnerDead 'task-1'
+  $env:AGENTQ_SESSION = 'claimant-a0'
+  $o = AQ lease -Slot task-1 -Purpose 'must not take a slot its holder just touched' -NoWait
+  Check 'a0: refused (nonzero exit), the recently active holder keeps task-1' ($script:code -ne 0 -and (Lease 'task-1').leaseId -eq $oldIdA0) "exit=$($script:code) :: $o"
+  Check 'a0: no lease-dead-takeover for it' (@(Journal 'lease-dead-takeover' | Where-Object { $_.ticket -eq $oldIdA0 }).Count -eq 0) (@(Journal 'lease-dead-takeover') | ConvertTo-Json -Compress)
+
+  # ------------------------------ (a) dead owner + CLEAN tree, untouched past leaseIdleMin -> takeover
   Clear-Leases
   $env:AGENTQ_SESSION = 'owner-dead-a'
   $o = AQ lease -Purpose 'dead owner, clean tree'
   Check 'a: seed lease granted on task-1' ($script:code -eq 0 -and (Test-Path (LFile 'task-1'))) $o
   $oldIdA = (Lease 'task-1').leaseId
   Set-OwnerDead 'task-1'
-  # not aged: idle ~0, so the lease is NOT stale - only the new inline branch can reclaim it.
+  # Nobody touched the slot for 60 min (> leaseIdleMin 45): agentq itself now judges the dead holder gone.
+  [IO.File]::SetLastWriteTimeUtc("$(LFile 'task-1').hb", [DateTime]::UtcNow.AddMinutes(-60))
   $env:AGENTQ_SESSION = 'claimant-a'
   $jsonA = AQJson lease -Purpose 'take over the dead slot' -Json
   $newA = $jsonA | ConvertFrom-Json
