@@ -13,7 +13,10 @@ const read = (p: string): string => fs.readFileSync(path.join(here, "..", p), "u
 
 describe("azure node: federation and self-delete shapes", () => {
     it("asks STS for a cloud-platform access token in exchange for the managed-identity JWT", () => {
-        const b = stsExchangeBody("//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/t-x", "eyJ.a.b");
+        const b = stsExchangeBody(
+            "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/t-x",
+            "eyJ.a.b",
+        );
         expect(b.grantType).toBe("urn:ietf:params:oauth:grant-type:token-exchange");
         expect(b.subjectTokenType).toBe("urn:ietf:params:oauth:token-type:jwt");
         expect(b.requestedTokenType).toBe("urn:ietf:params:oauth:token-type:access_token");
@@ -23,7 +26,9 @@ describe("azure node: federation and self-delete shapes", () => {
     });
 
     it("requests the managed-identity token for the user-assigned identity, encoded", () => {
-        const u = new URL(imdsTokenUrl("api://8954bccd-d417-4af7-aa8d-e98d0dcc2103", "392c0363-db55-435c-9988-cbb45666d263"));
+        const u = new URL(
+            imdsTokenUrl("api://8954bccd-d417-4af7-aa8d-e98d0dcc2103", "392c0363-db55-435c-9988-cbb45666d263"),
+        );
         expect(u.host).toBe("169.254.169.254");
         expect(u.searchParams.get("resource")).toBe("api://8954bccd-d417-4af7-aa8d-e98d0dcc2103");
         expect(u.searchParams.get("client_id")).toBe("392c0363-db55-435c-9988-cbb45666d263");
