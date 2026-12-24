@@ -476,6 +476,11 @@ $suites = [ordered]@{
   'breakable liveness' = @('-File', (Join-Path $PSScriptRoot 'test-breakable-liveness.ps1'))
   'build orphan lock' = @('-File', (Join-Path $PSScriptRoot 'test-build-orphan-lock.ps1'))
   'cloud queue report' = @('-File', (Join-Path $PSScriptRoot 'test-cloud-queue-report.ps1'))
+  # 2026-12-24: the ephemeral Azure pool - the estate's pure helpers (the node's cloud-init round trip, cells
+  # within quota, the dedicated-subscription gate, the sweep) and the client's Azure node state (never woken,
+  # healed or suspended). Registered here, in install.ps1, in gateSuites.agentq and in the suite-input map.
+  'azure estate'    = @('-File', (Join-Path $PSScriptRoot 'test-azure-estate.ps1'))
+  'cloud azure'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-cloud-azure.ps1'))
   # 2026-12-19: the AXIOM daemon keeper exited 0 in silence while the gate was dead for days, and it
   # killed whatever process reused a dead daemon's pid. The suite runs the real script in a sandbox.
   'axiom ensure'    = @('-File', (Join-Path $PSScriptRoot 'test-axiom-daemon-ensure.ps1'))

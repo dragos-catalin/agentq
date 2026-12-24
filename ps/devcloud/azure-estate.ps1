@@ -28,13 +28,14 @@
     new-subscription -Name n create a subscription on the KDWN invoice section and enroll it
     delete-node -Name ws     delete the node group dc-<ws> (idempotent, as the app; the autoscaler's janitor)
     sweep                    delete dc-* groups nobody accounts for (unregistered > 30 min, or past max-hours + 2 h)
+    tick                     discover + sweep, one at a time: what devcloud-autoscale.ps1 -All runs every 15 min
     status                   identities, linked tenants, enrolled subscriptions
 
   Everything is read-only unless -Apply is given.
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Position = 0)][ValidateSet('identity', 'login', 'link-tenant', 'enroll', 'survey', 'discover', 'new-subscription', 'delete-node', 'sweep', 'status')][string]$Verb = 'status',
+  [Parameter(Position = 0)][ValidateSet('identity', 'login', 'link-tenant', 'enroll', 'survey', 'discover', 'new-subscription', 'delete-node', 'sweep', 'tick', 'status')][string]$Verb = 'status',
   [string]$Tenant,
   [string]$Subscription,
   [string]$Name,
@@ -288,15 +289,19 @@ function Get-PublicIpFree($netUsages) {
 }
 # Live cells of one subscription, every region in parallel (read-only, as the app).
 function Get-SubscriptionCells([string]$subId) {
-  $cli = $AppCli; $q = "[?contains('$((@($pol.sizes)) -join ',')', name)]"
+  $cli = $AppCli; $q = "[?contains('$((@($pol.sizes)) -join ',')', name)]"; $azPy = Get-AzPython
   $raw = @($pol.regions) | ForEach-Object -ThrottleLimit 6 -Parallel {
     $env:AZURE_CONFIG_DIR = $using:cli
+    $py = $using:azPy
+    if ($py) { $env:AZ_INSTALLER = 'MSI' }
+    # The same direct-python call as Invoke-Az (az.cmd re-parses arguments through cmd).
+    $az = { param([string[]]$x) if ($py) { & $py -IBm azure.cli @x 2>$null } else { & az @x 2>$null } }
     $r = $_
     [pscustomobject]@{
       region = $r
-      usage  = (@(& az vm list-usage --location $r --subscription $using:subId --only-show-errors -o json 2>$null) -join "`n")
-      net    = (@(& az network list-usages --location $r --subscription $using:subId --only-show-errors -o json 2>$null) -join "`n")
-      skus   = (@(& az vm list-skus --location $r --resource-type virtualMachines --subscription $using:subId --query $using:q --only-show-errors -o json 2>$null) -join "`n")
+      usage  = (@(& $az @('vm', 'list-usage', '--location', $r, '--subscription', $using:subId, '--only-show-errors', '-o', 'json')) -join "`n")
+      net    = (@(& $az @('network', 'list-usages', '--location', $r, '--subscription', $using:subId, '--only-show-errors', '-o', 'json')) -join "`n")
+      skus   = (@(& $az @('vm', 'list-skus', '--location', $r, '--resource-type', 'virtualMachines', '--subscription', $using:subId, '--query', $using:q, '--only-show-errors', '-o', 'json')) -join "`n")
     }
   }
   $cells = @()
@@ -323,7 +328,7 @@ function Wait-ProviderRegistered([string]$subId, [string[]]$namespaces) {
   }
   $false
 }
-function Invoke-Enroll([string]$subId) {
+function Invoke-Enroll([string]$subId, [string]$tenantHint = '') {
   $res = [ordered]@{ subscription = $subId; ok = $false; why = '' }
   if (@($pol.exclude) -contains $subId) { $res.why = 'on the exclusion list (production)'; Warn "enroll: $subId $($res.why) - refused"; return $res }
   $appId = "$($pol.appId)"
@@ -331,7 +336,9 @@ function Invoke-Enroll([string]$subId) {
   if (-not $script:State) { $script:State = Read-EstateState }
   # 0. OWNER grants, when the owner's own az login sees the subscription (it does for every subscription made
   #    in the home tenant by hand); a subscription the app created itself already has the app as Owner.
-  $tenantId = $Tenant
+  # The tenant discover found the subscription in wins: a subscription lent from ANOTHER account is invisible to
+  # the owner's az login below, and enrolling it against the home tenant would sign the app in to the wrong one.
+  $tenantId = $(if ($tenantHint) { $tenantHint } else { $Tenant })
   $own = Invoke-Az @('account', 'show', '--subscription', $subId, '--query', '{id:id,name:name,state:state,tenantId:tenantId}')
   if ($own.ok -and $own.obj) {
     $tenantId = $own.obj.tenantId
@@ -370,6 +377,12 @@ function Invoke-Enroll([string]$subId) {
   if (-not $Apply) { Say '  dedicated: yes; would register providers, create rg-devcloud-core + id-devcloud-runner, federate it, survey cells (-Apply)'; $res.ok = $true; $res.why = 'dry run'; return $res }
   # 2. providers, tag, core group (locked), the node identity
   if (-not (Wait-ProviderRegistered $subId @('Microsoft.Compute', 'Microsoft.Network', 'Microsoft.ManagedIdentity', 'Microsoft.DevTestLab'))) { Warn '  providers still registering - nodes will wait for them' }
+  # devcloud@ (the estate's human account, for the portal) is Owner of every home-tenant subscription. Step 0 can
+  # only do that when the owner's own login sees the subscription; one the app created itself it does not.
+  if ($tenantId -eq $pol.homeTenant -and "$($pol.userObjectId)") {
+    $ug = Invoke-Az @('role', 'assignment', 'create', '--assignee-object-id', "$($pol.userObjectId)", '--assignee-principal-type', 'User', '--role', 'Owner', '--scope', "/subscriptions/$subId") $AppCli
+    if (-not $ug.ok -and $ug.text -notmatch 'RoleAssignmentExists|already exists') { Warn "  Owner for $($pol.user) not granted (the estate works without it): $(($ug.text -split "`n")[0])" }
+  }
   $null = Invoke-Az @('tag', 'update', '--resource-id', "/subscriptions/$subId", '--operation', 'Merge', '--tags', 'devcloud=ephemeral') $AppCli
   $g = Invoke-Az @('group', 'create', '--name', 'rg-devcloud-core', '--location', $pol.coreRegion, '--subscription', $subId, '--tags', 'devcloud-managed=true') $AppCli
   if (-not $g.ok) { $res.why = "core group: $(($g.text -split "`n")[0])"; Warn "  $($res.why)"; return $res }
@@ -420,7 +433,7 @@ function Invoke-Discover {
         continue
       }
       if (-not $known) {
-        $r = Invoke-Enroll $s.id
+        $r = Invoke-Enroll $s.id $t
         if ($r.ok -and $Apply) { $out.enrolled += $s.id } elseif (-not $r.ok) { $out.errors += "$($s.id): $($r.why)" }
         continue
       }
@@ -466,6 +479,36 @@ function Invoke-NewSubscription([string]$name) {
   $e = Invoke-Enroll $subId
   $res.ok = [bool]$e.ok; $res.why = "$($e.why)"
   $res
+}
+
+# --- sweep: delete node groups nobody accounts for (Get-SweepReason decides; the janitor's backstop) --------
+# Returns the number of groups found to delete, or $null when the registry could not be read (then nothing is
+# deleted: an unreadable config must never read as "nothing is registered").
+function Invoke-Sweep {
+  $st = Read-EstateState
+  $reg = @{}
+  try { $co = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json; if ($co.PSObject.Properties['cloudRegistry'] -and $co.cloudRegistry) { foreach ($p in $co.cloudRegistry.PSObject.Properties) { $reg[$p.Name] = $p.Value } } }
+  catch { Warn "sweep: config unreadable ($($_.Exception.Message)) - nothing deleted"; return $null }
+  $now = [DateTime]::UtcNow; $n = 0
+  foreach ($s in @($st.subscriptions.Keys)) {
+    $e = $st.subscriptions[$s]
+    if ("$($e.state)" -ne 'Enabled') { continue }
+    $c = Connect-App "$($e.tenant)"
+    if (-not $c.ok) { Warn "sweep: sign-in to $($e.tenant) failed: $($c.why)"; continue }
+    $gl = Invoke-Az @('group', 'list', '--subscription', $s, '--query', "[?starts_with(name, 'dc-')].{name:name,tags:tags,state:properties.provisioningState}") $AppCli
+    if (-not $gl.ok) { Warn "sweep: $s unreadable: $(($gl.text -split "`n")[0])"; continue }
+    foreach ($g in @($gl.obj)) {
+      if (-not $g -or "$($g.state)" -eq 'Deleting') { continue }
+      $why = Get-SweepReason "$($g.name)" $g.tags $reg $s $now
+      if (-not $why) { continue }
+      $n++
+      if (-not $Apply) { Say "would delete $($g.name) in $s - $why"; continue }
+      $d = Invoke-Az @('group', 'delete', '--name', $g.name, '--subscription', $s, '--yes', '--no-wait') $AppCli
+      if ($d.ok) { Say "deleting $($g.name) in $s - $why" } else { Warn "sweep: delete $($g.name) failed: $(($d.text -split "`n")[0])" }
+    }
+  }
+  Say "sweep: $n group(s) $(if ($Apply) { 'deleted' } else { 'to delete (dry run)' })"
+  $n
 }
 
 switch ($Verb) {
@@ -516,30 +559,21 @@ switch ($Verb) {
     }
     if (-not $found) { Say "delete-node: $rg exists in no reachable subscription (already gone)" }
   }
-  'sweep' {
-    $st = Read-EstateState
-    $reg = @{}
-    try { $co = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json; if ($co.PSObject.Properties['cloudRegistry'] -and $co.cloudRegistry) { foreach ($p in $co.cloudRegistry.PSObject.Properties) { $reg[$p.Name] = $p.Value } } }
-    catch { Warn "sweep: config unreadable ($($_.Exception.Message)) - nothing deleted"; exit 1 }
-    $now = [DateTime]::UtcNow; $n = 0
-    foreach ($s in @($st.subscriptions.Keys)) {
-      $e = $st.subscriptions[$s]
-      if ("$($e.state)" -ne 'Enabled') { continue }
-      $c = Connect-App "$($e.tenant)"
-      if (-not $c.ok) { Warn "sweep: sign-in to $($e.tenant) failed: $($c.why)"; continue }
-      $gl = Invoke-Az @('group', 'list', '--subscription', $s, '--query', "[?starts_with(name, 'dc-')].{name:name,tags:tags,state:properties.provisioningState}") $AppCli
-      if (-not $gl.ok) { Warn "sweep: $s unreadable: $(($gl.text -split "`n")[0])"; continue }
-      foreach ($g in @($gl.obj)) {
-        if (-not $g -or "$($g.state)" -eq 'Deleting') { continue }
-        $why = Get-SweepReason "$($g.name)" $g.tags $reg $s $now
-        if (-not $why) { continue }
-        $n++
-        if (-not $Apply) { Say "would delete $($g.name) in $s - $why"; continue }
-        $d = Invoke-Az @('group', 'delete', '--name', $g.name, '--subscription', $s, '--yes', '--no-wait') $AppCli
-        if ($d.ok) { Say "deleting $($g.name) in $s - $why" } else { Warn "sweep: delete $($g.name) failed: $(($d.text -split "`n")[0])" }
-      }
-    }
-    Say "sweep: $n group(s) $(if ($Apply) { 'deleted' } else { 'to delete (dry run)' })"
+  'sweep' { if ($null -eq (Invoke-Sweep)) { exit 1 } }
+  'tick' {
+    # The unattended pass devcloud-autoscale.ps1 -All runs every azureEstateTickMin: discover (a subscription
+    # created for or lent to the app is enrolled - its core group, identity and federation are created - and a
+    # Disabled/read-only/unreachable one stops being placed on), then sweep (node groups nobody accounts for).
+    # One at a time: a pass that overruns the next tick is not doubled.
+    $lk = "$StatePath.tick.lock"
+    New-Item -ItemType Directory -Force (Split-Path $lk) | Out-Null
+    $fs = $null
+    try { $fs = [IO.File]::Open($lk, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) } catch { Say 'tick: another tick is running - nothing to do'; exit 0 }
+    try {
+      Say "tick $([DateTime]::UtcNow.ToString('o'))$(if (-not $Apply) { ' (dry run)' })"
+      $null = Invoke-Discover
+      if ($null -eq (Invoke-Sweep)) { exit 1 }
+    } finally { $fs.Dispose() }
   }
   'identity' { $r = Invoke-Identity; if ($Json) { $r | ConvertTo-Json -Depth 6 } }
   'login' {

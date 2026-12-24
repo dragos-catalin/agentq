@@ -202,6 +202,7 @@ Check 'an Azure member reads its state from Get-AzureMemberState, not gcloud' ($
 Check 'the janitor deletes dead Azure members (group + registry)' ($txt.Contains('kind = ''delete-azure-member''') -and $txt.Contains('$r = Remove-AzureMember $a.node; if ($r.ok) { $applied += $a; $null = Remove-ConfigMember $a.node'))
 Check 'an Azure spawn goes through az-provision and registers its provider' ($txt.Contains('''az-provision.ps1''') -and $txt.Contains('Add-ConfigMember $stem $a.node $spawned.zone $spawned.project $extra'))
 Check '-All never skips a group holding an Azure member (its janitor must run)' ($txt.Contains('-and -not @($members | Where-Object { "$($registry[$_][''provider''])" -eq ''azure'' }).Count'))
+Check 'the Azure estate tick runs from the janitor pass only, bounded, and honours the freeze' ($txt.Contains('if ($All -and $Apply -and -not $Demand) {') -and $txt.Contains('''tick'', ''-Apply''') -and $txt.Contains('$ep.WaitForExit(600000)') -and $txt.Contains('$estOn = -not ($auto -and $auto.PSObject.Properties[''enabled''] -and -not [bool]$auto.enabled)'))
 Check 'the janitor deletes through Get-JanitorDeletes (no shared, never-decremented parked test)' ($txt.Contains('Get-JanitorDeletes $rows $stem $reserveN') -and -not $txt.Contains('$keep = $parkedCount - 1 -ge $reserveN'))
 # the consumer side: agentq-cloud.ps1 launches this tool DETACHED on every submit; agentq.ps1 reads
 # the loadmap for placement. Both are the wiring this suite can check without running the fleet.

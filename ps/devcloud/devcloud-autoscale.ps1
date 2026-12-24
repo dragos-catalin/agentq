@@ -46,6 +46,15 @@ POLICY (config `cloudAutoscale`, all optional; defaults = the 2026-12-17 owner d
                      A cell is skipped when it already hosts a devcloud node (one 32-vCPU node per family
                      per region under the clamp) or its region lacks the CPU family, INSTANCES or
                      DISKS_TOTAL_GB for boot disk + suspended RAM. Absent: legacy burstZones (stem project).
+                     { "provider": "azure", subscription?, region?, spot?, stems? } = an EPHEMERAL Azure
+                     node (az-provision.ps1 picks the enrolled subscription x region with a free slot, live
+                     quota re-checked, never raised; 8 vCPU per cell). It is never parked, resumed or reset:
+                     its state is its heartbeat (PROVISIONING while it boots), it deletes its own group when
+                     idle, and the janitor deletes + deregisters one that deleted itself or went silent.
+                     `stems` (any target) = the groups it may serve, e.g. Azure for the small lanes only.
+  azureBootMin       25 (an Azure node that has not beaten this long after its creation never booted: STALE)
+  azureEstateTickMin 15 (the -All janitor runs `azure-estate.ps1 tick -Apply` at most this often: enroll new or
+                     lent subscriptions, stop placing on Disabled ones, sweep orphan node groups; 0 = off)
   cloneSource        'codai' (the workspace read for the shape when no group member VM exists)
   maxSpawnsPerDay    4 (per group, a hard ceiling; 23 nodes were created in 30 h on 2026-12-21..22)
   staleQueueMin      120 (queue entries older than this are not demand: their client has given up)
@@ -60,7 +69,7 @@ STATE  ~/.codai/coord/autoscale/<stem>.json  — per-group document (hub /ops/ag
          group { stem, updatedAt, queueDepth, running, busy, want, nodes[ {name,state,busy,freeGB,
                  idleSec,heartbeatAgeSec,depth,role} ], plan, lastAction, counters, reserve, maxNodes }
 JOURNAL  autoscale {stem, depth, running, busy, want, actions, applied, why}; node-created {stem, node,
-         role}; node-deleted {stem, node, reason}; node-resumed {stem, node}; disk-low {node, freeGB}.
+         role, provider}; node-deleted {stem, node, reason, provider?}; node-resumed {stem, node}; disk-low {node, freeGB}.
 EXIT     0 clean, 2 usage, 3 some action failed (each named). -Json prints the group documents.
 #>
 param(
@@ -829,5 +838,27 @@ foreach ($stem in $stems) {
   }
 }
 if ($Apply -or $Demand) { Write-LoadMap $loadmap ([DateTime]::UtcNow.ToString('o')) }
+# The Azure estate's unattended pass (2026-12-24), from the janitor (-All -Apply) only: at most every
+# cloudAutoscale.azureEstateTickMin (default 15; 0 = off) it runs `azure-estate.ps1 tick -Apply` - discover
+# enrolls a subscription created for or lent to the app (its resources are created with no human step) and stops
+# placing on one that turned Disabled/read-only, then sweep deletes node groups nobody accounts for. Bounded
+# (10 min) and after every group's decisions, so it never delays a scale-up; a frozen autoscaler skips it too.
+if ($All -and $Apply -and -not $Demand) {
+  $estTool = Join-Path $PSScriptRoot 'azure-estate.ps1'
+  $estOn = -not ($auto -and $auto.PSObject.Properties['enabled'] -and -not [bool]$auto.enabled)
+  $estMin = 15
+  if ($auto -and $auto.PSObject.Properties['azureEstateTickMin'] -and $null -ne $auto.azureEstateTickMin) { $estMin = [int]$auto.azureEstateTickMin }
+  if ($estOn -and $estMin -gt 0 -and (Test-Path -LiteralPath $estTool) -and (Test-Path -LiteralPath (Join-Path $Root 'azure\estate.json'))) {
+    $mapDir = Join-Path $StateDir '_map'
+    $stamp = Join-Path $mapDir 'azure-estate.stamp'
+    if (-not (Test-Path -LiteralPath $stamp) -or ([DateTime]::UtcNow - (Get-Item -LiteralPath $stamp).LastWriteTimeUtc).TotalMinutes -ge $estMin) {
+      if (-not (Test-Path -LiteralPath $mapDir)) { New-Item -ItemType Directory -Force $mapDir | Out-Null }
+      [IO.File]::WriteAllText($stamp, [DateTime]::UtcNow.ToString('o'))
+      $ep = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', "`"$estTool`"", 'tick', '-Apply', '-ConfigPath', "`"$ConfigPath`"") -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $mapDir 'azure-estate.log') -RedirectStandardError (Join-Path $mapDir 'azure-estate.err')
+      if (-not $ep.WaitForExit(600000)) { try { $ep.Kill($true) } catch {}; Warn 'autoscale: azure estate tick killed after 10 min' }
+      elseif ($ep.ExitCode -ne 0) { Warn "autoscale: azure estate tick exit $($ep.ExitCode) (see $mapDir\azure-estate.err)" }
+    }
+  }
+}
 if ($Json) { [Console]::Out.WriteLine(($docs | ConvertTo-Json -Depth 8)) }
 exit $script:Fail

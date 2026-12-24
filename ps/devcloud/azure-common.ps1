@@ -29,6 +29,9 @@ function Get-EstatePolicy([string]$path) {
     # The automation identity (an app id is a public identifier, not a secret). Known here so an unattended
     # run signs in without asking the directory first.
     appId       = '8954bccd-d417-4af7-aa8d-e98d0dcc2103'
+    # devcloud@'s object id: the app grants it Owner on every home-tenant subscription it enrolls (ARM only - the
+    # app has no Graph permission to look the user up).
+    userObjectId = 'd8a6ed5b-0004-4f13-9d5a-6326e74a9a95'
     # Node defaults (az-provision.ps1). The bucket/turbo/versions mirror the GCE lanes' metadata.
     bucket      = 'dragos-devcloud-devcloud-jobs'
     turboApi    = 'https://turbo-cache-oouyuce4fq-lm.a.run.app'
@@ -63,15 +66,29 @@ $AppCli = Join-Path $AzHome 'cli-app'
 function Say([string]$s) { if (-not $Json) { [Console]::Out.WriteLine($s) } }
 function Warn([string]$s) { [Console]::Error.WriteLine($s) }
 
+# az.cmd runs `python -IBm azure.cli %*` INSIDE an `IF EXIST (...)` block, so cmd re-parses every argument
+# and an unquoted `)` closes that block: a `--query` value without a space (PowerShell then passes it
+# unquoted, e.g. `length(@)`) died with "... was unexpected at this time" (measured 2026-12-24). The CLI's own
+# python is called directly when it is there, so arguments reach argv unchanged; az.cmd stays the fallback.
+$script:AzPython = $null
+function Get-AzPython {
+  if ($null -ne $script:AzPython) { return $script:AzPython }
+  $script:AzPython = ''
+  $c = Get-Command az.cmd -ErrorAction SilentlyContinue
+  if ($c) { $py = Join-Path (Split-Path $c.Source) '..\python.exe'; if (Test-Path -LiteralPath $py) { $script:AzPython = (Resolve-Path -LiteralPath $py).Path } }
+  $script:AzPython
+}
 # Run az, return parsed JSON (or $null), never throw on a non-zero exit: callers decide. Output is kept
 # off the console because some calls return secrets (a password profile, a certificate path).
 function Invoke-Az([string[]]$a, [string]$configDir = '') {
-  $old = $env:AZURE_CONFIG_DIR
+  $old = $env:AZURE_CONFIG_DIR; $oldInstaller = $env:AZ_INSTALLER
   try {
     if ($configDir) { $env:AZURE_CONFIG_DIR = $configDir }
-    $out = & az @a --only-show-errors -o json 2>&1
+    $py = Get-AzPython
+    if ($py) { $env:AZ_INSTALLER = 'MSI'; $out = & $py -IBm azure.cli @a --only-show-errors -o json 2>&1 }
+    else { $out = & az @a --only-show-errors -o json 2>&1 }
     $code = $LASTEXITCODE
-  } finally { if ($configDir) { $env:AZURE_CONFIG_DIR = $old } }
+  } finally { if ($configDir) { $env:AZURE_CONFIG_DIR = $old }; $env:AZ_INSTALLER = $oldInstaller }
   $text = (@($out | ForEach-Object { "$_" }) -join "`n").Trim()
   $obj = $null
   if ($code -eq 0 -and $text) { try { $obj = $text | ConvertFrom-Json } catch { $obj = $null } }
