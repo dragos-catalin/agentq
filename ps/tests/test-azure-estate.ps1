@@ -120,6 +120,14 @@ Check 'sweep: a GCE name is not an Azure registration' ([bool](Get-SweepReason '
 Check 'sweep: only dc-* groups are ever considered' ($null -eq (Get-SweepReason 'rg-devcloud-core' (Tags 9999) $reg 'sub-a' $now))
 Check 'sweep: no tags at all = unregistered orphan goes, registered stays' ([bool](Get-SweepReason 'dc-ghost' $null $reg 'sub-a' $now) -and $null -eq (Get-SweepReason 'dc-agentq-lx-b1' $null $reg 'sub-a' $now))
 
+# --- wiring the pure extract cannot see ---
+$estTxt = Get-Content -LiteralPath $estate -Raw
+$comTxt = Get-Content -LiteralPath $common -Raw
+Check 'discover enrolls a subscription in the tenant it was found in (a lent one is invisible to the owner)' ($estTxt.Contains('$r = Invoke-Enroll $s.id $t') -and $estTxt.Contains('$tenantId = $(if ($tenantHint) { $tenantHint } else { $Tenant })'))
+Check 'tick = discover + sweep under one lock, and it is a verb' ($estTxt.Contains("'tick' {") -and $estTxt -match "ValidateSet\([^)]*'tick'" -and $estTxt.Contains('$null = Invoke-Discover') -and $estTxt.Contains('[IO.FileShare]::None'))
+Check 'sweep deletes nothing when the registry is unreadable' ($estTxt.Contains('nothing deleted"; return $null'))
+Check 'az runs through the CLI''s python, never re-parsed by cmd (az.cmd closed its IF block on a bare ")")' ($comTxt.Contains('& $py -IBm azure.cli @a') -and $estTxt.Contains('& $py -IBm azure.cli @x'))
+
 # --- mutation: the assertions must be able to FAIL ---
 $sweepTxt = @($texts | Where-Object { $_ -match '^function Get-SweepReason' })[0]
 $m1 = $sweepTxt.Replace('($maxH + 2)', '($maxH + 200)')

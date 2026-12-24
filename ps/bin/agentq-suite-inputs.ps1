@@ -186,6 +186,13 @@ $script:AqSuiteInputMap = [ordered]@{
         'build orphan lock'       = @('ps/hooks/run-build.ps1', 'ps/bin/**', 'ps/tests/test-build-orphan-lock.ps1')
         'cloud queue report'      = @('ps/bin/cloud-queue-report.ps1', 'ps/tests/test-cloud-queue-report.ps1')
         'axiom ensure'            = @('ps/hooks/resident/axiom-daemon-ensure.ps1', 'ps/tests/test-axiom-daemon-ensure.ps1')
+        # 2026-12-24: the cloud lanes + the ephemeral Azure pool. Derived like the block above: each suite's own
+        # file plus every ps/(bin|devcloud)/*.ps1 it names (the autoscale suite also reads the client and the
+        # engine for its wiring checks; the estate suite extracts from the three Azure tools).
+        'cloud autoscale'         = @('ps/devcloud/devcloud-autoscale.ps1', 'ps/bin/agentq-cloud.ps1', 'ps/bin/agentq.ps1', 'ps/tests/test-devcloud-autoscale.ps1')
+        'cloud status'            = @('ps/bin/agentq-cloud.ps1', 'ps/tests/test-agentq-cloud-status.ps1')
+        'cloud azure'             = @('ps/bin/agentq-cloud.ps1', 'ps/tests/test-agentq-cloud-azure.ps1')
+        'azure estate'            = @('ps/devcloud/azure-estate.ps1', 'ps/devcloud/az-provision.ps1', 'ps/devcloud/azure-common.ps1', 'ps/tests/test-azure-estate.ps1')
 }
 
 # --- inputs whose change invalidates the whole map -------------------------------------------------

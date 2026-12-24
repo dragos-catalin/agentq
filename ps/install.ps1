@@ -117,6 +117,10 @@ $map = [ordered]@{
     # deployed it - the installed copy was dated 2026-12-17 and no install refreshed it, so a landed fix
     # would not have reached the tree that actually runs. It travels with its ticket-gate suite.
     'devcloud\dev-vm-provision.ps1' = 'bin\dev-vm-provision.ps1'; 'tests\test-dev-vm-provision-ticket.ps1' = 'bin\test-dev-vm-provision-ticket.ps1'
+    # 2026-12-24: the ephemeral Azure pool. The autoscaler calls <bin>\az-provision.ps1 and <bin>\azure-estate.ps1
+    # ($PSScriptRoot), and both dot-source <bin>\azure-common.ps1, so the three travel together with their suites.
+    'devcloud\azure-estate.ps1' = 'bin\azure-estate.ps1'; 'devcloud\azure-common.ps1' = 'bin\azure-common.ps1'; 'devcloud\az-provision.ps1' = 'bin\az-provision.ps1'
+    'tests\test-azure-estate.ps1' = 'bin\test-azure-estate.ps1'; 'tests\test-agentq-cloud-azure.ps1' = 'bin\test-agentq-cloud-azure.ps1'
   # 2026-11-25: the verb/-All/hint suite was missing here AND in run-all.ps1, so the install gate could not
   # run it even though the installed tree is where the hint must work. Paired with the run-all.ps1 entries
   # in this same slice - 'install wiring' pins the two.
