@@ -345,8 +345,25 @@ $suites = [ordered]@{
   #  - slot takeover chat: a take-over is announced per CHAT, not per session, so a sibling chat of the
   #    same session can no longer reset a slot over another chat's unsaved work in silence.
   'takeover chat'   = @('-File', (Join-Path $PSScriptRoot 'test-slot-takeover-chat.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
-  #  - lease fresh work: an unleased task slot with fresh unsaved work is handed out last.
+  #  - lease fresh work: an unleased task slot with fresh unsaved work is never handed out (B2: quarantined).
   'lease fresh work' = @('-File', (Join-Path $PSScriptRoot 'test-lease-fresh-work.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
+  # 2026-12-24 (ADR 0017, the agentq reliability fixes B1-B6): each suite is red on the engine before its fix.
+  #  - lease session liveness (B1): a dead owner PID is not a dead holder - a lease follows its holder SESSION.
+  #  - slot quarantine (B2): a dirty slot whose lease ended under its holder is never handed to a new lease.
+  #  - land topic ref (B3): land resolves local vs origin/<topic> by ancestry, refuses a divergence (exit 5) and an
+  #    empty land of a published topic.
+  #  - land share lock (B4): the land slot is exempt from the share, the lock is not taken while a live land holds
+  #    the slot, and the slot wait inside the lock is bounded and heart-beaten.
+  #  - land holder reap (B4 extension, B4c): a holder whose gate or push is running is never reaped as STALLED or
+  #    FUTILE, and a reaped holder stops before the push.
+  #  - land batch faults (B5, B6): an environment push failure is exit 12 (never a conflict), a restricted holder
+  #    absorbs no toolchain topic, and a stale-base member alone is refused while the batch lands.
+  'lease session liveness' = @('-File', (Join-Path $PSScriptRoot 'test-lease-session-liveness.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'slot quarantine' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-slot-quarantine.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land topic ref'  = @('-File', (Join-Path $PSScriptRoot 'test-land-topic-ref.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land share lock' = @('-File', (Join-Path $PSScriptRoot 'test-land-share-lock.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land holder reap' = @('-File', (Join-Path $PSScriptRoot 'test-land-holder-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land batch faults' = @('-File', (Join-Path $PSScriptRoot 'test-land-batch-faults.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   #  - args comma: `pwsh -File agentq.ps1 -Repo a,b` binds ONE comma-containing string, so a filter built
   #    from it matches nothing and reads as "no such work"; the single-value parameters now refuse it.
   'args comma'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-args-comma.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
@@ -761,7 +778,9 @@ $hashAtStart = Get-SourceHash
 # own AGENTQ_HOME+CODAI_WT_ROOT (temp), so serialising it did not help; running it POOLED (its historical
 # mode, where it was green) avoids the barrier hang. If it goes red under load it fails FAST instead of
 # stalling the whole gate, which is the property a land gate needs.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout')
+# `land share lock` and `land holder reap` joined 2026-12-24 (ADR 0017): they measure a land's heartbeat, its bounded
+# slot wait and a reaper's verdict on real processes in seconds, so a churning pool reads as a stalled holder.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land share lock', 'land holder reap')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
