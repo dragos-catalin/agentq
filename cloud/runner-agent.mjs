@@ -23,12 +23,29 @@ import { isAbandonedSpec, isCancelledJob } from "./spec-marker.mjs";
 
 const MD = "http://metadata.google.internal/computeMetadata/v1";
 const isWin = process.platform === "win32";
+// Azure nodes (2026-12-24, azure-estate.ps1 / az-provision.ps1): no GCE metadata server. cloud-init writes one
+// file per attribute into ATTR_DIR (the same keys the GCE metadata carries), and the provider is the file
+// `devcloud-provider` there. Ephemeral by design: such a node DELETES its own resource group when idle.
+const ATTR_DIR = process.env.DEVCLOUD_ATTR_DIR || "/etc/devcloud/attrs";
+const IMDS = "http://169.254.169.254/metadata";
+function fileAttr(k) {
+    try {
+        return fs.readFileSync(path.join(ATTR_DIR, k), "utf8").trim();
+    } catch {
+        return null;
+    }
+}
+const PROVIDER = (fileAttr("devcloud-provider") || "gce").toLowerCase();
 // Every request has a deadline (DC-063): on ws-vitals-win a request in flight across a suspend never settled
 // (heartbeat frozen at the pre-suspend time, VM RUNNING, queue never claimed). Uploads get longer.
 const T = (ms) => AbortSignal.timeout(ms);
 const md = async (p) =>
     (await fetch(`${MD}/${p}`, { headers: { "Metadata-Flavor": "Google" }, signal: T(15_000) })).text();
 const attr = async (k, d = "") => {
+    // A file attribute wins on every provider (an Azure node has only those; on GCE the dir does not exist).
+    const f = fileAttr(k);
+    if (f !== null) return f;
+    if (PROVIDER !== "gce") return d;
     try {
         const r = await fetch(`${MD}/instance/attributes/${k}`, {
             headers: { "Metadata-Flavor": "Google" },
@@ -40,9 +57,63 @@ const attr = async (k, d = "") => {
     }
 };
 
+// The body of the Security Token Service exchange that turns an Azure managed-identity token into a GCP
+// federated token (workload identity pool `audience`). Pure (the suite checks it).
+export function stsExchangeBody(audience, subjectToken) {
+    return {
+        audience,
+        grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+        requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+        scope: "https://www.googleapis.com/auth/cloud-platform",
+        subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+        subjectToken,
+    };
+}
+// IMDS managed-identity token URL for one resource, for the node's user-assigned identity. Pure.
+export function imdsTokenUrl(resource, clientId) {
+    const q = new URLSearchParams({ "api-version": "2018-02-01", resource });
+    if (clientId) q.set("client_id", clientId);
+    return `${IMDS}/identity/oauth2/token?${q}`;
+}
+async function azureToken(resource) {
+    const r = await fetch(imdsTokenUrl(resource, fileAttr("devcloud-azure-client-id") || ""), {
+        headers: { Metadata: "true" },
+        signal: T(15_000),
+    });
+    if (!r.ok) throw new Error(`IMDS token ${resource} -> ${r.status} ${(await r.text()).slice(0, 200)}`);
+    return (await r.json()).access_token;
+}
+// Azure -> GCP, keyless: managed-identity token (audience = the codwen-devcloud app) -> STS federated token
+// -> a short-lived token of the devcloud service account (it holds the bucket + secret grants).
+async function gcpTokenViaFederation() {
+    const subject = await azureToken(fileAttr("devcloud-azure-resource") || "");
+    const s = await fetch("https://sts.googleapis.com/v1/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(stsExchangeBody(fileAttr("devcloud-gcp-audience") || "", subject)),
+        signal: T(30_000),
+    });
+    if (!s.ok) throw new Error(`STS exchange -> ${s.status} ${(await s.text()).slice(0, 300)}`);
+    const fed = (await s.json()).access_token;
+    const sa = fileAttr("devcloud-gcp-sa") || "";
+    const g = await fetch(`https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${sa}:generateAccessToken`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${fed}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: ["https://www.googleapis.com/auth/cloud-platform"], lifetime: "3600s" }),
+        signal: T(30_000),
+    });
+    if (!g.ok) throw new Error(`generateAccessToken ${sa} -> ${g.status} ${(await g.text()).slice(0, 300)}`);
+    const j = await g.json();
+    return { v: j.accessToken, exp: Date.parse(j.expireTime) || Date.now() + 50 * 60_000 };
+}
+
 let tok = { v: "", exp: 0 };
 async function token() {
     if (Date.now() < tok.exp - 60_000) return tok.v;
+    if (PROVIDER === "azure") {
+        tok = await gcpTokenViaFederation();
+        return tok.v;
+    }
     const j = JSON.parse(await md("instance/service-accounts/default/token"));
     tok = { v: j.access_token, exp: Date.now() + j.expires_in * 1000 };
     return tok.v;
@@ -251,9 +322,13 @@ async function gcsConfig() {
         // devbox: interactive workspace (VS Code Remote / SSH / codaid). Never suspend while a session or load is present.
         interactive: (await attr("devcloud-interactive", "0")) === "1",
         busyLoad: Number(await attr("devcloud-busy-load", "1.0")),
-        project: await md("project/project-id"),
-        zone: (await md("instance/zone")).split("/").pop(),
-        name: await md("instance/name"),
+        // GCE reads these from the metadata server; an Azure node carries them as file attributes (project =
+        // the subscription, zone = the region, name = the VM, plus the resource group it deletes when idle).
+        project: PROVIDER === "azure" ? await attr("devcloud-azure-subscription") : await md("project/project-id"),
+        zone: PROVIDER === "azure" ? await attr("devcloud-azure-region") : (await md("instance/zone")).split("/").pop(),
+        name: PROVIDER === "azure" ? await attr("devcloud-vm-name") : await md("instance/name"),
+        provider: PROVIDER,
+        resourceGroup: PROVIDER === "azure" ? await attr("devcloud-azure-rg") : "",
         // the control plane (bucket, secret, turbo cache) may live in another project than the VM
         secretProject: await attr("devcloud-secret-project", ""),
         turboSecret: await attr("devcloud-turbo-secret", "devcloud-turbo-token"),
@@ -1104,6 +1179,53 @@ function interactiveBusy() {
     }
 }
 
+// Azure nodes are EPHEMERAL: idle = delete the node's own resource group (VM, disk, NIC, public IP, NSG,
+// VNet). Nothing keeps billing, and nothing stays behind in a subscription that may turn read-only. Pure.
+export function armDeleteGroupUrl(subscription, resourceGroup) {
+    return `https://management.azure.com/subscriptions/${subscription}/resourcegroups/${resourceGroup}?api-version=2021-04-01`;
+}
+// The hard lifetime of an Azure node in hours (attribute devcloud-max-hours, default 12; <= 0 or junk = 12):
+// the systemd timer deletes the node past it even when the runner itself is wedged. Pure.
+export function azureMaxHours(v) {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 12;
+}
+async function deleteSelf(why) {
+    // Announce first, then look at the queue one last time: a client that queued in the last second sees
+    // `deleting` (and fails over) or its job is still here (and the node stays).
+    await store
+        .put(
+            `ws/${cfg.ws}/heartbeat`,
+            JSON.stringify({ at: new Date().toISOString(), host: cfg.name, state: "deleting" }),
+            "application/json",
+        )
+        .catch(() => {});
+    if (why !== "ttl") {
+        const q = await store.list(`ws/${cfg.ws}/queue/`).catch(() => []);
+        if (q.length) {
+            log("self-delete skipped: the queue is not empty");
+            return false;
+        }
+    }
+    log(`${why} -> delete resource group ${cfg.resourceGroup} (ephemeral Azure node)`);
+    try {
+        const t = await azureToken("https://management.azure.com/");
+        const r = await fetch(armDeleteGroupUrl(cfg.project, cfg.resourceGroup), {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${t}` },
+            signal: T(60_000),
+        });
+        if (r.status !== 202 && r.status !== 200) {
+            log("self-delete refused", r.status, (await r.text()).slice(0, 300));
+            return false;
+        }
+        return true;
+    } catch (e) {
+        log("self-delete failed", e.message);
+        return false;
+    }
+}
+
 async function suspendSelf() {
     // Only a GCE workspace can suspend itself; an FS executor has no VM (its idleMin is 0 anyway).
     if (store.kind !== "gcs") return false;
@@ -1111,6 +1233,7 @@ async function suspendSelf() {
         log("idle timer hit, interactive session or load present -> stay up");
         return false;
     }
+    if (cfg.provider === "azure") return deleteSelf(`idle ${cfg.idleMin} min`);
     log(`idle ${cfg.idleMin} min -> suspend`);
     await store
         .put(
@@ -1198,6 +1321,17 @@ async function main() {
         configure(gcsTransport(c.bucket), c);
     } else {
         throw new Error(`DEVCLOUD_TRANSPORT=${mode}: expected gcs or fs`);
+    }
+    // `--ttl-check` (Azure, systemd timer every 10 min): past devcloud-max-hours of uptime the node deletes
+    // itself whatever the runner is doing - the backstop for a wedged agent on a VM nothing else would stop.
+    if (process.argv.includes("--ttl-check")) {
+        const max = azureMaxHours(await attr("devcloud-max-hours", "12"));
+        const upH = os.uptime() / 3600;
+        if (cfg.provider === "azure" && upH > max) {
+            log(`uptime ${upH.toFixed(1)} h > ${max} h`);
+            await deleteSelf("ttl");
+        }
+        return;
     }
     // `--once`: one pass, then exit (a local executor driven by its own scheduler).
     if (process.argv.includes("--once")) {
