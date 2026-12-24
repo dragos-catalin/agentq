@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-24T19:47:18.184Z",
+  "exportedAt": "2026-12-24T20:02:02.115Z",
   "plans": [
     {
       "goal": "LIVE-PROOF 2026-12-17: resume hook re-injects only THIS chat plan/handoff",
@@ -22,13 +22,6 @@
       ],
       "sessionId": "b4e92486-08c4-4965-865e-84441e264c7e",
       "updatedAt": "2026-12-17T21:40:42.673Z",
-      "version": 1
-    },
-    {
-      "goal": "R41 TASK A+B: arkilEx lex differential (corpus in selfhost_real.rs, dump mode in arkilex.arki, refusal half per-process, 2 divergence pins) + arkiparse pin 46->60",
-      "next": [],
-      "sessionId": "term-1",
-      "updatedAt": "2026-12-17T19:54:49.346Z",
       "version": 1
     }
   ],
