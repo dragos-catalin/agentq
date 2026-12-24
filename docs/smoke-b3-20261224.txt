@@ -1,0 +1,2 @@
+smoke for ADR 0017 B3: land must resolve origin/smoke/agentq-b3-20261224 over a stale local branch
+
