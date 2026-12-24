@@ -6,6 +6,67 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A lease follows its holder's conversation, not the owner pid (2026-12-24, ADR 0017).** 03:10Z the scheduled
+  dead-lease reaper freed 13 of 15 leases after an app restart ("pid N does not exist"); every holder was working,
+  and WS2's `git reset --hard` in task-8 then discarded WS9's edits to 7 files. 07:11Z codai/task-10 was freed six
+  minutes after it was touched, because its lease came from a detached task. Every working agentq call of a harness
+  conversation now beats `sessions/<session>.beat`, and a lease whose session beats is not stale. A foreign `unlease`
+  of it is refused with exit 3, `-Force` or not, and so are `reap`, `-Reclaim`, the inline dead-owner takeover and
+  `agentq-reclaim -Apply`, which follows `status -All -Json` now. `-ForceLive -Reason` stays the deliberate key. The
+  holder is told before its record goes. `commit`, `publish` and `run` refuse a caller that does not hold
+  the slot. `who`/`status -Json` show `holderAlive` and `sessionIdleMin`. Suite `lease session liveness`.
+
+- **A slot holding someone's live work is quarantined, never handed out (2026-12-24, ADR 0017).** 07:15-07:17Z three
+  leases died on codai/task-10 ("Your local changes ... translate.ts would be overwritten by checkout") while WS9
+  kept writing there, and WS7's lands stalled. Such a slot is now recorded in `leases/<repo>/<slot>.quarantine`.
+  That happens when a lease ends under its holder with work in the tree and the holder was forced out alive or the
+  tree was written within `slotFreshWorkMin`, when a lease fails on it, or when an unleased slot holds fresh work.
+  A stale holder's long-untouched tree is still taken over with a proven backup, as before. Allocation skips a
+  quarantined slot, a lease naming it is refused at once (exit 3), and its holder gets it back as it is. It lifts on
+  a clean tree, `recover -Apply`, `agentq quarantine -Lift -Reason`, or after `slotQuarantineMaxHours` (6) of
+  silence with a proven backup.
+  `status`, `who` and the new `agentq quarantine` verb show it. An empty slot directory is rebuilt instead of failing
+  every lease with "no valid HEAD": codai/scratch-1 failed 7 leases today. Suites `slot quarantine` and
+  `lease fresh work`.
+
+- **`agentq land` resolves the topic by ancestry and never reports an empty land as success (2026-12-24, ADR
+  0017).** After `agentq publish` pushed only to origin, a stale local branch made WS9's P7a/P7b lands silent no-ops.
+  The land now fetches `origin/<topic>` and lands the descendant. A real divergence is exit 5 with `-Ref` to choose
+  a tip, and so is an empty land of a published topic. Suite `land topic ref`.
+
+- **The land lock is never held for a slot the land cannot get (2026-12-24, ADR 0017).** 07:22-07:52Z one land held
+  `land:codai` for 30 min while it waited for the land slot, refused by the slot share. The share's machine budget
+  swung between 15 and 48 within the same minute. The land slot is exempt from the share now, and a waiter is not
+  granted the lock while a live land holds the slot. The in-lock wait is bounded (`landSlotWaitMin` 30 -> 2) and
+  heart-beaten, and the memory sample expires after 15 s. The stall reaper reads the journal by repo name and
+  measures from `acquired`. It never reaps a holder whose gate or push is running. FUTILE counts only the holder's
+  own failures. A reaped holder stops before its push. Suites `land share lock` and `land holder reap`.
+
+- **A push that failed in its own environment is exit 12, not a conflict (2026-12-24, ADR 0017).** WS8's batch push
+  failed in a RedirectionGuard-restricted process (os error 448), and its clean topic was reported as exit 5. Such
+  a failure is now `land-push-env`, exit 12: never bisected, never quarantined, absorbed members requeued. A holder
+  that cannot read the toolchain does not batch `landHookToolchainPaths` topics. agentq never bypasses the
+  mitigation. One stale-base member refuses only itself (exit 7), and the rest of the batch lands. Suite
+  `land batch faults`.
+
+- **Suite `worktree v2` was red on main from 2026-12-20; its last check now pins the current lease contract
+  (2026-12-24).** The check asserted that a lease REFUSES an unavailable origin: the `throw` of a3436582
+  (2026-12-05). 93f4f507 (2026-12-20) replaced that throw on purpose with a warning plus a `lease-fetch-failed` row
+  marked `nonFatal`. Its stated intent: "the FATAL part was the real defect ... a failure that WARNS and continues on
+  cached refs ... what must never happen again is a lease that cannot be taken because the network was slow". The
+  check now pins that contract: exit 0 on cached refs, the warning and the non-fatal row. Nothing is weakened: the
+  deploy check beside it still refuses. VERIFIED red on the unmodified engine before the change (ADR 0017).
+
+- **Suites read their bare fixture repos with `git --git-dir`, and `journal + land priority` uses its own worktree
+  root (2026-12-24).** The Copilot app exports `safe.bareRepository=explicit` (through `GIT_CONFIG_*`) to every
+  process it starts, the land gate's suites included. Under it `git -C <bare repo>` fails. Measured in such a shell:
+  `land noop guard` failed 2 checks and passed a third without reading anything. The same calls in `git-autosync`,
+  `land stale base` and `devbox tools` fail their positive checks and pass their negative ones vacuously.
+  `land noop guard`, `land stale base`, `git-autosync` and `devbox tools` now name their bare repos
+  with `--git-dir`. The assertions are unchanged, and the setting is left as it is. `journal + land priority` and
+  `fair share` run `agentq run` in the caller's checkout against a throwaway store. They now also use a throwaway
+  worktree root, so the writer check above does not judge a leased slot by a store where nobody holds it.
+
 - **The Stop hook's block reasons rendered the prompt fence tag as a backtick, a TAB and "ext", and a DONE
   after an answered askQuestions round was let through (2026-12-19).** Five reasons in `ps/hooks/lib/StopClassifier.psm1` wrote
   the fence inside a double-quoted string, where PowerShell reads a backtick and `` `t `` as a TAB. They are

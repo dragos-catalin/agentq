@@ -38,8 +38,12 @@ function Set-Cfg([int]$requeueMax, [double]$futileMin = 25, [int]$stallStreak = 
 }
 # Synthetic journal events: the futile branch counts them under the holder's ticket, so a case can stand
 # in for "this holder's gate/push kept failing" without running a real failing gate.
-function JWrite([string]$event) {
+# B4c (2026-12-24): a real land now stamps its failure rows with its own ticket id (`ticket`), and the futile
+# branch counts ONLY those - another holder's failure on the same resource is not this holder looping. The
+# fixture therefore carries the planted holder's id, exactly as the holder's own process would.
+function JWrite([string]$event, [string]$ticket = '') {
   $o = [ordered]@{ ts = (Get-Date).ToUniversalTime().ToString('o'); event = $event; resource = 'land:repo'; repo = 'repo'; branch = 'dev'; exit = 7; reason = "fixture $event" }
+  if ($ticket) { $o.ticket = $ticket }
   Add-Content -LiteralPath (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Value ($o | ConvertTo-Json -Compress)
 }
 function Clear-Journal { Remove-Item -LiteralPath (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -Force -ErrorAction SilentlyContinue }
@@ -135,7 +139,7 @@ try {
   #         only the futile branch can fire.
   Clean-Queue; Clear-Journal; Set-Cfg 0 0.05
   $df = PlantHolder -id 'pushloop' -session 'holder-push' -CreatedMinAgo 1
-  JWrite 'land-push-failed'; JWrite 'land-push-failed'
+  JWrite 'land-push-failed' 'pushloop'; JWrite 'land-push-failed' 'pushloop'
   $r = RunLand 's-w-d' 'w3'
   $jd = @(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'pushloop' })
   Check 'D: a holder looping a REJECTED PUSH is reaped and the land proceeds (exit 0)' ($r.code -eq 0) "code=$($r.code) $($r.out)"
@@ -148,7 +152,7 @@ try {
   #         holder that is merely slow must keep the lock (the >=2 threshold).
   Clean-Queue; Clear-Journal; Set-Cfg 0 0.05
   $ef = PlantHolder -id 'onetrip' -session 'holder-one' -CreatedMinAgo 1
-  JWrite 'land-push-failed'
+  JWrite 'land-push-failed' 'onetrip'
   $r = RunLand 's-w-e' 'w4'
   Check 'E: a single push rejection does not reap the holder (waiter exits 3)' ($r.code -eq 3) "code=$($r.code) $($r.out)"
   Check 'E: no land-autoreap for it' (@(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'onetrip' }).Count -eq 0)

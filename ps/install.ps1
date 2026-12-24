@@ -279,6 +279,13 @@ $map = [ordered]@{
   'tests\test-land-capacity.ps1' = 'bin\test-land-capacity.ps1'
   'tests\test-slot-takeover-chat.ps1' = 'bin\test-slot-takeover-chat.ps1'
   'tests\test-lease-fresh-work.ps1' = 'bin\test-lease-fresh-work.ps1'
+  # ADR 0017 (2026-12-24): the agentq reliability suites B1-B6.
+  'tests\test-lease-session-liveness.ps1' = 'bin\test-lease-session-liveness.ps1'
+  'tests\test-agentq-slot-quarantine.ps1' = 'bin\test-agentq-slot-quarantine.ps1'
+  'tests\test-land-topic-ref.ps1' = 'bin\test-land-topic-ref.ps1'
+  'tests\test-land-share-lock.ps1' = 'bin\test-land-share-lock.ps1'
+  'tests\test-land-holder-reap.ps1' = 'bin\test-land-holder-reap.ps1'
+  'tests\test-land-batch-faults.ps1' = 'bin\test-land-batch-faults.ps1'
   'tests\test-agentq-args-comma.ps1' = 'bin\test-agentq-args-comma.ps1'
   'tests\test-agentq-fairshare.ps1' = 'bin\test-agentq-fairshare.ps1'; 'tests\test-agentq-slotshare.ps1' = 'bin\test-agentq-slotshare.ps1'; 'tests\test-land-default-gate.ps1' = 'bin\test-land-default-gate.ps1'
   # 2026-11-26 (owner-ticked wave 20): the gate input-selection MODULE (a suite resolves it as ..\bin\<x>,

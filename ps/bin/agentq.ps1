@@ -59,12 +59,17 @@ COMMANDS (all accept -Repo <path>; default = current dir's repo. -ExpectRepo <pa
 
 JSON OUTPUT (-Json / --json; `status --json` is the machine form of the == table. Keys are
   stable; other agents parse them. The plain table output is UNCHANGED when the flag is absent.)
-    { agents, leases, releases, marks, tickets, load, bursts }
+    { agents, leases, releases, marks, tickets, load, bursts, slotQuarantine }
       agents   = the == AGENTS line: { limit, base, state (present|away|night|unknown|off), why,
                  inputIdleSec, sampleAgeSec, night, nightWindow, leased }
       leases   = the == SLOTS rows: { leaseId, repo, slot, role (the kind), state
                  (ok|chat|owner-gone|STALE), idleMin, chatIdleMin, branch, session (holder
-                 terminal), purpose, path, pid, created, beat, alive, stale }
+                 terminal), purpose, path, pid, created, beat, alive, stale, why, holderAlive,
+                 sessionIdleMin } - `alive` is the owner PID only; `holderAlive`/`why` are agentq's
+                 own verdict on the holder (session beat, slot work; ADR 0017)
+      slotQuarantine = the == SLOT QUARANTINE rows: { repo, slot, since, holderSession, leaseId,
+                 purpose, cause, ref, dirty, path, unreadable } - slots never handed to a new lease
+                 until their holder takes them back (ADR 0017)
       releases = the == RELEASES rows: the release record (repo, target, state, sha, phase,
                  committed, follow, session, purpose, supersedeSha, pendingSha, exitCode, ...);
                  `phase` is the LAST checkpoint entered, not the step that failed - `exitCode` (when
@@ -138,7 +143,8 @@ STAGE 0 OF THE ORCHESTRATOR PLAN (ADR 0009, tracker OQ-001..012, 2026-11)
                   and slots lost with a live chat.
 
 EXIT CODES: 0 ok; command's own exit code for `run`; 3 = frozen/blocked or timed out;
-2 = usage error; 7 = `lease -Wait` bound expired without a free slot.
+2 = usage error; 7 = `lease -Wait` bound expired without a free slot; 12 = `land` environment failure
+(the pre-push could not run its tool in this process - not a conflict; ADR 0017).
 #>
 # Hand-rolled argument parsing: `pwsh -File agentq.ps1 run ... -- cmd -x` passes `--` and
 # the command's own dashed flags to the script, which PowerShell's binder rejects
@@ -200,6 +206,8 @@ $ForceLive = $false
 # -WholeTree (2026-12-19): write the snapshot's WHOLE tree instead of the default 3-way apply of its own
 # change; honoured only on a clean target exactly at the snapshot's parent (Invoke-Recover).
 $To = $null; $Apply = $false; $WholeTree = $false
+# quarantine (B2, 2026-12-24): -Lift ends a slot's quarantine by hand (with -Repo -Slot -Reason; backs the tree up first).
+$Lift = $false
 # v3 (devcloud F1): lanes, priority, overrides, watchdog, metrics.
 $Lane = $null; $Priority = 0; $By = 0; $Minutes = 30; $TimeoutGiven = $false
 # perf (agentq-perf.ps1): the report's own flags. Every one MUST be initialised here - Show-Perf reads
@@ -346,6 +354,7 @@ while ($i -lt $argv.Count) {
     'forcelive' { $ForceLive = $true }
     'to' { $To = & $next }
     'apply' { $Apply = $true }
+    'lift' { $Lift = $true }
     'wholetree' { $WholeTree = $true }
     'ws' { $Ws = & $next }
     'name' { $WsName = & $next }
@@ -556,6 +565,9 @@ foreach ($d in $Root, $QDir, $MDir) { if (-not (Test-Path $d)) { New-Item -ItemT
 # per-poll hook, currently Invoke-LandWedgeReap) while a land waiter polls; LandRequeue counts the
 # land requeues tried in this process (one land per process).
 $script:WaitPoll = $null
+# B4 (2026-12-24): why an admission GATE (Wait-All's per-ticket scriptblock) is holding a waiter back. The
+# gate scriptblock sets it; the waiting line prints it instead of the generic RAM text. $null = the old text.
+$script:AdmitGateWhy = $null
 $script:LandRequeue = 0
 # Journal file for one event: in system mode a repo's events go to journal.d/<repo>.jsonl (group r-<repo>)
 # when that file's directory exists, so their purposes/commands stay inside the repo's group.
@@ -653,9 +665,17 @@ function Get-UnstableSessionToken {
   try { $start = [int]([DateTimeOffset](Get-Process -Id $PID).StartTime).ToUnixTimeSeconds() } catch { $start = 0 }
   "nostable-$PID-$start"
 }
+# B1 (2026-12-24, ADR 0017): WHERE the session key came from. Only a harness CONVERSATION id (Copilot, Claude
+# Code, Codex) is stable across the agent's tool calls AND its host restarts, so only that kind of session gets
+# a heartbeat a lease's liveness may follow (Touch-SessionBeat). Declared before the first Get-SessionId call.
+$script:SessionSource = $null
 function Get-SessionId {
   # COPILOT_AGENT_SESSION_ID: the Copilot CLI/app session (stable across tool calls and CLI restarts).
-  foreach ($v in $env:AGENTQ_SESSION, $env:COPILOT_SESSION_ID, $env:COPILOT_AGENT_SESSION_ID, $env:CLAUDE_SESSION_ID, $env:CODEX_SESSION_ID) { if ($v) { return $v } }
+  if ($env:AGENTQ_SESSION) { $script:SessionSource = 'AGENTQ_SESSION'; return $env:AGENTQ_SESSION }
+  foreach ($n in 'COPILOT_SESSION_ID', 'COPILOT_AGENT_SESSION_ID', 'CLAUDE_SESSION_ID', 'CODEX_SESSION_ID') {
+    $v = [Environment]::GetEnvironmentVariable($n)
+    if ($v) { $script:SessionSource = $n; return $v }
+  }
   # Stable per terminal/agent host. Get-Process .Parent costs ~20 ms; the CIM query it replaced cost
   # ~570 ms on EVERY agentq call (measured 2026-10-06).
   $hostPid = Get-AgentHostPid
@@ -673,6 +693,9 @@ $script:RepoInfoCache = $null
 # Same reason, same shape: one Win32_OperatingSystem query costs ~100 ms on this machine and a single
 # `status` asks for it twice (its own headroom line, then Get-MachineBudget for slot admission).
 $script:MemInfoCache = $null
+# B4 (2026-12-24): the sample's time and its TTL (Get-MemInfo). Declared for StrictMode, like the cache.
+$script:MemInfoAt = $null
+$script:MemInfoTtl = $null
 
 function Get-RepoInfo($path) {
   # A repo-info OBJECT is a valid input and comes straight back. `$repo` and `$Repo` are ONE variable in
@@ -984,7 +1007,25 @@ function Get-SysTimes {
 # Free RAM / commit headroom in KB, same fields as Win32_OperatingSystem. Linux: MemAvailable, and
 # CommitLimit - Committed_AS as the commit headroom (overcommit makes it advisory, like Windows' pagefile).
 function Get-MemInfo {
-  if ($null -ne $script:MemInfoCache) { return $script:MemInfoCache }
+  # B4 (2026-12-24): the sample lives `memInfoTtlSec` (default 15 s; 0 = the life of the process, the old
+  # behaviour), not the life of the process. A land that waited 30 min inside one process kept the commit-charge
+  # sample of its first poll, so the fair-share divisor it enforced (machine task cap 15) disagreed with the one
+  # every fresh `status` measured at the same instant (48) - measured 2026-12-24 07:22-07:52Z. The same frozen
+  # sample also decided Test-FreeRam in every long Wait-All poll. The TTL is read once per process.
+  if ($null -eq $script:MemInfoTtl) {
+    $ttl = 15.0
+    try {
+      if (Get-Command Get-Config -ErrorAction SilentlyContinue) {
+        $mc = Get-Config
+        if ($mc -and $mc.ContainsKey('memInfoTtlSec') -and $null -ne $mc['memInfoTtlSec']) { $ttl = [double]$mc['memInfoTtlSec'] }
+      }
+    } catch {}
+    $script:MemInfoTtl = $ttl
+  }
+  if ($null -ne $script:MemInfoCache) {
+    if ($script:MemInfoTtl -le 0) { return $script:MemInfoCache }
+    if ($script:MemInfoAt -and ((Now) - $script:MemInfoAt).TotalSeconds -lt $script:MemInfoTtl) { return $script:MemInfoCache }
+  }
   if (-not $IsWindows) {
     $m = @{}; foreach ($l in Get-Content -LiteralPath '/proc/meminfo') { if ($l -match '^(\w+):\s+(\d+)') { $m[$Matches[1]] = [double]$Matches[2] } }
     $commit = if ($m.ContainsKey('CommitLimit') -and $m.ContainsKey('Committed_AS')) { [math]::Max(0, $m['CommitLimit'] - $m['Committed_AS']) } else { $m['MemAvailable'] }
@@ -992,9 +1033,11 @@ function Get-MemInfo {
     $mode = try { [int](Get-Content -LiteralPath '/proc/sys/vm/overcommit_memory' -Raw) } catch { 0 }
     if ($mode -ne 2) { $commit = $m['MemAvailable'] + $(if ($m.ContainsKey('SwapFree')) { $m['SwapFree'] } else { 0 }) }
     $script:MemInfoCache = [pscustomobject]@{ FreePhysicalMemory = $m['MemAvailable']; FreeVirtualMemory = $commit }
+    $script:MemInfoAt = Now
     return $script:MemInfoCache
   }
   $script:MemInfoCache = Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory, FreeVirtualMemory
+  $script:MemInfoAt = Now
   $script:MemInfoCache
 }
 function Get-AdaptiveMachineCap {
@@ -1333,7 +1376,8 @@ function Test-SlotShareRefusal([string]$repoName, [string]$role, [switch]$PerRep
     $script:SlotShareSaid = $true
     Write-Journal @{ event = 'slot-fair-share'; resource = "slot:${repoName}:$(if ($role) { $role } else { 'slot' })"; session = $Session; keyBy = $sh.mode; chat = $sh.chat; held = [int]$sh.held; cap = [int]$sh.share; slotsPerSession = [int]$sh.slotsPerSession; sessions = [int]$sh.sessions; taskCap = [int]$sh.taskCap; slots = @($mine | ForEach-Object { "$($_.slot)" }); repo = $repoName; reason = "this $keyTxt already holds $($sh.held) slot(s); its share of the machine task cap $($sh.taskCap) is $($sh.share) while $($sh.sessions) $unitTxt compete" }
   }
-  "this $keyTxt already holds $($sh.held) of the $($sh.sessions) competing $unitTxt' share of $($sh.share) slot(s) (machine task cap $($sh.taskCap), slotsPerSession $($sh.slotsPerSession), keyed by $($sh.mode)): $heldTxt`n  Subagents work in the LEAD's slot - pass them its path. You may reuse a slot this session already holds; or give one back first: agentq unlease -Repo <path> -LeaseId <id>; or wait for another $unitTxt to finish."
+  $capIn = if (Get-Command Format-TaskCapInputs -ErrorAction SilentlyContinue) { "$(Format-TaskCapInputs)" } else { '' }
+  "this $keyTxt already holds $($sh.held) of the $($sh.sessions) competing $unitTxt' share of $($sh.share) slot(s) (machine task cap $($sh.taskCap)$(if ($capIn) { " [$capIn]" }), slotsPerSession $($sh.slotsPerSession), keyed by $($sh.mode)): $heldTxt`n  Subagents work in the LEAD's slot - pass them its path. You may reuse a slot this session already holds; or give one back first: agentq unlease -Repo <path> -LeaseId <id>; or wait for another $unitTxt to finish."
 }
 # The `SLOT SHARE` line of `status`. It answers three questions in one line (D8, owner 2026-11-28):
 #   (a) how many slots MY chat holds vs its fair share - printed ALWAYS, so a lone holder still reads "3/3"
@@ -1363,7 +1407,8 @@ function Show-SlotShare {
   $keyTxt = if ($sh.mode -eq 'chat') { "my chat $keyId" } else { "my session $keyId" }
   # (a) held vs share ALWAYS; (b) the competing count; both derivation numbers last.
   $compete = if ($sh.competing) { "$($sh.sessions) $unitTxt compete" } else { 'nothing else competes' }
-  Write-Output ("SLOT SHARE {0}/{1} held by {2} - {3} (machine task cap {4}, slotsPerSession $($sh.slotsPerSession)){5}" -f $sh.held, $sh.share, $keyTxt, $compete, $sh.taskCap, $held)
+  $capIn = if (Get-Command Format-TaskCapInputs -ErrorAction SilentlyContinue) { "$(Format-TaskCapInputs)" } else { '' }
+  Write-Output ("SLOT SHARE {0}/{1} held by {2} - {3} (machine task cap {4}{6}, slotsPerSession $($sh.slotsPerSession)){5}" -f $sh.held, $sh.share, $keyTxt, $compete, $sh.taskCap, $held, $(if ($capIn) { " [$capIn]" } else { '' }))
 }
 # Interleave by round: round 1 takes each session's first waiter, round 2 its second, ... so one
 # session's block of five waiters cannot sit in front of another session's single waiter. Grouping
@@ -1764,7 +1809,7 @@ function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
       $msgs = foreach ($t in $tickets) {
         $r = $res[$t.id]; if ($r.ok) { continue }
         $who = ($r.held | ForEach-Object { "$($_.session) '$($_.purpose)' [$(P $_ 'lane' '?')] $([math]::Round(((Now) - (ParseUtc $_.created)).TotalMinutes,1))m$(if ($_.stale) { ' STALE' })" }) -join '; '
-        $why = if ($r.why -eq 'ram') { 'waiting for free RAM/commit' } elseif ($r.why -eq 'load') { "machine saturated (start probe median $($r.load.median) ms > $($r.load.thresholdMs) ms): no second build until it recovers or $([double](Get-AdmissionConfig).maxHoldMin) min pass" } elseif ($r.fairShare) { "session fair share: my session already holds its slots of cap $($r.cap) and another session is waiting (ADR 0014 D4)" } else { "rank $($r.rank + 1) by priority, cap $($r.cap)" }
+        $why = if ($r.why -eq 'ram') { if ($script:AdmitGateWhy) { "$($script:AdmitGateWhy)" } else { 'waiting for free RAM/commit' } } elseif ($r.why -eq 'load') { "machine saturated (start probe median $($r.load.median) ms > $($r.load.thresholdMs) ms): no second build until it recovers or $([double](Get-AdmissionConfig).maxHoldMin) min pass" } elseif ($r.fairShare) { "session fair share: my session already holds its slots of cap $($r.cap) and another session is waiting (ADR 0014 D4)" } else { "rank $($r.rank + 1) by priority, cap $($r.cap)" }
         "$($t.resource) [$($t.lane)] $why; held by: $who"
       }
       [Console]::Error.WriteLine("agentq: waiting — $($msgs -join ' | ')")
@@ -2423,6 +2468,8 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
 function Invoke-Run {
   $repo = Get-RepoInfo $Repo
   Assert-ExpectedRepo $repo
+  # B1 (2026-12-24): a command run in a slot writes to it - only its lease holder may run one (Assert-SlotWriter).
+  if ($repo) { Assert-SlotWriter $repo.Top 'run' }
   if (-not $Resource) { throw 'agentq run: -Resource build|install|commit|deploy:<target>|<literal> is required' }
   if (-not $Purpose) { throw 'agentq run: -Purpose "<why>" is required (other agents read it)' }
   # only agentq's own separator is consumed (line ~94); a later '--' belongs to the command (turbo/pnpm/vitest)
@@ -2451,6 +2498,10 @@ function Invoke-Run {
       Write-Journal @{ event = 'queued'; resource = $r; ticket = $t.id; purpose = $Purpose; cmd = $cmdLine; repo = $repo.Name; lane = $t.lane }
       $gates[$t.id] = if ($t.resource -eq 'build:machine' -and (Get-MinFreeGB) -gt 0) { { Test-FreeRam (Get-MinFreeGB) } } else { $null }
     }
+    # B4 (2026-12-24): AGENTQ_GATE_FOR / AGENTQ_GATE_CLASS are ONE-HOP: a land holder sets them for the
+    # `agentq run` of its in-lock gate, its tickets have recorded them (New-Ticket), and the COMMAND must not
+    # inherit them - the gate's own suites and nested runs are not the land's gate tickets.
+    Remove-Item Env:\AGENTQ_GATE_FOR, Env:\AGENTQ_GATE_CLASS -ErrorAction SilentlyContinue
     if ($NoWait) {
       if ($resList -contains 'build:machine' -or $resList -contains 'gate:machine') { $null = Get-AdmissionLoad }
       $busy = @($tickets | Where-Object { -not (Test-Admissible $_ $gates[$_.id]).ok })
@@ -2614,6 +2665,8 @@ function Invoke-Commit {
   $repo = Get-RepoInfo $Repo
   Assert-ExpectedRepo $repo
   if (-not $repo) { throw 'agentq commit: not in a git repo' }
+  # B1 (2026-12-24): a commit into a slot is a write - only its lease holder may make it (Assert-SlotWriter).
+  Assert-SlotWriter $repo.Top 'commit'
   if (-not $Purpose) { throw 'agentq commit: -Purpose is required' }
   if (-not $Message) { throw 'agentq commit: -Message is required' }
   $plist = @($Paths | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -2968,7 +3021,7 @@ function Show-Status {
     $staleRows = @($rows | Where-Object { "$($_.state)" -match '^STALE' })
     $o.breakableTickets = @($staleRows | Where-Object { -not (Test-HolderPidAlive $_) } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; command = "agentq break -Resource $($_.resource) -Id $($_.id) -Reason 'stale, reclaiming'" } })
     $o.staleAliveTickets = @($staleRows | Where-Object { Test-HolderPidAlive $_ } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; pid = $_.pid } })
-    $o.reapableLeases = @($v2.leases | Where-Object { $_.stale -or ([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) } | ForEach-Object { [ordered]@{ repo = $_.repo; slot = $_.slot; leaseId = $_.leaseId; idleMin = $_.idleMin; ownerAlive = [bool]$_.alive; command = "agentq unlease -Repo `"$(P $_ 'path' '')`" -LeaseId $($_.leaseId) -Reason 'idle, reclaiming'" } })
+    $o.reapableLeases = @($v2.leases | Where-Object { $_.stale -or (([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) -and (Test-LeaseMine $_)) } | ForEach-Object { [ordered]@{ repo = $_.repo; slot = $_.slot; leaseId = $_.leaseId; idleMin = $_.idleMin; ownerAlive = [bool]$_.alive; holderAlive = [bool](P $_ 'holderAlive' $false); command = "agentq unlease -Repo `"$(P $_ 'path' '')`" -LeaseId $($_.leaseId) -Reason 'idle, reclaiming'" } })
     $o | ConvertTo-Json -Depth 5; return
   }
   if ($marks) {
@@ -3020,7 +3073,10 @@ function Show-Status {
   # REAPABLE = stale (owner provably gone) OR simply IDLE past leaseIdleMin (owner alive but the slot has
   # not been touched for hours - the owner's exact case: 20 lease rows under one session, none advancing).
   # `unlease` backs the worktree up first, so freeing it loses nothing.
-  $reapable = @($v2.leases | Where-Object { $_.stale -or ([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) })
+  # B1 (2026-12-24, ADR 0017): an idle lease of ANOTHER session whose holder agentq still judges alive (not stale -
+  # its session beat, slot work or unsaved work) is not reapable: a foreign unlease of it is refused. Only the
+  # caller's OWN idle leases are offered beside the stale ones.
+  $reapable = @($v2.leases | Where-Object { $_.stale -or (([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) -and (Test-LeaseMine $_)) })
   if ($breakable.Count -or $staleAlive.Count -or $reapable.Count) {
     Write-Output '== BREAKABLE NOW (provably not advancing - break at once, no further check needed)'
     foreach ($b in $breakable) {
@@ -3549,10 +3605,33 @@ function Invoke-Release {
 # when $script:ReadOnly is off), so the conditional form would work today; the unconditional one cannot
 # break tomorrow. The module's own top level is pre-initialised for the same reason.
 . (Join-Path $PSScriptRoot 'agentq-perf.ps1')
-if (-not $script:ReadOnly -and $Verb.ToLowerInvariant() -notin 'renew', 'lease-check', 'prune', 'probe', 'slo', 'eval', 'feedback', 'who') { Renew-ForCwd }
+if (-not $script:ReadOnly -and $Verb.ToLowerInvariant() -notin 'renew', 'lease-check', 'prune', 'probe', 'slo', 'eval', 'feedback', 'who', 'unlease', 'sweep', 'reap', 'break', 'quarantine') { Renew-ForCwd }
+# B1 (2026-12-24): a call that JUDGES a lease (unlease of another session's slot - the scheduled reaper's call -
+# sweep, reap, break, quarantine) must not renew the lease it is judging: with `-Repo <slot>` the breaker's own
+# call touched the very heartbeat that decides whether the holder is alive.
 # Session renewal only for verbs that mean "this agent is working"; maintenance verbs (sweep, break,
 # unlease, metrics, rotate) from the same session must not keep a lease alive they are judging.
 if ($Verb.ToLowerInvariant() -in 'run', 'commit', 'publish', 'land', 'note', 'acquire', 'release', 'bump', 'propose', 'lease', 'backup', 'since') { Renew-ForSession }
+# B1 (2026-12-24, ADR 0017): the holder SESSION's heartbeat, <SysRoot>/sessions/<session>.beat. A lease's owner
+# pid is the agent HOST (one shared `copilot` server per app instance, or a detached task's shell that exits at
+# once), so "pid gone" is not "holder gone": 2026-12-24 03:10Z the reaper freed 13 of 15 leases after an app
+# restart, every holder still working. Every working agentq call of a harness conversation (Copilot / Claude
+# Code / Codex ids - stable across tool calls and host restarts) touches this file, and Read-LeasesUncached
+# keeps a lease of that session alive while it is fresher than the lease's own idle threshold. Only harness ids:
+# AGENTQ_SESSION / term-<pid> / nostable-<pid> keys are per process or per test, and a beat under them would
+# keep a fixture's "dead" holder alive. Read-only verbs keep their no-write contract (`since` already renews).
+function Get-SessionBeatFile([string]$s) { Join-Path (Join-Path $SysRoot 'sessions') ((Safe $s) + '.beat') }
+function Touch-SessionBeat {
+  if ($script:SessionSource -notin 'COPILOT_SESSION_ID', 'COPILOT_AGENT_SESSION_ID', 'CLAUDE_SESSION_ID', 'CODEX_SESSION_ID') { return }
+  try {
+    $f = Get-SessionBeatFile $Session
+    $d = Split-Path -Parent $f
+    if (-not [IO.Directory]::Exists($d)) { [void][IO.Directory]::CreateDirectory($d) }
+    if (-not [IO.File]::Exists($f)) { [IO.File]::WriteAllText($f, "$Session") }
+    [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow)
+  } catch {}
+}
+if (-not $script:ReadOnly -or $Verb.ToLowerInvariant() -eq 'since') { Touch-SessionBeat }
 # A notice is consumed when shown, so a read-only verb leaves it for the next working call
 # (`status` lists the losses of the last 24 h from the journal anyway).
 if (-not $script:ReadOnly -and $Verb.ToLowerInvariant() -notin 'lease-check', 'inbox') { Show-LeaseNotices; Show-MessageNotices }
@@ -3652,17 +3731,18 @@ $script:AqHelp = [ordered]@{
   'break' = @{ g = 'Marks'; u = 'break -Resource R [-Id <ticket>] -Reason "..."'; d = 'remove a stale/stuck/dead ticket (never a live, healthy holder)'; e = 'agentq break -Resource build:codai -Reason "holder pid is dead"' }
   'lease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease -Purpose "why" [-Slot task-2|scratch-1|release] [-Branch b] [-Ref r] [-Wait [-MaxMin n]] [-Hold [-HoldMin n]] [-Exclusive]'; d = 'take a worktree slot; prints the path (exit 0). -Wait polls, exit 7 = bound expired, 3 = frozen. -Exclusive = own the worktree: never reuse a slot this session holds, never take one whose holder is still alive (deploy-clean)'; e = 'agentq lease -Purpose "long task" -Wait -MaxMin 5' }
   'claim' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'claim -LeaseId <id> -Claims "apps/x/**,packages/y/**"'; d = 'declare the paths my lease owns (advisory; replaces the list)'; e = 'agentq claim -LeaseId 489096df -Claims "ps/bin/**,ps/tests/**"' }
-  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."] [-ForceLive -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break while the holder chat is live needs -Force; -Force is refused while the owner PROCESS is still alive - stealing a live one needs -ForceLive -Reason (journalled as lease-forcelive)'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
+  'unlease' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'unlease -Repo <slot dir> [-Slot <slot>] -LeaseId <id> [-Reason "..."] [-Force -Reason "..."] [-ForceLive -Reason "..."]'; d = 'give the slot back (backs up anything unpushed first); a foreign break of a lease agentq does not judge stale is refused (exit 3) with or without -Force - a dead owner PID is not a dead holder, the holder SESSION is (ADR 0017); -Force is refused while the owner PROCESS is still alive; stealing a live one needs -ForceLive -Reason (journalled as lease-forcelive; a dirty slot is quarantined for its holder)'; e = 'agentq unlease -Repo "E:\gh\.wt\codai\scratch-1" -LeaseId 489096df' }
   'renew' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'renew [-LeaseId <id>] [-Repo <r>]'; d = 'refresh my lease heartbeat (a long job OUTSIDE the slot needs -Hold)'; e = 'agentq renew -LeaseId 489096df' }
   'recover' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'recover [-Repo r] [-Slot s] [-Ref <ref|sha|slot/stamp>] [-To <my slot path>] [-Apply [-WholeTree]]'; d = 'list the backups taken before a slot was reset / restore one: -Apply writes ONLY the backup''s own change, 3-way, onto your slot (work that landed since the backup is kept; result left unstaged; a conflict exits 5 naming the paths); -WholeTree writes the whole snapshot tree, only into a clean slot exactly at the backup''s parent; a take-over also notifies the previous holder'; e = 'agentq recover -Repo codai -Ref task-3/20261219-143012-ab12 -To "<path of your slot>" -Apply' }
   'sweep' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'sweep [-WhatIf] [-Json]'; d = 'reap dead/stale tickets and leases, rotate the journal, prune state'; e = 'agentq sweep -WhatIf' }
   'reap' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'reap [<repo>] [-All] [-Apply] [-Force [-Reason "..."] ] [-Json]'; d = 'release the REAPABLE leases (stale, or with -All idle past the idle bound) in one step, LOSSLESSLY (backup first, fails closed); dry run unless -Apply'; e = 'agentq reap -All -Apply -Reason "idle slots"  |  agentq reap  (dry run)' }
   'who' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'who [<repo>] [-Json]'; d = 'one line per lease: is this slot really in use, by whom, is the holder alive'; e = 'agentq who codai' }
+  'quarantine' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'quarantine [-Repo r] [-Json]  |  quarantine -Repo r -Slot s -Lift -Reason "..." [-Force]'; d = 'list the slots kept OUT of allocation because a lease ended under its holder with uncommitted work in the tree (B2, ADR 0017); the holder takes one back AS IT IS with agentq lease -Slot <slot>; -Lift ends a quarantine by hand (backs the tree up first; refused while the tree is being written unless -Force)'; e = 'agentq quarantine  |  agentq quarantine -Repo codai -Slot task-10 -Lift -Reason "WS9 restored its work into task-3"' }
   'eval' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'eval -Resource <build:repo|install:repo|commit:repo|deploy:repo:target|slot:repo:slot> [-Sample] [-Json]'; d = 'instant verdict on preemption: PREEMPT-OK | WAIT | NEVER + the exact command to run'; e = 'agentq eval -Resource build:codai' }
   'feedback' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'feedback -Kind note|idea|bug|anomaly|praise -Message "..."'; d = 'tell the owner what worked or broke (journaled, shown on the hub)'; e = 'agentq feedback -Kind bug -Message "land queue hit p90 8h today"' }
   'lease-check' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease-check [-Json]'; d = 'diagnose my own lease binding (chat/session -> slot, liveness clock, work clock)'; e = 'agentq lease-check' }
   'backup' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'backup -Path <worktree> [-Slot <name>] -Reason "..."'; d = 'proof-of-work snapshot of a slot -> refs/backup/... plus a bundle'; e = 'agentq backup -Path "E:\gh\.wt\codai\scratch-1" -Slot scratch-1 -Reason "before a reset"' }
-  'land' = @{ g = 'Land & release (ADR 0001)'; u = 'land -Branch <topic> -Onto <dev|main> -Purpose "why" [-Gate "<cmd>"] [-Also a,b] [-Force] [-RebaseOnConflict]'; d = 'land my branch: pre-gate the rebased result (my slot, or a scratch slot when started from the shared clone), then serialized merge+push (exit 5 conflict, 6 pre-gate)'; e = 'agentq land -Branch feat/x -Onto main -Purpose "ship" -Gate "pnpm typecheck"' }
+  'land' = @{ g = 'Land & release (ADR 0001)'; u = 'land -Branch <topic> -Onto <dev|main> -Purpose "why" [-Gate "<cmd>"] [-Also a,b] [-Ref <ref>] [-Force] [-RebaseOnConflict]'; d = 'land my branch: pre-gate the rebased result (my slot, or a scratch slot when started from the shared clone), then serialized merge+push (exit 5 conflict, a diverged local/origin topic or an empty land of a published topic; 6 pre-gate; 12 environment - the pre-push could not run its tool in this process, not a conflict). The topic is local vs origin/<topic> by ancestry; -Ref picks one explicitly (ADR 0017)'; e = 'agentq land -Branch feat/x -Onto main -Purpose "ship" -Gate "pnpm typecheck"' }
   'publish' = @{ g = 'Land & release (ADR 0001)'; u = 'publish -Paths a,b -Message "type(scope): msg" -Purpose "why" [-Onto main] [-Base <ref>] [-Land] [-NoPush]'; d = 'commit my paths and, with -Land, land them in one step'; e = 'agentq publish -Paths ps/bin/agentq.ps1 -Message "fix(agentq): accept -help" -Purpose "why" -Onto main -Land' }
   'release-begin' = @{ g = 'Land & release (ADR 0001)'; u = 'release-begin -Repo <r> -Target <t> -Sha <sha> [-Ref r] [-Follow branch] [-OwnerPid n]'; d = 'deploy-clean opens a release run (supersede-aware; see ADR 0001)'; e = 'agentq release-begin -Repo codai -Target gateway -Sha <sha>' }
   'release-phase' = @{ g = 'Land & release (ADR 0001)'; u = 'release-phase -Phase <name> [-Unsafe]'; d = 'checkpoint of a release; a landing during a SAFE phase makes the next one exit 4 superseded'; e = 'agentq release-phase -Phase migrate' }
@@ -3817,7 +3897,7 @@ function Show-AgentqHelp([string]$For) {
   }
   Write-Output ''
   Write-Output 'READ-ONLY (never queue, never reap): status log since who metrics slo scale flakes doctor probe eval'
-  Write-Output 'EXIT: 0 ok | 2 usage | 3 frozen/blocked/timeout | 4 release superseded | 5 land/recover conflict | 6 land pre-gate | 7 lease -Wait bound expired'
+  Write-Output 'EXIT: 0 ok | 2 usage | 3 frozen/blocked/timeout | 4 release superseded | 5 land/recover conflict | 6 land pre-gate | 7 lease -Wait bound expired | 12 land environment failure (not a conflict)'
   Write-Output 'DESIGN: 4 ADRs in docs/adr (0001 slots/leases/land, 0002 v3 scheduler, 0007 system store, 0009 orchestrator)'
 }
 
@@ -3980,6 +4060,7 @@ switch ($Verb.ToLowerInvariant()) {
   'sweep' { Invoke-Sweep }
   'reap' { Invoke-Reap }
   'who' { Invoke-Who }
+  'quarantine' { Invoke-Quarantine }
   'eval' { Invoke-Eval }
   'feedback' { Invoke-Feedback }
   'lease-check' { Invoke-LeaseCheck }

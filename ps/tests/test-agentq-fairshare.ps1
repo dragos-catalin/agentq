@@ -12,6 +12,10 @@ $Aq = (Resolve-Path $Aq).Path
 $src = Get-Content -LiteralPath $Aq -Raw
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aqfs-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:AGENTQ_HOME = Join-Path $tmp 'coord'
+# A throwaway worktree root too: the `agentq run` calls below start in the caller's cwd, which is a leased slot when
+# the suites run from one, and the B1 slot-writer check (ADR 0017) would judge that slot against THIS store, where
+# nobody holds it, and refuse every run (exit 3).
+$env:CODAI_WT_ROOT = Join-Path $tmp 'wt'
 $env:AGENTQ_NO_SIGNAL = '1'; $env:AGENTQ_NO_REGISTRY = '1'; $env:AGENTQ_NO_ENV_COPY = '1'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $fail = 0

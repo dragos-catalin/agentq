@@ -4,7 +4,9 @@ Status: **partially accepted** (2026-11-21). Defects 1 and 6 are fixed, implemen
 mutation-checked suites (see the notes under each); defect 2 turned out to be already fixed by b858cf2.
 Defects 3–5 still need an owner decision (3 is mechanical, 4 and 5 change fair-share semantics); the
 numbers below are measured, not estimated. Complements ADR 0002 (lanes), ADR 0012 (lease liveness = work
-in the slot) and ADR 0013 (working without waiting).
+in the slot) and ADR 0013 (working without waiting). Amended by
+[ADR 0017](0017-session-liveness-slot-quarantine-land-lock.md) (2026-12-24): the `land` slot is exempt from the D5
+slot share (as `pregate` is), and the machine budget behind the share is re-measured every `memInfoTtlSec`.
 
 ## Context — where queue wait actually is
 

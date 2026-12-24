@@ -51,6 +51,9 @@ try {
   [IO.File]::WriteAllText((Join-Path $la.path 'wip.txt'), "unsaved work`n")
   $lf = Join-Path $env:AGENTQ_HOME "leases\repo\$($la.slot).json"
   Age $lf 30   # holder gone: the lease is stale, so another session may take the slot
+  # ... and so is its tree: nobody has written there since. A tree written seconds ago is a LIVE writer's work,
+  # which is quarantined for it instead of taken over (B2, ADR 0017) - not this suite's subject.
+  [IO.File]::SetLastWriteTimeUtc((Join-Path $la.path 'wip.txt'), [DateTime]::UtcNow.AddMinutes(-60))
 
   # ---- another session takes the slot over
   $env:AGENTQ_SESSION = 'owner-B'; $env:AGENTQ_CHAT_ID = 'chat-B'

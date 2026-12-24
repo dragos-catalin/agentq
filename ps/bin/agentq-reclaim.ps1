@@ -19,6 +19,12 @@
 #         - RECYCLED  (pid alive, start time disagrees by > 5 s with procStart) -> release, backup-first
 #         - ALIVE     (pid alive, start time matches) -> release ONLY if the slot is clean AND pushed
 #                       AND has been idle >= -IdleHours (default 24). Otherwise kept.
+#     * AND agentq ITSELF judges the lease stale  (B1, 2026-12-24, ADR 0017: `agentq status -All -Json`, read once
+#                       per run). The owner pid is the agent HOST - a shared `copilot` server, or a detached task's
+#                       shell that exits at once - so "pid gone" is not "holder gone": 2026-12-24 03:10Z 13 of 15
+#                       leases were freed on that proof with every holder still working. The engine weighs the
+#                       holder SESSION's own heartbeat and the slot's work clock; a verdict it cannot give keeps the
+#                       lease (fail closed).
 #
 #   The clean+pushed clauses gate the ALIVE release; for a proven-gone/recycled owner the release proceeds
 #   because the release mechanism itself is the safety net: `agentq unlease` -> Backup-Slot is FAIL-CLOSED and
@@ -28,7 +34,8 @@
 #
 # RELEASE MECHANISM
 #   Never deletes anything. Every release shells out to `agentq unlease -Repo <slot> -Slot <slot> -LeaseId <id>
-#   -Force -Reason <why>` (backup-first, fails closed). If unlease refuses, the lease is kept.
+#   -Force -Reason <why>` (backup-first, fails closed; -ForceLive is added only for a provably LIVE owner pid). If
+#   unlease refuses, the lease is kept.
 #
 # USAGE
 #   pwsh -NoProfile -File agentq-reclaim.ps1                      # REPORT ONLY (default) - the WhatIf mode
@@ -178,6 +185,11 @@ function Test-SlotSafeToRelease($lease, $facts) {
   if (-not $facts.SlotExists) { return [pscustomobject]@{ Safe = $false; Verdict = 'keep'; Reason = 'slot directory missing (release via the main clone with -Repo)' } }
   if (-not $facts.GitOk) { return [pscustomobject]@{ Safe = $false; Verdict = 'keep'; Reason = 'git could not be read (fail closed)' } }
   if ($facts.OwnerState -eq 'unknown') { return [pscustomobject]@{ Safe = $false; Verdict = 'keep'; Reason = 'owner pid state unprovable (fail closed)' } }
+  # B1 (2026-12-24, ADR 0017): every release below also needs agentq's OWN verdict that the lease is stale.
+  $engineKeep = $null
+  if (-not $facts.EngineKnown) { $engineKeep = 'agentq gave no verdict on this lease (status -All -Json unavailable or silent) - fail closed' }
+  elseif (-not $facts.EngineStale) { $engineKeep = "holder alive by agentq's own verdict (why=$($facts.EngineWhy)$(if ($null -ne $facts.EngineSessionIdleMin) { ", session beat $($facts.EngineSessionIdleMin) min ago" })) - a dead or recycled owner pid is not a dead holder" }
+  if ($facts.OwnerState -in 'gone', 'recycled' -and $engineKeep) { return [pscustomobject]@{ Safe = $false; Verdict = 'keep'; Reason = $engineKeep } }
   if ($facts.OwnerState -eq 'gone') { return [pscustomobject]@{ Safe = $true; Verdict = 'release'; Reason = 'owner pid gone (backup-first release)' } }
   if ($facts.OwnerState -eq 'recycled') { return [pscustomobject]@{ Safe = $true; Verdict = 'release'; Reason = 'owner pid recycled, start-time mismatch (backup-first release)' } }
   # ALIVE and matching: only a long-idle, clean, pushed slot.
@@ -186,6 +198,7 @@ function Test-SlotSafeToRelease($lease, $facts) {
   if ($facts.IdleMin -lt ($facts.IdleHours * 60)) {
     return [pscustomobject]@{ Safe = $false; Verdict = 'keep'; Reason = "owner alive, idle $([math]::Round($facts.IdleMin / 60, 1))h < $($facts.IdleHours)h" }
   }
+  if ($engineKeep) { return [pscustomobject]@{ Safe = $false; Verdict = 'keep'; Reason = $engineKeep } }
   return [pscustomobject]@{ Safe = $true; Verdict = 'release'; Reason = "owner alive but idle $([math]::Round($facts.IdleMin / 60, 1))h, clean and pushed" }
 }
 
@@ -205,7 +218,7 @@ function Write-ReclaimJournal($entry) {
 }
 
 # Backup-first release via the existing mechanism. NEVER deletes anything.
-function Invoke-ReclaimRelease($lease, $why) {
+function Invoke-ReclaimRelease($lease, $why, [string]$ownerState) {
   $agentq = Join-Path $PSScriptRoot 'agentq.ps1'
   if (-not (Test-Path -LiteralPath $agentq)) { return @{ Ok = $false; Why = "agentq unlease unavailable: $agentq not found" } }
   $slot = "$(LProp $lease 'slot' '')"
@@ -220,7 +233,11 @@ function Invoke-ReclaimRelease($lease, $why) {
   # backup) after checking the worktree - so it passes the deliberate key too. Without it, a 48 h idle lease
   # with a leftover live shell was UNRELEASABLE through any verb (measured: reclaim suite exit 3, 'NOT
   # released - relidle/relidle is held by sib (pid ...)').
-  $uargs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $agentq, 'unlease', '-Repo', $path, '-Slot', $slot, '-LeaseId', $id, '-Force', '-ForceLive', '-Reason', $r)
+  # B1 (2026-12-24): -ForceLive ONLY for that live-owner case. It is also the key that overrides agentq's own
+  # "this holder is alive" refusal, so a gone/recycled owner gets -Force alone and the engine keeps the last word.
+  $uargs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $agentq, 'unlease', '-Repo', $path, '-Slot', $slot, '-LeaseId', $id, '-Force')
+  if ($ownerState -eq 'alive') { $uargs += '-ForceLive' }
+  $uargs += @('-Reason', $r)
   $out = @(& pwsh @uargs 2>&1 | ForEach-Object { "$_" })
   $code = $LASTEXITCODE
   if ($code -eq 0) { return @{ Ok = $true; Why = (@($out | Where-Object { $_ -match '\S' }) -join ' | ') } }
@@ -239,6 +256,25 @@ if (-not (Test-Path -LiteralPath $ldir)) {
 }
 
 $dirs = if ($Repo) { @(Join-Path $ldir $Repo) } else { @(Get-ChildItem -LiteralPath $ldir -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName) }
+
+# B1 (2026-12-24, ADR 0017): agentq's own verdict on every lease - ONE `status -All -Json` per run (a read-only verb:
+# it reaps nothing, consumes no notice, renews nothing). $null = no verdict, and Test-SlotSafeToRelease then keeps.
+function Get-EngineVerdicts {
+  $agentq = Join-Path $PSScriptRoot 'agentq.ps1'
+  if (-not (Test-Path -LiteralPath $agentq)) { return $null }
+  try {
+    $raw = @(& pwsh -NoProfile -ExecutionPolicy Bypass -File $agentq status -All -Json 2>$null | ForEach-Object { "$_" })
+    if ($LASTEXITCODE) { return $null }
+    $start = -1
+    for ($k = 0; $k -lt $raw.Count; $k++) { if ($raw[$k].TrimStart().StartsWith('{')) { $start = $k; break } }
+    if ($start -lt 0) { return $null }
+    $o = ($raw[$start..($raw.Count - 1)] -join "`n") | ConvertFrom-Json -DateKind String
+    $m = @{}
+    foreach ($l in @($o.leases)) { if ($l) { $m["$($l.repo)/$($l.slot)".ToLowerInvariant()] = $l } }
+    return $m
+  } catch { return $null }
+}
+$engine = Get-EngineVerdicts
 
 $files = @()
 foreach ($d in $dirs) { if (Test-Path -LiteralPath $d) { $files += @(Get-ChildItem -LiteralPath $d -Filter '*.json' -File -ErrorAction SilentlyContinue) } }
@@ -275,6 +311,19 @@ foreach ($f in $files) {
     PregateWhy  = $null
     SelfOwned   = $false
     SelfOwnedWhy = ''
+    EngineKnown = $false
+    EngineStale = $false
+    EngineWhy   = ''
+    EngineSessionIdleMin = $null
+  }
+  if ($parseable -and $engine) {
+    $ev = $engine["$repoName/$slot".ToLowerInvariant()]
+    if ($ev) {
+      $facts.EngineKnown = $true
+      $facts.EngineStale = [bool](LProp $ev 'stale' $false)
+      $facts.EngineWhy = "$(LProp $ev 'why' '')"
+      $facts.EngineSessionIdleMin = LProp $ev 'sessionIdleMin' $null
+    }
   }
   if ($parseable) {
     if (Test-SelfOwnedPid $lease) {
@@ -314,7 +363,7 @@ foreach ($f in $files) {
   $pidVal = if ($parseable) { (LProp $lease 'pid' $null) } else { $null }
   if ($v.Safe) {
     if ($Apply) {
-      $res = Invoke-ReclaimRelease $lease $v.Reason
+      $res = Invoke-ReclaimRelease $lease $v.Reason $facts.OwnerState
       if ($res.Ok) { $verdict = 'released'; $reason = "$($v.Reason); $($res.Why)" }
       else { $verdict = 'release-failed'; $reason = "$($v.Reason); $($res.Why)" }
     } else {

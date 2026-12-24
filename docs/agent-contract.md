@@ -48,13 +48,22 @@ Public repository: no secrets, no private repo names, no machine-specific paths 
    may refuse a specific repo is the shared-clone guard, and it reads that map.
 8. **Exit codes are a contract**: 0 ok · 2 usage · 3 frozen/blocked/timeout · 4 release superseded ·
    5 land conflict · 6 land pre-gate · 7 `lease -Wait` bound · 8 oversized changelog · 9 land finalize ·
-   10 land deps. Never invent a new one; document a new one in `agentq help` and the ADR.
+   10 land deps · 11 land refused a silent no-op · 12 land environment failure (the pre-push could not RUN its
+   tool in this process - e.g. a RedirectionGuard-restricted token, os error 448 - so it is NOT a conflict: land
+   from a session or the cloud pool whose process can; ADR 0017). Never invent a new one; document a new one in
+   `agentq help` and the ADR.
 9. **Work handed to a slot is sacred.** Never delete or rewrite `refs/backup/**`: those refs (and the
    bundles beside them) are the only copy of work taken out of a slot, and `prune` deliberately leaves
    them alone. A take-over must say what it saved — `Publish-SlotTakeover` journals `lease-takeover`,
    appends to `slots/<repo>--<slot>.jsonl`, notifies the previous holder and prints the ref, the short
    sha and the exact restore command. Anything that resets a tree without that is a data-loss bug from
-   the user's side even when the bytes were saved.
+   the user's side even when the bytes were saved. A slot whose lease ended UNDER its holder while its tree held
+   LIVE uncommitted work (the holder was forced out alive, or the tree is still being written) is better still: it
+   is not reset at all but QUARANTINED (`leases/<repo>/<slot>.quarantine`), never handed to a new lease until its
+   holder takes it back as it is, the work is restored elsewhere or an operator lifts it with a reason (ADR 0017).
+   A lease is ended involuntarily only when agentq itself judges it stale - its holder SESSION's beat counts, its
+   owner pid alone never does - and only the holder may write in its slot (`commit`, `publish`, `run` refuse
+   anyone else with exit 3).
 10. **A design decision goes to `docs/adr/NNNN-<slug>.md`** before the code, and it must record what was
     measured. A correction is an edit to that ADR, not a new one: mark the row FIXED with the date, the
     measurement and the suite name, or mark it NOT A DEFECT with the code evidence that says so. Read the
