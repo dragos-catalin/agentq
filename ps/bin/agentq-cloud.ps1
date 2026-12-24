@@ -156,13 +156,16 @@ if ($Cancel) {
 # Workspace registry: where each warm workspace lives (VM project/zone). Control plane = $CtlProject.
 # Built-ins + config `cloudRegistry` ({ "<ws>": { "project": "..", "zone": ".." } }) so a new
 # workspace needs no code change. vitals-win (DC-063) = Windows Server 2025 for Windows-only gates.
+# An entry with "provider": "azure" is an EPHEMERAL Azure node (az-provision.ps1: project = subscription,
+# zone = region, resourceGroup = its own group): it deletes itself when idle, so the client never calls a
+# lifecycle op on it - its state is its heartbeat (Get-AzureNodeStatus).
 $Registry = @{ codai = @{ project = 'codai-training'; zone = 'europe-west4-a' }; 'vitals-win' = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
 try {
   $cfgPath = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $PSScriptRoot 'agentq-config.json' }
   if (Test-Path -LiteralPath $cfgPath) {
     $cfgObj = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
     $cr = $cfgObj.PSObject.Properties['cloudRegistry']
-    if ($cr -and $cr.Value) { foreach ($p in $cr.Value.PSObject.Properties) { $Registry[$p.Name] = @{ project = "$($p.Value.project)"; zone = "$($p.Value.zone)" } } }
+    if ($cr -and $cr.Value) { foreach ($p in $cr.Value.PSObject.Properties) { $Registry[$p.Name] = @{ project = "$($p.Value.project)"; zone = "$($p.Value.zone)"; provider = $(if ($p.Value.PSObject.Properties['provider'] -and "$($p.Value.provider)") { "$($p.Value.provider)".ToLowerInvariant() } else { 'gce' }); resourceGroup = $(if ($p.Value.PSObject.Properties['resourceGroup']) { "$($p.Value.resourceGroup)" } else { '' }); size = $(if ($p.Value.PSObject.Properties['size']) { "$($p.Value.size)" } else { '' }); createdAt = $(if ($p.Value.PSObject.Properties['createdAt']) { "$($p.Value.createdAt)" } else { '' }) } } }
     # The switch is opt-IN either way round (arg or config): only a truthy value flips it, so a config
     # that says false never turns off an explicit -AsyncResume. Read exactly like cloudRegistry above.
     $ar = $cfgObj.PSObject.Properties['cloudAsyncResume']
@@ -176,6 +179,7 @@ try {
 if (-not $Registry.ContainsKey($Ws) -and -not ($Project -and $Zone)) { [Console]::Error.WriteLine("agentq-cloud: unknown workspace '$Ws' (known: $($Registry.Keys -join ', '); or pass -Project/-Zone)"); exit 2 }
 if (-not $Project) { $Project = $Registry[$Ws].project }
 if (-not $Zone) { $Zone = $Registry[$Ws].zone }
+$Provider = if ($Registry.ContainsKey($Ws) -and $Registry[$Ws]['provider']) { "$($Registry[$Ws]['provider'])" } else { 'gce' }
 $Vm = "ws-$Ws"; $Bucket = "gs://$CtlProject-devcloud-jobs"
 $Root = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }
 $Journal = Join-Path $Root 'journal.jsonl'
@@ -593,6 +597,29 @@ function Get-PrewakeAction {
     default { return 'wait' }
   }
 }
+function Get-AzureNodeStatus {
+  # Pure: the state of an EPHEMERAL Azure node, read from the heartbeat its runner publishes every 30 s,
+  # because the client holds no Azure credential and calls no lifecycle op on such a node. RUNNING while it
+  # beats; DELETING once it announced its own deletion (the object outlives the node, so this also reads
+  # 'gone for good'); STALE when it stopped beating; GONE when there is no readable heartbeat at all - unless
+  # the node was created less than BootMin ago (registry createdAt): then it is PROVISIONING, still booting,
+  # and a job may be queued to it exactly like to a GCE VM that is starting. A heartbeat OLDER than createdAt
+  # was written by a previous node of the same name and is ignored.
+  param($Heartbeat, [datetime]$Now = [DateTime]::UtcNow, [int]$StaleSec = 300, [string]$CreatedAt = '', [int]$BootMin = 25)
+  $created = $null
+  if ($CreatedAt) { try { $created = ([DateTime]::Parse($CreatedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime() } catch { $created = $null } }
+  $booting = ($null -ne $created) -and (($Now.ToUniversalTime() - $created).TotalMinutes -lt $BootMin)
+  $none = $(if ($booting) { 'PROVISIONING' } else { 'GONE' })
+  if ($Heartbeat -is [string]) { if (-not "$Heartbeat".Trim()) { return $none }; try { $Heartbeat = $Heartbeat | ConvertFrom-Json } catch { return $none } }
+  if (-not $Heartbeat) { return $none }
+  $at = $null
+  if ($Heartbeat.PSObject.Properties['at'] -and $Heartbeat.at) { try { $at = ([DateTime]$Heartbeat.at).ToUniversalTime() } catch { $at = $null } }
+  if ($at -and $created -and $at -lt $created) { return $none }
+  if ($Heartbeat.PSObject.Properties['state'] -and "$($Heartbeat.state)" -eq 'deleting') { return 'DELETING' }
+  if (-not $at) { return $none }
+  if (($Now.ToUniversalTime() - $at).TotalSeconds -gt $StaleSec) { return 'STALE' }
+  'RUNNING'
+}
 # Transport: GCS JSON API + Compute REST with ONE gcloud access token. A gcloud process costs
 # 4-5 s on this machine (measured 2026-10-12), and a job made ~15 of them (83 s "upload").
 $script:Tok = $null; $script:TokAt = [DateTime]::MinValue
@@ -673,8 +700,8 @@ function Write-Obj([string]$name, [string]$file, [string]$type = 'application/oc
   }
 }
 $VmUrl = "https://compute.googleapis.com/compute/v1/projects/$Project/zones/$Zone/instances/$Vm"
-function Get-VmStatus { $r = Invoke-Api GET "$VmUrl`?fields=status"; if ($r.code -ne 200) { throw "compute GET $Vm -> $($r.code) $($r.body)" }; ($r.body | ConvertFrom-Json).status }
-function Invoke-VmOp([string]$op) { $r = Invoke-Api POST "$VmUrl/$op"; if ($r.code -ne 200) { throw "compute $op $Vm -> $($r.code) $($r.body)" } }
+function Get-VmStatus { if ($Provider -eq 'azure') { return (Get-AzureNodeStatus -Heartbeat (Read-Obj "ws/$Ws/heartbeat") -CreatedAt "$($Registry[$Ws]['createdAt'])") }; $r = Invoke-Api GET "$VmUrl`?fields=status"; if ($r.code -ne 200) { throw "compute GET $Vm -> $($r.code) $($r.body)" }; ($r.body | ConvertFrom-Json).status }
+function Invoke-VmOp([string]$op) { if ($Provider -eq 'azure') { throw "azure node $Vm is ephemeral: no '$op' (it deletes itself when idle; the autoscaler replaces it)" }; $r = Invoke-Api POST "$VmUrl/$op"; if ($r.code -ne 200) { throw "compute $op $Vm -> $($r.code) $($r.body)" } }
 # FILE a VM lifecycle op (resume/start) without waiting for the response, so the delta build and the
 # uploads run while the VM warms. The request is in flight the moment SendAsync returns; the caller parks
 # the handle and awaits it once, at the acceptance point (Wait-VmWake). Used only by -AsyncResume.
@@ -725,7 +752,8 @@ function Get-DevcloudQueueDepth([string]$ws) {
   # fails is $null (not measured), never 0 - the same rule the heartbeat follows.
   try { return [int]@(& gcloud storage ls "$Bucket/ws/$ws/queue/" 2>$null | Where-Object { $_ -and "$_".Trim() }).Count } catch { return $null }
 }
-function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) {
+function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone, [string]$provider = 'gce', [string]$size = '') {
+  if (-not $provider) { $provider = 'gce' }
   $vm = "ws-$ws"
   $why = @()
   $hb = Get-DevcloudHeartbeat $ws
@@ -735,7 +763,12 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
   # is reported in `unavailable` rather than being guessed from the heartbeat.
   $vst = ''
   $vmt = $null
-  try {
+  if ($provider -eq 'azure') {
+    # An ephemeral Azure node has no describe the client may call: its heartbeat is its state, and a node that
+    # announced its own deletion reads as stopped. Its size is the one az-provision recorded in the registry.
+    if ((Get-AzureNodeStatus -Heartbeat $hb) -eq 'DELETING') { $vst = 'TERMINATED' }
+    if ($size) { $vmt = $size }
+  } else { try {
     $vj = @(& gcloud compute instances describe $vm --project $project --zone $zone --format=json 2>$null) -join "`n"
     if ("$vj".Trim()) {
       $vobj = $vj | ConvertFrom-Json
@@ -744,7 +777,7 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
       # needs, and a fact only the describe carries - a VM's state alone cannot price it.
       if ($vobj.machineType) { $vmt = [string]($vobj.machineType -split '/')[-1] }
     } else { $why += "VM $vm was not described in $project/$zone" }
-  } catch { $why += "VM describe failed: $($_.Exception.Message)" }
+  } catch { $why += "VM describe failed: $($_.Exception.Message)" } }
 
   $heartbeatAt = $null; $heartbeatAgeSec = $null; $idleSec = $null
   if ($hb) {
@@ -787,13 +820,13 @@ function Get-DevcloudWorkspaceRow([string]$ws, [string]$project, [string]$zone) 
   } catch {}
   $row = [ordered]@{ ws = $ws; vm = $vm; project = $project; zone = $zone; state = $state; machineType = $vmt
     heartbeatAt = $heartbeatAt; heartbeatAgeSec = $heartbeatAgeSec; idleSec = $idleSec; queueDepth = (Get-DevcloudQueueDepth $ws)
-    freeGB = $freeGB; groupNodes = $groupNodes }
+    freeGB = $freeGB; groupNodes = $groupNodes; provider = $provider }
   [pscustomobject]@{ row = $row; why = @($why) }
 }
 function Get-DevcloudStatusDoc {
   $doc = [ordered]@{ v = 1; at = [DateTime]::UtcNow.ToString('o'); workspaces = @(); unavailable = @() }
   foreach ($name in @($Registry.Keys | Sort-Object)) {
-    $r = Get-DevcloudWorkspaceRow -ws $name -project $Registry[$name].project -zone $Registry[$name].zone
+    $r = Get-DevcloudWorkspaceRow -ws $name -project $Registry[$name].project -zone $Registry[$name].zone -provider "$($Registry[$name]['provider'])" -size "$($Registry[$name]['size'])"
     $doc.workspaces += $r.row
     if (@($r.why).Count) { $doc.unavailable += [ordered]@{ ws = $name; why = (@($r.why) -join '; ') } }
   }
@@ -804,7 +837,9 @@ if ($Status) {
   # `-Status -Json` is the read-only machine surface Vitals calls (ADR 0050): stdout is the JSON and
   # nothing else. The block below it is the human table `-Status` has always printed, unchanged.
   if ($Json) { Out-Line ((Get-DevcloudStatusDoc) | ConvertTo-Json -Depth 6); exit 0 }
-  & gcloud compute instances describe $Vm --project $Project --zone $Zone --format='table(name,status,machineType.basename(),lastStartTimestamp,lastSuspendedTimestamp)' 2>&1 | ForEach-Object { Out-Line "$_" }
+  if ($Provider -eq 'azure') { Out-Line ("{0}  azure  subscription {1}  region {2}  group {3}  (ephemeral: it deletes itself when idle)" -f $Vm, $Project, $Zone, $Registry[$Ws]['resourceGroup']) }
+  else { & gcloud compute instances describe $Vm --project $Project --zone $Zone --format='table(name,status,machineType.basename(),lastStartTimestamp,lastSuspendedTimestamp)' 2>&1 | ForEach-Object { Out-Line "$_" } }
+  $fix = if ($Provider -eq 'azure') { 'an Azure node is not reset: the autoscaler janitor deletes a dead one' } else { "gcloud compute instances reset $Vm --zone $Zone --project $Project" }
   $hbRaw = Read-Gcs "$Bucket/ws/$Ws/heartbeat"
   Out-Line "heartbeat: $hbRaw".TrimEnd()
   # The one-line diagnosis this cost an hour to reach by hand: RUNNING + a heartbeat that stopped moving
@@ -818,20 +853,22 @@ if ($Status) {
       $hbAge = [math]::Round(([DateTime]::UtcNow - ([DateTime]$hb.at).ToUniversalTime()).TotalSeconds)
       # 30 s is the heartbeat cadence and 300 s is ten missed beats: below that the agent may just be
       # between ticks, so the middle band reports what it sees instead of advising a reset.
-      if ($hbAge -gt 300) { Out-Line "agent: STALE ${hbAge}s (heartbeat state '$($hb.state)') - reset it: gcloud compute instances reset $Vm --zone $Zone --project $Project" }
-      elseif ($hbAge -gt 90) { Out-Line "agent: quiet ${hbAge}s (heartbeat state '$($hb.state)'; it beats every 30 s) - read again in a minute, then: gcloud compute instances reset $Vm --zone $Zone --project $Project" }
+      if ($hbAge -gt 300) { Out-Line "agent: STALE ${hbAge}s (heartbeat state '$($hb.state)') - reset it: $fix" }
+      elseif ($hbAge -gt 90) { Out-Line "agent: quiet ${hbAge}s (heartbeat state '$($hb.state)'; it beats every 30 s) - read again in a minute, then: $fix" }
       else { Out-Line "agent: ok (${hbAge}s ago, state '$($hb.state)')" }
     } elseif ($vst -ne 'RUNNING') { Out-Line "agent: n/a ($Vm is $vst)" }
   } catch { Out-Line "agent: unknown ($($_.Exception.Message))" }
   & gcloud storage ls "$Bucket/ws/$Ws/queue/" 2>$null | ForEach-Object { Out-Line "queued: $_" }
   exit 0
 }
-if ($Suspend) { Invoke-VmOp suspend; Out-Line "suspend requested for $Vm"; exit 0 }
-if ($IdleSuspend) { $null = Invoke-IdleSuspend "$(Get-VmStatus)"; exit 0 }
+if ($Suspend) { if ($Provider -eq 'azure') { [Console]::Error.WriteLine("agentq-cloud: $Vm is an Azure node - never suspended, it deletes itself when idle"); exit 2 }; Invoke-VmOp suspend; Out-Line "suspend requested for $Vm"; exit 0 }
+if ($IdleSuspend) { if ($Provider -eq 'azure') { Out-Line "no suspend: $Vm is an Azure node (it deletes itself when idle)"; exit 0 }; $null = Invoke-IdleSuspend "$(Get-VmStatus)"; exit 0 }
 if ($Prewake) {
   # Wake the workspace and RETURN. No job, no queue entry: the caller wanted a running VM, not a run.
   # The op is chosen by the pure Get-PrewakeAction; a transient state is polled (no op) until it settles.
   $from = Get-VmStatus
+  # An Azure node has nothing to wake: RUNNING is 'none', a booting one is polled ('wait'), a deleting one is gone.
+  if ($Provider -eq 'azure' -and $from -eq 'DELETING') { [Console]::Error.WriteLine("agentq-cloud: $Vm (Azure) deleted itself - nothing to wake"); exit 4 }
   $action = Get-PrewakeAction -Status $from
   $latencyS = 0.0
   if ($action -eq 'resume') { Invoke-VmOp resume }
@@ -948,6 +985,9 @@ try {
   #    before. ON (-AsyncResume): FILE it and let the bundle/patch/upload proceed while the VM warms; the
   #    handle is awaited once, at the queue point (Wait-VmWake), so the wake is off the pre-upload path.
   $st = Get-VmStatus; $resumeFrom = $st; $resumeAt = $null; $wake = $null
+  # An Azure node is never woken: RUNNING takes the job, PROVISIONING (booting) queues it like a starting GCE
+  # VM; anything else (it deleted itself, or died) is "unavailable, nothing submitted".
+  if ($Provider -eq 'azure' -and $st -notin 'RUNNING', 'PROVISIONING') { throw "azure node $Vm is $st - an Azure node is never woken (it deleted itself or died)" }
   if ($st -eq 'SUSPENDED') {
     if ($AsyncResume) { $wake = Start-VmOpAsync resume; $resumeAt = [DateTime]::UtcNow; Out-Line "[agentq-cloud] resuming $Vm (was SUSPENDED) - filed async, the delta builds while it warms" }
     else { Invoke-VmOp resume; $resumeAt = [DateTime]::UtcNow; Out-Line "[agentq-cloud] resuming $Vm (was SUSPENDED)" }
@@ -1125,7 +1165,7 @@ try {
   # in this run), because then a heartbeat that predates our own queue is proof of a frozen runner rather
   # than an unknown peer's long job. A VM that was already RUNNING keeps the conservative StaleClaimMin.
   $healFirstMin = Get-HealFirstIntervalMin -Resumed ([bool]$resumeAt) -WakeFirstHealMin $WakeFirstHealMin -StaleClaimMin $StaleClaimMin
-  while ([DateTime]::UtcNow -lt $deadline) {
+  :wait while ([DateTime]::UtcNow -lt $deadline) {
     if ($resumeAt -and -not $runningAt) { if ((Get-VmStatus) -eq 'RUNNING') { $runningAt = [DateTime]::UtcNow; Out-Line ("[agentq-cloud] {0} RUNNING after {1:N0}s" -f $Vm, ($runningAt - $resumeAt).TotalSeconds) } }
     if (-not $claimedAt) { if (Read-Gcs "$Bucket/jobs/$id/claimed") { $claimedAt = [DateTime]::UtcNow } }
     # Cheap pre-filter: no evidence is read (no GCS, no compute) until this attempt's backoff has elapsed.
@@ -1148,7 +1188,10 @@ try {
       switch ($dec.action) {
         'act' {
           $vst = Get-VmStatus
-          $act = if ($vst -eq 'RUNNING') { 'reset' } elseif ($vst -eq 'SUSPENDED') { 'resume' } else { $null }
+          # An Azure node is never reset or resumed. Stale, unclaimed and no peer = it is dead (it deleted itself or
+          # its VM died): end the wait now - the spec is marked abandoned below - instead of at the deadline.
+          if ($Provider -eq 'azure' -and $vst -notin 'RUNNING', 'PROVISIONING') { $stallReason = "azure node $Vm is $vst and never claimed the job (an Azure node is not healed; the autoscaler replaces it)"; Out-Line ("[agentq-cloud] ABORTING the wait for {0}: {1}" -f $id, $stallReason); break wait }
+          $act = if ($Provider -eq 'azure') { $null } elseif ($vst -eq 'RUNNING') { 'reset' } elseif ($vst -eq 'SUSPENDED') { 'resume' } else { $null }
           if ($act) {
             Invoke-VmOp $act
             $healCount++

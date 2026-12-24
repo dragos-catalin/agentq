@@ -25,9 +25,9 @@ $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($tool, [ref]$null, [ref]$errs)
 Check 'tool parses' (@($errs).Count -eq 0) (@($errs | ForEach-Object { $_.Message }) -join '; ')
 
-$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion', 'Test-QueueEntryFresh', 'Test-NodeBusy', 'Test-SpawnBudget', 'Get-MachineRamGb', 'Get-SpawnCells', 'Get-CellRefusal', 'ConvertTo-QuotaFree', 'Get-ReserveHave', 'Get-JanitorDeletes'
+$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion', 'Test-QueueEntryFresh', 'Test-NodeBusy', 'Test-SpawnBudget', 'Get-MachineRamGb', 'Get-SpawnCells', 'Get-CellRefusal', 'ConvertTo-QuotaFree', 'Get-ReserveHave', 'Get-JanitorDeletes', 'Get-EntryProvider', 'Get-AzureMemberState'
 $fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true))
-Check 'all fifteen pure functions present' ($fns.Count -eq $want.Count) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
+Check 'all pure functions present' ($fns.Count -eq $want.Count) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
 if ($fns.Count -ne $want.Count) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
 
 # eval ONLY the extracted function texts (no bleed from the rest of the file)
@@ -152,6 +152,31 @@ $cl2 = @(Get-SpawnCells @() @('europe-west1-b', 'europe-west6-a') 'codai-trainin
 Check 'cells: legacy burstZones + own zone, stem project' ($cl2.Count -eq 3 -and $cl2[2].zone -eq 'europe-north1-b' -and @($cl2 | Where-Object { $_.project -ne 'codai-training' }).Count -eq 0)
 Check 'cells: legacy zoneMachineTypes override' ($cl2[0].machineType -eq 'c2d-standard-32' -and $cl2[1].machineType -eq 'n2-standard-32')
 
+# --- ephemeral Azure members (2026-12-24): read from their heartbeat, never counted as a reserve ------
+Check 'provider: an azure registry entry' ((Get-EntryProvider ([pscustomobject]@{ provider = 'azure'; project = 's' })) -eq 'azure')
+Check 'provider: a hashtable entry' ((Get-EntryProvider @{ provider = 'Azure' }) -eq 'azure')
+Check 'provider: no provider field = gce' ((Get-EntryProvider ([pscustomobject]@{ project = 'p' })) -eq 'gce')
+Check 'provider: null = gce' ((Get-EntryProvider $null) -eq 'gce')
+$c5 = $now.AddMinutes(-5).ToString('o'); $c40 = $now.AddMinutes(-40).ToString('o')
+Check 'azure state: a fresh heartbeat is RUNNING' ((Get-AzureMemberState 'idle' $now.AddSeconds(-20) $c40 $now 900 25) -eq 'RUNNING')
+Check 'azure state: an announced deletion is DELETED' ((Get-AzureMemberState 'deleting' $now.AddSeconds(-20) $c40 $now 900 25) -eq 'DELETED')
+Check 'azure state: no heartbeat yet, created 5 min ago, is PROVISIONING' ((Get-AzureMemberState '' $null $c5 $now 900 25) -eq 'PROVISIONING')
+Check 'azure state: never beat in 40 min is STALE' ((Get-AzureMemberState '' $null $c40 $now 900 25) -eq 'STALE')
+Check 'azure state: silent past the stale window is STALE' ((Get-AzureMemberState 'idle' $now.AddSeconds(-1000) $c40 $now 900 25) -eq 'STALE')
+Check 'azure state: a previous node''s deleting heartbeat is ignored while the new one boots' ((Get-AzureMemberState 'deleting' $now.AddMinutes(-30) $c5 $now 900 25) -eq 'PROVISIONING')
+Check 'azure state: no createdAt and no heartbeat is STALE (never kept forever)' ((Get-AzureMemberState '' $null '' $now 900 25) -eq 'STALE')
+function AzRow([string]$n, [string]$s) { [pscustomobject]@{ name = $n; state = $s; heartbeatAgeSec = 20; provider = 'azure' } }
+Check 'reserve: an Azure member never counts as a reserve' ((Get-ReserveHave @((Row 'codai' 'RUNNING'), (Row 'codai-b2' 'SUSPENDED'), (AzRow 'codai-b4' 'RUNNING')) 'codai') -eq 1)
+$withAz = @((Row 'codai' 'SUSPENDED' (200 * $h)), (Row 'codai-b2' 'SUSPENDED' (100 * $h)), (Row 'codai-b3' 'SUSPENDED' (90 * $h)), (AzRow 'codai-b4' 'PROVISIONING'))
+Check 'janitor: an Azure burst never makes a parked GCE reserve spare' (@(Get-JanitorDeletes $withAz 'codai' 2 24).Count -eq 0)
+$atg = @([pscustomobject]@{ provider = 'azure'; stems = @('agentq-lx', 'frontiers') }, [pscustomobject]@{ project = 'dragos-devcloud'; zone = 'europe-west10-a' }, [pscustomobject]@{ provider = 'azure'; subscription = 'sub-1'; region = 'westeurope'; spot = $true })
+$ca = @(Get-SpawnCells $atg @() 'p' 'z' 'n2-standard-32' $null 'agentq-lx')
+Check 'cells: an Azure target is an azure cell, in order' ($ca.Count -eq 3 -and $ca[0].provider -eq 'azure' -and $ca[1].provider -eq 'gce' -and $ca[2].provider -eq 'azure') (@($ca | ForEach-Object provider) -join ',')
+Check 'cells: an Azure target carries its subscription, region and spot' ($ca[2].project -eq 'sub-1' -and $ca[2].zone -eq 'westeurope' -and $ca[2].spot)
+$cc = @(Get-SpawnCells $atg @() 'p' 'z' 'n2-standard-32' $null 'codai')
+Check 'cells: a stems list keeps codai off the 8-vCPU Azure cells' ($cc.Count -eq 2 -and @($cc | Where-Object { $_.provider -eq 'azure' -and -not $_.project }).Count -eq 0) (@($cc | ForEach-Object { "$($_.provider):$($_.project)" }) -join ',')
+Check 'cells: no stem given = every target (old callers)' (@(Get-SpawnCells $atg @() 'p' 'z' 'n2-standard-32' $null).Count -eq 3)
+
 # --- wiring guards (string contracts other components read) ----------------------------------------
 $txt = Get-Content -LiteralPath $tool -Raw
 foreach ($ev in 'node-created', 'node-deleted', 'node-resumed', 'node-reset', 'disk-low', 'autoscale') {
@@ -172,6 +197,11 @@ Check 'spawn budget enforced before any create' ($txt.Contains('Test-SpawnBudget
 Check 'fleet snapshot takes a VM state only from its registered project + zone' ($txt.Contains('$registry[$n].project -eq $p -and $registry[$n].zone -eq $iz'))
 Check 'busy derives from Test-NodeBusy (VM state + heartbeat age)' ($txt.Contains('$busy = Test-NodeBusy'))
 Check 'the reserve rule counts members in any state, not parked ones' ($txt.Contains('$reserveHave = Get-ReserveHave $rows $stem') -and $txt.Contains('if ($reserveN -gt $reserveHave') -and -not $txt.Contains('$reserveN -gt $parked.Count'))
+Check 'fleet snapshot never lists an Azure subscription as a GCP project' ($txt.Contains('Where-Object { $_[''provider''] -ne ''azure'' }') -and $txt.Contains('(Get-EntryProvider $_) -ne ''azure'' } | ForEach-Object { "$($_.project)" }'))
+Check 'an Azure member reads its state from Get-AzureMemberState, not gcloud' ($txt.Contains('$vst = if ($prov -eq ''azure'') { Get-AzureMemberState'))
+Check 'the janitor deletes dead Azure members (group + registry)' ($txt.Contains('kind = ''delete-azure-member''') -and $txt.Contains('$r = Remove-AzureMember $a.node; if ($r.ok) { $applied += $a; $null = Remove-ConfigMember $a.node'))
+Check 'an Azure spawn goes through az-provision and registers its provider' ($txt.Contains('''az-provision.ps1''') -and $txt.Contains('Add-ConfigMember $stem $a.node $spawned.zone $spawned.project $extra'))
+Check '-All never skips a group holding an Azure member (its janitor must run)' ($txt.Contains('-and -not @($members | Where-Object { "$($registry[$_][''provider''])" -eq ''azure'' }).Count'))
 Check 'the janitor deletes through Get-JanitorDeletes (no shared, never-decremented parked test)' ($txt.Contains('Get-JanitorDeletes $rows $stem $reserveN') -and -not $txt.Contains('$keep = $parkedCount - 1 -ge $reserveN'))
 # the consumer side: agentq-cloud.ps1 launches this tool DETACHED on every submit; agentq.ps1 reads
 # the loadmap for placement. Both are the wiring this suite can check without running the fleet.

@@ -37,3 +37,21 @@ export declare function fsTransport(root: string): Transport & { readonly kind: 
 export declare function runOnce(transport: Transport, opts?: RunOnceOptions): Promise<RunOnceOutcome>;
 /** Spec versions this runner executes; anything else is refused with exit 64. */
 export declare const SPEC_VERSIONS: readonly number[];
+/** Body of the GCP STS token exchange (Azure managed-identity JWT -> federated GCP token). */
+export declare function stsExchangeBody(
+    audience: string,
+    subjectToken: string,
+): {
+    audience: string;
+    grantType: string;
+    requestedTokenType: string;
+    scope: string;
+    subjectTokenType: string;
+    subjectToken: string;
+};
+/** Azure IMDS managed-identity token URL for one resource (client_id = the user-assigned identity). */
+export declare function imdsTokenUrl(resource: string, clientId?: string): string;
+/** ARM DELETE of a resource group (an ephemeral Azure node removes its own group when idle). */
+export declare function armDeleteGroupUrl(subscription: string, resourceGroup: string): string;
+/** Hard lifetime of an Azure node in hours: a positive number, else 12. */
+export declare function azureMaxHours(v: unknown): number;

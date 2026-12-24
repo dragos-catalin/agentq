@@ -203,9 +203,36 @@ function Test-SpawnBudget([string[]]$spawnTimes, [datetime]$nowUtc, [int]$maxPer
 # RUNNING a job (or idling toward its self-suspend) is still one of them. Counting only SUSPENDED/TERMINATED
 # members read every awake reserve as missing - measured 2026-12-24 in a dry run of this script: with
 # codai-b2/b3 RUNNING minutes before their suspend it planned `spawn-member codai-b4`, and every later tick
-# would have planned another. A registered member whose VM is gone has no state and does not count. Pure.
+# would have planned another. A registered member whose VM is gone has no state and does not count. An
+# EPHEMERAL Azure member never counts (2026-12-24): it deletes itself when idle, and counting it would let the
+# janitor delete a parked GCE reserve in its place. Pure.
 function Get-ReserveHave($rows, [string]$stem) {
-  @($rows | Where-Object { $_ -and "$($_.name)" -ne $stem -and "$($_.state)" }).Count
+  @($rows | Where-Object { $_ -and "$($_.name)" -ne $stem -and "$($_.state)" -and (Get-EntryProvider $_) -ne 'azure' }).Count
+}
+# The provider of a registry entry, a row or a burst target: 'azure' for an EPHEMERAL Azure node
+# (az-provision.ps1 / azure-estate.ps1), else 'gce'. Pure.
+function Get-EntryProvider($entry) {
+  if ($null -eq $entry) { return 'gce' }
+  $v = if ($entry -is [System.Collections.IDictionary]) { $entry['provider'] } elseif ($entry.PSObject.Properties['provider']) { $entry.provider } else { $null }
+  if ("$v" -match '^(?i)azure$') { 'azure' } else { 'gce' }
+}
+# The state of an EPHEMERAL Azure member (2026-12-24), from what it publishes: the autoscaler never calls a
+# lifecycle op on it (never parked, resumed or reset; it deletes itself when idle). RUNNING = it beats;
+# PROVISIONING = no heartbeat of its own yet and created less than bootMin ago (it counts as running, like a
+# GCE VM that is booting); DELETED = it announced its own deletion; STALE = silent past staleSec, or never beat
+# within bootMin (dead or wedged: the janitor deletes its group). A heartbeat older than createdAt was written
+# by a previous node of the same name and is ignored. Pure.
+function Get-AzureMemberState([string]$hbState, $hbAt, [string]$createdAt, [datetime]$nowUtc, [int]$staleSec, [int]$bootMin) {
+  $created = $null
+  $tp = [datetime]::MinValue
+  if ($createdAt -and [datetime]::TryParse($createdAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$tp)) { $created = $tp.ToUniversalTime() }
+  $at = $null
+  if ($null -ne $hbAt -and "$hbAt") { try { $at = ([datetime]$hbAt).ToUniversalTime() } catch { $at = $null } }
+  if ($at -and $created -and $at -lt $created) { $at = $null }
+  if ($at -and $hbState -eq 'deleting') { return 'DELETED' }
+  if ($at -and ($nowUtc - $at).TotalSeconds -le $staleSec) { return 'RUNNING' }
+  if (-not $at -and $created -and ($nowUtc - $created).TotalMinutes -lt $bootMin) { return 'PROVISIONING' }
+  'STALE'
 }
 # The parked members the janitor deletes: past idleDeleteHours, oldest heartbeat first, never the primary,
 # never more than the members above the reserve, and only while the group is quiet (at most one RUNNING).
@@ -238,16 +265,25 @@ function Get-MachineRamGb([string]$machineType) {
 # serviceAccount?} cells, so a burst can live in ANOTHER project than its stem - the devcloud project
 # (dragos-devcloud) instead of codai-training, whose regional quota belongs to training and CI runs.
 # Without it: the legacy `burstZones` in the stem's own project, then the stem's own zone. Pure.
-function Get-SpawnCells($burstTargets, [string[]]$burstZones, [string]$stemProject, [string]$stemZone, [string]$defaultMachineType, $zoneMachineTypes) {
+# A target { "provider": "azure", subscription?, region?, spot?, stems? } is an EPHEMERAL Azure cell
+# (az-provision.ps1 picks the subscription x region with a free slot). `stems` (any target, optional) = the
+# groups it serves: an Azure cell has 8 vCPU (10 cores per region and subscription, never raised), too small
+# for some lanes (2026-12-24: codai stays on GCE).
+function Get-SpawnCells($burstTargets, [string[]]$burstZones, [string]$stemProject, [string]$stemZone, [string]$defaultMachineType, $zoneMachineTypes, [string]$stem = '') {
   $cells = @()
   $bt = @($burstTargets | Where-Object { $_ })
   if ($bt.Count) {
     foreach ($t in $bt) {
+      if ($stem -and $t.PSObject.Properties['stems'] -and @($t.stems).Count -and -not (@($t.stems | ForEach-Object { "$_" }) -contains $stem)) { continue }
+      if ((Get-EntryProvider $t) -eq 'azure') {
+        $cells += [pscustomobject]@{ provider = 'azure'; project = $(if ($t.PSObject.Properties['subscription']) { "$($t.subscription)" } else { '' }); zone = $(if ($t.PSObject.Properties['region']) { "$($t.region)" } else { '' }); machineType = ''; serviceAccount = ''; spot = [bool]$(if ($t.PSObject.Properties['spot']) { $t.spot } else { $false }) }
+        continue
+      }
       $p = "$($t.project)"; $z = "$($t.zone)"
       if (-not $p -or -not $z) { continue }
       $mt = if ($t.PSObject.Properties['machineType'] -and "$($t.machineType)") { "$($t.machineType)" } else { $defaultMachineType }
       $sa = if ($t.PSObject.Properties['serviceAccount']) { "$($t.serviceAccount)" } else { '' }
-      $cells += [pscustomobject]@{ project = $p; zone = $z; machineType = $mt; serviceAccount = $sa }
+      $cells += [pscustomobject]@{ provider = 'gce'; project = $p; zone = $z; machineType = $mt; serviceAccount = $sa; spot = $false }
     }
     return $cells
   }
@@ -255,7 +291,7 @@ function Get-SpawnCells($burstTargets, [string[]]$burstZones, [string]$stemProje
     $zz = if ("$z") { "$z" } else { $stemZone }
     $mt = $defaultMachineType
     if ("$z" -and $zoneMachineTypes -and $zoneMachineTypes.PSObject.Properties["$z"]) { $mt = "$($zoneMachineTypes.PSObject.Properties["$z"].Value)" }
-    $cells += [pscustomobject]@{ project = $stemProject; zone = $zz; machineType = $mt; serviceAccount = '' }
+    $cells += [pscustomobject]@{ provider = 'gce'; project = $stemProject; zone = $zz; machineType = $mt; serviceAccount = ''; spot = $false }
   }
   $cells
 }
@@ -286,8 +322,8 @@ function Get-CellRefusal($quota, $occupied, $vcpus, [string]$cpuMetric, $diskNee
 $cfg = @{}
 try { if (Test-Path -LiteralPath $ConfigPath) { $o = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json; foreach ($p in $o.PSObject.Properties) { $cfg[$p.Name] = $p.Value } } } catch { Warn "devcloud-autoscale: config unreadable ($($_.Exception.Message)); defaults only" }
 $registry = @{}
-if ($cfg['cloudRegistry']) { foreach ($p in $cfg['cloudRegistry'].PSObject.Properties) { $registry[$p.Name] = @{ project = "$($p.Value.project)"; zone = "$($p.Value.zone)" } } }
-if (-not $registry.ContainsKey('codai')) { $registry['codai'] = @{ project = 'codai-training'; zone = 'europe-west4-a' } }
+if ($cfg['cloudRegistry']) { foreach ($p in $cfg['cloudRegistry'].PSObject.Properties) { $registry[$p.Name] = @{ project = "$($p.Value.project)"; zone = "$($p.Value.zone)"; provider = (Get-EntryProvider $p.Value); createdAt = $(if ($p.Value.PSObject.Properties['createdAt']) { "$($p.Value.createdAt)" } else { '' }) } } }
+if (-not $registry.ContainsKey('codai')) { $registry['codai'] = @{ project = 'codai-training'; zone = 'europe-west4-a'; provider = 'gce'; createdAt = '' } }
 $auto = $cfg['cloudAutoscale']
 function Get-AutoPolicy([string]$ws) {
   $p = @{ enabled = $true; reserve = @{}; maxNodesPerWs = 6; cooldownMin = 6; idleDeleteHours = 72; diskFloorGB = 24; standard = $false; machineType = ''; bootDiskType = ''; bootImage = ''; bootDiskGb = 0; preferSpawn = $false; burstZones = @(); zoneMachineTypes = @{}; burstTargets = @(); maxSpawnsPerDay = 4; staleQueueMin = 120; cloneSource = 'codai' }
@@ -347,13 +383,15 @@ function Update-Config([scriptblock]$mutate, [string]$what) {
   return $false
 }
 
-function Add-ConfigMember([string]$stem, [string]$node, [string]$zone = '', [string]$project = '') {
+function Add-ConfigMember([string]$stem, [string]$node, [string]$zone = '', [string]$project = '', $extra = $null) {
   $proj0 = $(if ($project) { $project } else { $registry[$stem].project })
   $z0 = $(if ($zone) { $zone } else { $registry[$stem].zone })
   $ok = Update-Config {
     param($o)
     if (-not $o.cloudRegistry.PSObject.Properties[$node]) {
-      $o.cloudRegistry | Add-Member -NotePropertyName $node -NotePropertyValue ([pscustomobject]@{ project = $proj0; zone = $z0 }) -Force
+      $v = [ordered]@{ project = $proj0; zone = $z0 }
+      if ($extra) { foreach ($k in @($extra.Keys)) { $v[$k] = $extra[$k] } }
+      $o.cloudRegistry | Add-Member -NotePropertyName $node -NotePropertyValue ([pscustomobject]$v) -Force
     }
     foreach ($kp in @($o.cloudWorkspaces.PSObject.Properties)) {
       $vals = @($kp.Value | ForEach-Object { "$_" })
@@ -407,6 +445,9 @@ $Bucket = "gs://$CtlProject-devcloud-jobs"
 # Queue depth counts FRESH entries only (Test-QueueEntryFresh): a dead entry is not demand.
 $StaleQueueMin = 120
 if ($auto -and $auto.PSObject.Properties['staleQueueMin'] -and $null -ne $auto.staleQueueMin) { $StaleQueueMin = [int]$auto.staleQueueMin }
+# An Azure node that has not beaten within this many minutes of its creation never booted (STALE).
+$AzureBootMin = 25
+if ($auto -and $auto.PSObject.Properties['azureBootMin'] -and $null -ne $auto.azureBootMin) { $AzureBootMin = [int]$auto.azureBootMin }
 function Get-QueueDepth([string]$ws) {
   $r = Gcloud @('storage', 'ls', "$Bucket/ws/$ws/queue/", '--quiet') 40
   if (-not $r -or $r.exit -ne 0) { return $null }
@@ -454,8 +495,10 @@ function Get-RegionQuota([string]$project, [string]$zone) {
 # must not shadow the live one. `cells` = devcloud nodes per project|region in every listed project
 # (registry + burstTargets), the occupancy Get-CellRefusal reads; `names` = every ws-* name seen.
 function Get-FleetSnapshot {
-  $proj = if ($registry.Count) { @($registry.Values | ForEach-Object { $_.project } | Sort-Object -Unique) } else { @('codai-training') }
-  if ($auto -and $auto.PSObject.Properties['burstTargets'] -and $auto.burstTargets) { $proj = @(@($proj) + @($auto.burstTargets | ForEach-Object { "$($_.project)" } | Where-Object { $_ }) | Sort-Object -Unique) }
+  # GCE entries only (2026-12-24): an Azure member's "project" is a subscription id, and one failed `instances
+  # list` on it marked the WHOLE snapshot incomplete. Azure members are read from their heartbeat instead.
+  $proj = if ($registry.Count) { @($registry.Values | Where-Object { $_['provider'] -ne 'azure' } | ForEach-Object { $_.project } | Sort-Object -Unique) } else { @('codai-training') }
+  if ($auto -and $auto.PSObject.Properties['burstTargets'] -and $auto.burstTargets) { $proj = @(@($proj) + @($auto.burstTargets | Where-Object { $_ -and (Get-EntryProvider $_) -ne 'azure' } | ForEach-Object { "$($_.project)" } | Where-Object { $_ }) | Sort-Object -Unique) }
   $snap = @{ depth = @{}; state = @{}; projects = $proj; ok = $true; cells = @{}; cellsOk = @{}; names = @() }
   $r = Gcloud @('storage', 'ls', '--recursive', "gs://$($Bucket -replace '^gs://', '')/ws/", '--quiet') 120
   if ($r -and $r.exit -eq 0) {
@@ -484,6 +527,26 @@ function Get-FleetSnapshot {
     } else { $snap.ok = $false; $snap.cellsOk[$p] = $false }
   }
   $snap
+}
+
+# The toolchains an Azure burst node needs: the clone source's own `devcloud-toolchains` (what a GCE burst
+# copies) plus python-uv (non-optional for a build node, see the GCE spawn).
+function Get-SourceToolchains([string]$src) {
+  $tc = ''
+  if ($src -and $registry.ContainsKey($src)) {
+    $r = Gcloud @('compute', 'instances', 'describe', "ws-$src", '--project', $registry[$src].project, '--zone', $registry[$src].zone, '--format', 'json(metadata.items)') 60
+    if ($r -and $r.exit -eq 0) { try { $it = @((($r.out | ConvertFrom-Json).metadata.items) | Where-Object { $_.key -eq 'devcloud-toolchains' }) | Select-Object -First 1; if ($it) { $tc = "$($it.value)" } } catch {} }
+  }
+  @(@("$tc" -split ',') + 'python-uv' | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
+}
+# Delete an ephemeral Azure member's group (dc-<name>) as the app (azure-estate.ps1 delete-node): idempotent -
+# a group already gone is success - and it never waits for the deletion to finish.
+function Remove-AzureMember([string]$node) {
+  $est = Join-Path $PSScriptRoot 'azure-estate.ps1'
+  if (-not (Test-Path -LiteralPath $est)) { return @{ ok = $false; why = "$est missing" } }
+  $out = @(& pwsh -NoProfile -File $est delete-node -Name $node -Subscription "$($registry[$node].project)" -ConfigPath $ConfigPath -Apply 2>&1)
+  if ($LASTEXITCODE -eq 0) { return @{ ok = $true; why = '' } }
+  @{ ok = $false; why = ("$(@($out)[-1])") }
 }
 
 # --- state ----------------------------------------------------------------------------------------
@@ -533,13 +596,16 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
     # the old per-member reads (slow but honest), never to zeros.
     $depth = if ($snap -and $snap.ok) { if ($snap.depth.ContainsKey($m)) { [int]$snap.depth[$m] } else { 0 } } else { Get-QueueDepth $m }
     $hbRaw = Get-Obj "ws/$m/heartbeat"
-    $freeGB = $null; $idleSec = $null; $hbAge = $null; $hbState = $null
-    if ($hbRaw -and $hbRaw.Trim()) { try { $hb = $hbRaw | ConvertFrom-Json; if ($hb.at) { $hbAge = [int][math]::Round(($now - ([DateTime]$hb.at).ToUniversalTime()).TotalSeconds) }; $hbState = "$($hb.state)"; if ($null -ne $hb.freeGB) { $freeGB = [double]$hb.freeGB }; if ($null -ne $hb.idleSec) { $idleSec = [int]$hb.idleSec } } catch {} }
+    $freeGB = $null; $idleSec = $null; $hbAge = $null; $hbState = $null; $hbAt = $null
+    if ($hbRaw -and $hbRaw.Trim()) { try { $hb = $hbRaw | ConvertFrom-Json; if ($hb.at) { $hbAt = $hb.at; $hbAge = [int][math]::Round(($now - ([DateTime]$hb.at).ToUniversalTime()).TotalSeconds) }; $hbState = "$($hb.state)"; if ($null -ne $hb.freeGB) { $freeGB = [double]$hb.freeGB }; if ($null -ne $hb.idleSec) { $idleSec = [int]$hb.idleSec } } catch {} }
     $busyMark = Get-Obj "ws/$m/busy"
-    $vst = if ($snap -and $snap.state.ContainsKey($m)) { $snap.state[$m] } else { Get-VmState $proj $zone "ws-$m" }
+    $prov = "$($registry[$m]['provider'])"
+    # An Azure member has no GCE VM: its state is what it publishes (Get-AzureMemberState).
+    $vst = if ($prov -eq 'azure') { Get-AzureMemberState "$hbState" $hbAt "$($registry[$m]['createdAt'])" $now ($StallResetMin * 60) $AzureBootMin } elseif ($snap -and $snap.state.ContainsKey($m)) { $snap.state[$m] } else { Get-VmState $proj $zone "ws-$m" }
     $busy = Test-NodeBusy "$hbState" ([bool]($busyMark -and $busyMark.Trim().Length -gt 0)) "$vst" $hbAge ($StallResetMin * 60)
-    $rows += [pscustomobject]@{ name = $m; project = $proj; zone = $zone; state = "$vst"; depth = $depth; busy = [bool]$busy; freeGB = $freeGB; idleSec = $idleSec; heartbeatAgeSec = $hbAge; role = $(if ($m -eq $stem) { 'primary' } else { 'member' }) }
-    if ($loadmap -and $null -ne $depth) { $loadmap[$m] = @{ depth = [int]$depth; busy = [bool]$busy; state = "$vst"; freeGB = $freeGB } }
+    $rows += [pscustomobject]@{ name = $m; project = $proj; zone = $zone; state = "$vst"; depth = $depth; busy = [bool]$busy; freeGB = $freeGB; idleSec = $idleSec; heartbeatAgeSec = $hbAge; role = $(if ($m -eq $stem) { 'primary' } else { 'member' }); provider = $prov }
+    # A dead Azure member reads TERMINATED to placement (its wake penalty) until the janitor deregisters it.
+    if ($loadmap -and $null -ne $depth) { $loadmap[$m] = @{ depth = [int]$depth; busy = [bool]$busy; state = $(if ($prov -eq 'azure' -and "$vst" -in 'DELETED', 'STALE') { 'TERMINATED' } else { "$vst" }); freeGB = $freeGB } }
   }
   # A member whose queue listing failed is NOT counted as zero AND does not veto the decision: the sum
   # over the measured members is a LOWER BOUND of the true depth, which is the safe direction for
@@ -548,11 +614,12 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
   $groupDepth = 0
   foreach ($r in $rows) { if ($null -ne $r.depth) { $groupDepth += [int]$r.depth } }
   $busyN = @($rows | Where-Object busy).Count
-  $running = @($rows | Where-Object state -eq 'RUNNING').Count
+  # A node that is booting is capacity already on its way (an Azure member is PROVISIONING until it beats).
+  $running = @($rows | Where-Object { $_.state -in 'RUNNING', 'PROVISIONING' }).Count
   $parked = @($rows | Where-Object { $_.state -in 'SUSPENDED', 'TERMINATED' })
   $want = Get-WantNodes -depth $groupDepth -busy $busyN -cap ([int]$pol.maxNodesPerWs)
   $actions = @()
-  $liveN = @($rows | Where-Object { $_.state -notin 'SUSPENDED', 'TERMINATED' }).Count
+  $liveN = @($rows | Where-Object { $_.state -notin 'SUSPENDED', 'TERMINATED', 'DELETED', 'STALE' }).Count
   $reserveN = 0; if ($pol.reserve.ContainsKey($stem)) { $reserveN = [int]$pol.reserve[$stem] }
   # Names already taken anywhere the fleet listing looked (registered OR not): a new member never reuses
   # the name of an unregistered VM (2026-12-24: an orphan ws-codai-b1 survived in another zone).
@@ -570,6 +637,12 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
   # ---- scale-down / hygiene (janitor passes only)
   if (-not $demandOnly) {
     foreach ($r in $rows) {
+      # An Azure member is ephemeral (never a durable primary): one that deleted itself or went silent has its
+      # group deleted - idempotent, as the app - and is deregistered, so placement stops offering it.
+      if ("$($r.provider)" -eq 'azure') {
+        if ("$($r.state)" -in 'DELETED', 'STALE') { $actions += [pscustomobject]@{ kind = 'delete-azure-member'; node = $r.name; why = $(if ("$($r.state)" -eq 'DELETED') { 'it deleted itself (heartbeat: deleting)' } else { "silent (heartbeat age $($r.heartbeatAgeSec) s): dead or wedged" }) } }
+        continue
+      }
       if ($r.name -eq $stem) { continue }   # the primary is never deleted or reset here
       if ($r.state -eq 'RUNNING' -and $r.heartbeatAgeSec -ne $null -and $r.heartbeatAgeSec -gt ($StallResetMin * 60) -and ($r.idleSec -eq $null -or $r.idleSec -gt ($StallResetMin * 60))) {
         $actions += [pscustomobject]@{ kind = 'reset-member'; node = $r.name; why = "heartbeat stale $($r.heartbeatAgeSec)s (wedged across a suspend)" }
@@ -629,10 +702,29 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
           # CELLS (2026-12-24): burstTargets (project + zone, possibly another project than the stem), else the
           # legacy burstZones in the stem's project plus its own zone. Each attempt is a real create; a refused
           # cell costs one quota read, not a ~30 s failed create.
-          $cells = @(Get-SpawnCells $pol.burstTargets @($pol.burstZones) $registry[$stem].project $registry[$stem].zone "$($pol.machineType)" $pol.zoneMachineTypes)
+          $cells = @(Get-SpawnCells $pol.burstTargets @($pol.burstZones) $registry[$stem].project $registry[$stem].zone "$($pol.machineType)" $pol.zoneMachineTypes $stem)
+          $azTc = $null
           $spawned = $null
           $refusals = @()
           foreach ($cell in $cells) {
+            if ("$($cell.provider)" -eq 'azure') {
+              # An EPHEMERAL Azure node (az-provision.ps1): the estate picks the subscription x region with a free
+              # slot (live quota re-checked, never raised), the node deletes itself when idle, and it is registered
+              # below WITH its provider so nothing ever treats it as a GCE VM.
+              $azp = Join-Path $PSScriptRoot 'az-provision.ps1'
+              if (-not (Test-Path -LiteralPath $azp)) { $refusals += "azure: $azp missing"; continue }
+              if ($null -eq $azTc) { $azTc = Get-SourceToolchains $src }
+              $aargs = @('-NoProfile', '-File', "`"$azp`"", '-Name', $a.node, '-Stem', $stem, '-Toolchains', "`"$azTc`"", '-ConfigPath', "`"$ConfigPath`"", '-Json', '-Apply')
+              if ("$($cell.project)") { $aargs += @('-Subscription', "$($cell.project)") }
+              if ("$($cell.zone)") { $aargs += @('-Region', "$($cell.zone)") }
+              if ([bool]$cell.spot) { $aargs += '-Spot' }
+              $azOut = Join-Path $StateDir "$stem.spawn.log"
+              $pr = Start-Process -FilePath 'pwsh' -ArgumentList $aargs -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $azOut -RedirectStandardError (Join-Path $StateDir "$stem.spawn.err")
+              $pj = $null; try { $pj = Get-Content -LiteralPath $azOut -Raw | ConvertFrom-Json } catch { $pj = $null }
+              if ($pr.ExitCode -eq 0 -and $pj -and "$($pj.subscription)") { $spawned = [pscustomobject]@{ provider = 'azure'; project = "$($pj.subscription)"; zone = "$($pj.region)"; extra = [ordered]@{ provider = 'azure'; resourceGroup = "$($pj.resourceGroup)"; tenant = "$($pj.tenant)"; size = "$($pj.size)"; createdAt = $now.ToString('o') } }; break }
+              $refusals += "azure: $(if ($pr.ExitCode -eq 4) { 'no enrolled cell has a free node slot' } else { "create failed (exit $($pr.ExitCode))" })"
+              continue
+            }
             $mt = "$($cell.machineType)"
             $zk = Get-MachineQuotaKey $mt
             $ramGb = Get-MachineRamGb $mt
@@ -660,10 +752,11 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
             $refusals += "$($cell.project)/$($cell.zone): create failed (exit $($pr.ExitCode))"
             Warn "autoscale: spawn $($a.node) in $($cell.project)/$($cell.zone) failed (exit $($pr.ExitCode)); trying the next cell"
           }
-          if ($spawned -and (Add-ConfigMember $stem $a.node $spawned.zone $spawned.project)) {
-            $script:registry[$a.node] = @{ project = $spawned.project; zone = $spawned.zone }
+          $extra = $(if ($spawned -and $spawned.PSObject.Properties['extra']) { $spawned.extra } else { $null })
+          if ($spawned -and (Add-ConfigMember $stem $a.node $spawned.zone $spawned.project $extra)) {
+            $script:registry[$a.node] = @{ project = $spawned.project; zone = $spawned.zone; provider = (Get-EntryProvider $spawned); createdAt = $(if ($extra) { "$($extra.createdAt)" } else { '' }) }
             $applied += $a; $upDone++
-            Write-Journal @{ event = 'node-created'; stem = $stem; node = $a.node; role = 'burst'; project = $spawned.project; zone = $spawned.zone; source = $src; why = $a.why }
+            Write-Journal @{ event = 'node-created'; stem = $stem; node = $a.node; role = 'burst'; provider = (Get-EntryProvider $spawned); project = $spawned.project; zone = $spawned.zone; source = $src; why = $a.why }
           } else {
             $script:Fail = 1
             Warn ("autoscale: spawn $($a.node) failed in every cell: " + ($refusals -join '; ') + "; see $StateDir\$stem.spawn.err")
@@ -671,6 +764,7 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
           continue
         }
       }
+      if ($a.kind -eq 'delete-azure-member') { $r = Remove-AzureMember $a.node; if ($r.ok) { $applied += $a; $null = Remove-ConfigMember $a.node; Write-Journal @{ event = 'node-deleted'; stem = $stem; node = $a.node; provider = 'azure'; reason = $a.why } } else { $script:Fail = 1; Warn "autoscale: delete azure $($a.node) failed: $($r.why)" }; continue }
       if ($a.kind -eq 'reset-member') { $r = Invoke-VmAction $registry[$a.node].project $registry[$a.node].zone "ws-$($a.node)" 'reset'; if ($r.ok) { $applied += $a; Write-Journal @{ event = 'node-reset'; stem = $stem; node = $a.node } } else { $script:Fail = 1; Warn "autoscale: reset $($a.node) failed: $($r.why)" }; continue }
       if ($a.kind -eq 'delete-member') { $r = Invoke-VmAction $registry[$a.node].project $registry[$a.node].zone "ws-$($a.node)" 'delete'; if ($r.ok) { $applied += $a; $null = Remove-ConfigMember $a.node; Write-Journal @{ event = 'node-deleted'; stem = $stem; node = $a.node; reason = $a.why } } else { $script:Fail = 1; Warn "autoscale: delete $($a.node) failed: $($r.why)" }; continue }
     }
@@ -723,7 +817,7 @@ foreach ($stem in $stems) {
     $members = @(Get-GroupMembers @($registry.Keys) $stem)
     $queued = 0
     foreach ($m in $members) { if ($snap.depth.ContainsKey($m)) { $queued += [int]$snap.depth[$m] } }
-    if ($queued -eq 0 -and $members.Count -le 1) {
+    if ($queued -eq 0 -and $members.Count -le 1 -and -not @($members | Where-Object { "$($registry[$_]['provider'])" -eq 'azure' }).Count) {
       Say "autoscale: $stem idle (no queued jobs)"
       continue
     }
