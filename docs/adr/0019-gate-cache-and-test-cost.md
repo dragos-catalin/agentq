@@ -123,8 +123,9 @@ Effect on the land above: one gate run instead of three; zero after a green full
     set the finish time.
   - Now the serial-only suites run first, alone and one after another in table order, exactly as before, only
     earlier.
-  - Then the pool starts longest-first, by the durations the last pooled run recorded
-    (`~/.codai/coord/suite-seconds.json`). Unknown suites start first, since they may be long.
+  - Then the pool starts longest-first, by the durations recorded in `~/.codai/coord/suite-seconds.json`. They
+    are saved as each suite finishes, so an interrupted run still informs the next one. Unknown suites start
+    first, since they may be long.
   - What each suite runs, its isolation, its verdict and the BARRIER lines are unchanged. `-Parallel 1` keeps the
     table order.
 - `poolParallel.agentq` raises the land gate from 4 to 8 when the parallel full run is green (see Rollout).

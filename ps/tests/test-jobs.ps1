@@ -450,19 +450,26 @@ Remove-Item Env:RUN_BUILD_NO_AGENTQ
 Check 'run-build child with a prompt finishes (stdin = empty file)' ($rbCode -eq 0 -and $rbOut -match 'built' -and $rbOut -match 'after-prompt') "code=$rbCode $rbOut"
 
 # --- WEDGED: run-build writes <ticket>.wedged, agentq status shows WEDGED ----------------------------
+# CAUSAL (2026-12-24): the silent child was `ping -n 30` - a 29 s window. Under a loaded pool (-Parallel 8, 99 %
+# CPU) the chain's start-up, run-build's first process sweep (5-12 s under load, subtracted from the silence by
+# design) and the 3 s verdict used most of it, each `agentq status` poll cost seconds, and the run ended before
+# a poll saw the marker (the full run's last status read 'QUEUES: idle'). The child now stays silent far longer
+# than the poll deadline, the poll stops as soon as the verdict is seen (or the holder is gone), and the test
+# kills the tree itself. The assertion is unchanged; only the race against a fixed timer is gone.
 $rbs = Join-Path $tmp 'rb-wedge.ps1'
-Set-Content -LiteralPath $rbs -Value "& '$rb' -Command 'echo start & ping -n 30 127.0.0.1 >nul' -Root '$repo' -WedgeMin 0.05"
+Set-Content -LiteralPath $rbs -Value "& '$rb' -Command 'echo start & ping -n 601 127.0.0.1 >nul' -Root '$repo' -WedgeMin 0.05"
 $h = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', 'wedge-test', '-MinFreeGB', '0', '-Repo', $repo, '--', 'pwsh', '-NoProfile', '-File', $rbs) -WorkingDirectory $repo -WindowStyle Hidden -PassThru
 $seen = $false; $st = ''
-for ($k = 0; $k -lt 80 -and -not $seen; $k++) {
+$wedgeDeadline = (Get-Date).AddSeconds(300)
+while (-not $seen -and (Get-Date) -lt $wedgeDeadline -and -not $h.HasExited) {
   Start-Sleep -Milliseconds 500
   $st = (& pwsh -NoProfile -File $aq status -Repo $repo) -join "`n"
   $seen = $st -match 'WEDGED\(\d+m\)'
 }
-Check 'agentq status shows WEDGED for a holder whose build log went silent' $seen $st
+Check 'agentq status shows WEDGED for a holder whose build log went silent' $seen "holderExited=$($h.HasExited) :: $st"
 $wf = @(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'queues') -Recurse -Filter '*.wedged' -File -ErrorAction SilentlyContinue)
 Check 'wedged sidecar names the build log' ($wf.Count -ge 1 -and ((Get-Content $wf[0].FullName -Raw) -match 'build-logs'))
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match [regex]::Escape($rbs) -or $_.CommandLine -match 'ping -n 30 127' } | ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match [regex]::Escape($rbs) -or $_.CommandLine -match 'ping -n 601 127\.0\.0\.1' } | ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
 $h | Stop-Process -Force -ErrorAction SilentlyContinue
 $h.WaitForExit(10000) | Out-Null
 Start-Sleep 1

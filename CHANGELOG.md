@@ -25,8 +25,8 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   every serial-only suite drained the whole pool where it sat in the table: up to n-1 idle workers waiting for the
   slowest running suite, about 13 times in a full run. A long suite that started last also set the finish time.
   - The serial-only suites now run first, alone and in table order, as before.
-  - The pool then starts longest-first, by the durations the last pooled run recorded in
-    `~/.codai/coord/suite-seconds.json`.
+  - The pool then starts longest-first, by the durations recorded in `~/.codai/coord/suite-seconds.json` (saved as
+    each suite finishes, so an interrupted run still informs the next one).
   - Verdicts, isolation and the BARRIER lines are unchanged, and `-Parallel 1` keeps the table order.
 
 - **`worktree.ps1` never deletes a Copilot app session's worktree (2026-12-24, P0, ADR 0018).**
@@ -116,6 +116,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   with no gate wait in it. It now measures `queued` to `acquired`, the grant of the commit ticket, which is the
   queue wait alone. The bound is unchanged, and the old single-ticket behaviour still fails it at 8 s or more.
 
+- **Suite `jobs` waits for the WEDGED verdict instead of racing a 29 s timer (2026-12-24).** The wedge check's
+  silent child was `ping -n 30`. Under a loaded pool (`-Parallel 8`, 99 % CPU) three things used up most of that
+  window, and every `agentq status` poll cost seconds:
+  - the chain's start-up;
+  - run-build's first process sweep (5-12 s under load, subtracted from the silence by design);
+  - the 3 s verdict.
+  Twice today the run ended before a poll saw the marker; the last status read "QUEUES: idle". The child now stays
+  silent far longer than a 300 s poll deadline. The poll stops once the verdict is seen or the holder is gone, and
+  the test kills the tree itself, matched by this suite's own ping. The assertion is unchanged.
 - **Suite `agentq v1` case 9 watches the beater's own heartbeat while it waits (2026-12-24).** It backdated the
   first `.hb` in the `build:<repo>` queue, which need not be the beater's, and demanded a refresh within 5 s. One
   `Wait-All` poll (heartbeat, admission-load probe, scheduler mutex, 1.5 s sleep) ran past 5 s under peer load: the
