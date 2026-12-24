@@ -35,6 +35,17 @@
   fully integrated (tip reachable from a remote ref); otherwise it is kept and
   reported. -KeepBranch disables this.
 
+  APP-MANAGED WORKTREES (ADR 0018): a worktree whose path lies under the Copilot
+  app's home (`\CopilotCodingHome\`) or in a `\copilot-worktrees\` folder (any
+  case) is a Copilot app session's checkout. prune, migrate, relocate and remove
+  never delete, move, migrate or park it, whatever its git state - the app removes
+  it when it archives the session - and `git worktree prune` is skipped while one
+  of them is missing on disk, so its registration survives too. 2026-12-24: prune
+  judged WS10's and WS3's live checkouts "clean, pushed, idle" (a session that
+  works in leased slots never touches its own checkout, and its cwd is on no
+  command line) and deleted them mid-task. `copilot-meta.json` is NOT a sign of
+  an app worktree: `new` writes it into OUR worktrees.
+
   Orphan dirs = directories under <root>\<repo>\ that are NOT registered worktrees
   (left behind by a crashed remove or a raw rm). `list` reports them; `prune`
   deletes one only when every non-node_modules file in it is byte-identical to a
@@ -215,9 +226,48 @@ function Get-WtIdleHours([string]$wtPath) {
   return [Math]::Round(((Get-Date) - $last).TotalHours, 1)
 }
 
+# A Copilot app session's checkout lives at ...\CopilotCodingHome\<id>\copilot-worktrees\<repo>\<name> and is a
+# registered worktree of the E:\gh clone. Every disposability test below passes for a LIVE one: the session works
+# through leased slots, so its own checkout stays clean and pushed, its idle clock never moves, and a shell's cwd is
+# on no command line (2026-12-24: the hourly prune deleted WS10's and WS3's checkouts mid-task). The app removes it
+# when it archives the session; nothing here ever does (ADR 0018). The rule is the PATH alone - no liveness probe to
+# get wrong - and `copilot-meta.json` is deliberately not part of it: `new` writes that file into OUR worktrees.
+# Returns the reason to keep it, or $null for a worktree that is not the app's.
+function Get-AppWorktreeReason([string]$wtPath) {
+  if ([string]::IsNullOrWhiteSpace($wtPath)) { return $null }
+  $p = $wtPath.Replace('/', '\')
+  if ($p -match '(?i)\\copilot-worktrees\\') { return 'app-managed: a Copilot app session worktree (copilot-worktrees) - never removed here; the app removes it when it archives the session' }
+  if ($p -match '(?i)\\CopilotCodingHome\\') { return 'app-managed: under the Copilot app home (CopilotCodingHome) - never removed here; the app removes it when it archives the session' }
+  return $null
+}
+
+# `git worktree prune` drops the registration of every worktree whose `.git` git cannot see - an app-managed one
+# included, and that is the app's to decide (ADR 0018). While any app-managed worktree of this clone is missing on
+# disk the prune is SKIPPED: a legacy entry it would have cleared stays until a later run (a stale line, nothing
+# lost). A dry run (-WhatIf) prunes nothing at all.
+$script:PruneSkipNoted = @{}
+function Invoke-GitWorktreePrune([string]$main) {
+  if ($WhatIfPreference) { return }
+  # A clone always lists its main tree: an empty listing is a failed read, and a failed read prunes nothing.
+  $all = @(Get-Worktrees $main)
+  if ($all.Count -eq 0) { return }
+  $missing = @($all | Where-Object { -not $_.Main -and (Get-AppWorktreeReason $_.Path) -and -not (Test-Path -LiteralPath (Join-Path $_.Path '.git')) } | ForEach-Object { $_.Path })
+  if ($missing.Count -gt 0) {
+    if (-not $script:PruneSkipNoted.ContainsKey($main)) {
+      $script:PruneSkipNoted[$main] = $true
+      Write-Host ("note    git worktree prune skipped for {0}: app-managed worktree(s) missing on disk keep their registration: {1}" -f $main, ($missing -join ', '))
+    }
+    return
+  }
+  & git -C $main worktree prune 2>$null
+}
+
 function Get-Assessment($wt, [string]$main) {
-  $r = [ordered]@{ Path = $wt.Path; Branch = $(if ($wt.Branch) { $wt.Branch } else { '(detached)' }); Head = $wt.Head.Substring(0, [Math]::Min(9, $wt.Head.Length)); IdleHours = $null; Removable = $false; Reason = '' }
+  $r = [ordered]@{ Path = $wt.Path; Branch = $(if ($wt.Branch) { $wt.Branch } else { '(detached)' }); Head = $wt.Head.Substring(0, [Math]::Min(9, $wt.Head.Length)); IdleHours = $null; Removable = $false; Reason = ''; App = $false }
   if ($wt.Main) { $r.Reason = 'main working tree'; return [pscustomobject]$r }
+  # Before every other test - "missing on disk" included: an app worktree is never ours to judge (ADR 0018).
+  $app = Get-AppWorktreeReason $wt.Path
+  if ($app) { $r.App = $true; $r.Reason = $app; return [pscustomobject]$r }
   $holder = Get-LeaseHolder $wt.Path
   if ($holder) { $r.Reason = "LEASED by $holder"; return [pscustomobject]$r }
   if ($wt.Locked) { $r.Reason = 'locked (git worktree lock)'; return [pscustomobject]$r }
@@ -351,6 +401,9 @@ function Save-ParkedSlot([string]$wtPath, [string]$repoName, [string]$slot) {
 }
 
 function Remove-WorktreeSafe([string]$wtPath, [string]$main) {
+  # Never an app-managed worktree, whichever caller asked (ADR 0018).
+  $app = Get-AppWorktreeReason $wtPath
+  if ($app) { Write-Warning "refusing to delete $wtPath - $app"; return $false }
   # Last line of defence: re-read leases right before deleting (a lease may have been taken since).
   $script:Leased = $null
   $holder = Get-LeaseHolder $wtPath
@@ -363,7 +416,7 @@ function Remove-WorktreeSafe([string]$wtPath, [string]$main) {
   }
   $lockFile = "$wtPath.lock"
   if (Test-Path -LiteralPath $lockFile) { Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue }
-  git -C $main worktree prune 2>$null
+  Invoke-GitWorktreePrune $main
   return $true
 }
 
@@ -466,9 +519,11 @@ switch ($Action) {
     $removed = 0; $kept = 0
     foreach ($main in Get-TargetRepos) {
       $repoName = Split-Path -Leaf $main
-      & git -C $main worktree prune 2>$null
+      Invoke-GitWorktreePrune $main
       foreach ($wt in Get-Worktrees $main) {
         if ($wt.Main) { continue }
+        $app = Get-AppWorktreeReason $wt.Path
+        if ($app) { $kept++; Write-Host ("keep    {0,-55} {1}" -f $wt.Path, $app); continue }
         $leaf = Split-Path -Leaf $wt.Path
         $inRoot = ([IO.Path]::GetFullPath($wt.Path).ToLowerInvariant()).StartsWith(([IO.Path]::GetFullPath((Join-Path $WtRoot $repoName)).TrimEnd('\') + '\').ToLowerInvariant())
         if ($inRoot -and (Get-SlotRoleLocal $repoName $leaf)) { continue }   # standard slot: prune's job
@@ -550,10 +605,11 @@ switch ($Action) {
   'prune' {
     $removed = 0; $kept = 0; $parked = 0
     foreach ($main in Get-TargetRepos) {
-      git -C $main worktree prune 2>$null
+      Invoke-GitWorktreePrune $main
       foreach ($wt in Get-Worktrees $main) {
         $a = Get-Assessment $wt $main
         if ($wt.Main) { continue }
+        if ($a.App) { $kept++; Write-Host ("keep    {0,-60} {1}" -f $a.Path, $a.Reason); continue }
         if ($a.Removable) {
           if ($PSCmdlet.ShouldProcess($a.Path, 'remove worktree')) {
             if (Remove-WorktreeSafe $a.Path $main) { $removed++; Write-Host ("removed {0,-60} {1}" -f $a.Path, $a.Reason); Remove-BranchIfIntegrated $wt.Branch $main } else { $kept++ }
@@ -599,6 +655,8 @@ switch ($Action) {
       foreach ($wt in Get-Worktrees $main) {
         if ($wt.Main -or $wt.Locked -or -not (Test-Path -LiteralPath $wt.Path)) { continue }
         if (([IO.Path]::GetFullPath($wt.Path) + '\').StartsWith($rootNorm, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $app = Get-AppWorktreeReason $wt.Path
+        if ($app) { Write-Host ("keep    {0,-55} {1}" -f $wt.Path, $app); continue }
         $a = Get-Assessment $wt $main
         if ($a.Removable) { continue }   # prune handles clean+pushed+idle ones
         $blocking = $a.Reason -match '^(active|deploy slot lock|a running process)'
@@ -628,6 +686,7 @@ switch ($Action) {
     $wt = Get-Worktrees $main | Where-Object { $_.Path -ieq $full.TrimEnd('\') }
     if (-not $wt) { throw "worktree remove: $full is not a registered worktree of $main." }
     $a = Get-Assessment $wt $main
+    if ($a.App) { throw "worktree remove: refusing $($a.Path) - $($a.Reason). -Force does not override this (ADR 0018)." }
     $overridable = $a.Reason -like 'active*'
     if (-not $a.Removable -and -not ($Force -and $overridable)) { throw "worktree remove: refusing ($($a.Reason)). Commit+push or discard your own changes first; -Force only overrides the idle check." }
     if (Remove-WorktreeSafe $a.Path $main) { Write-Host "worktree: removed $($a.Path)"; Remove-BranchIfIntegrated $wt.Branch $main }
