@@ -368,6 +368,8 @@ $suites = [ordered]@{
   # worktree (a path under copilot-worktrees / CopilotCodingHome), and the hourly prune task runs its destructive
   # steps only with worktreePruneTask: true (otherwise a -WhatIf dry run) while its housekeeping always runs.
   'worktree app guard' = @('-File', (Join-Path $PSScriptRoot 'test-worktree-app-guard.ps1'), '-Bin', $bin)
+  # 2026-12-24 (ADR 0019): the gate cache - a land pays one gate verdict for its suite inputs, not three.
+  'gate cache'      = @('-File', (Join-Path $PSScriptRoot 'test-gate-cache.ps1'), '-Bin', $bin)
   #  - args comma: `pwsh -File agentq.ps1 -Repo a,b` binds ONE comma-containing string, so a filter built
   #    from it matches nothing and reads as "no such work"; the single-value parameters now refuse it.
   'args comma'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-args-comma.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
@@ -660,6 +662,8 @@ function Complete-Suite($Job) {
 }
 # one result line per suite (+ FAIL lines, + the tail of the log when a suite died without a FAIL line)
 function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath, [string]$T0 = '', [string]$T1 = '') {
+  # ADR 0019 D2: remember how long each suite took, so the next pooled run can start the longest first.
+  if ($null -ne $script:SuiteSecs -and $Name) { $script:SuiteSecs[$Name] = $Sec }
   # A process that never INITIALISED is not a verdict about the code (see the RETRY block at the end of the
   # run): 0xC0000142 STATUS_DLL_INIT_FAILED / 0xC0000140 is what the box returns when it cannot create the
   # process at all. Remember the name so the suite can be re-run serially after the pool drains.
@@ -753,6 +757,31 @@ $total = [Diagnostics.Stopwatch]::StartNew()
 # (2026-11-20: a 35-min full run was edited while it ran; without this the record would have claimed
 # "green" for code the suites never saw).
 $hashAtStart = Get-SourceHash
+# ADR 0019: a FULL green run is also a gate verdict for its suite inputs (ps/bin/agentq-gate-cache.ps1), so
+# the land gates of the same content - pre-gate, a second round, the in-queue gate - become a lookup.
+# Fingerprinted HERE, before any suite runs, and re-checked at the end exactly like the green record.
+$gateCache = $null
+if (-not $onlyNames.Count -and -not $skipWhy.Count -and $env:AGENTQ_GATE_NO_CACHE -ne '1') {
+  $gcModule = Join-Path $bin 'agentq-gate-cache.ps1'
+  if (Test-Path -LiteralPath $gcModule) {
+    try {
+      . $gcModule
+      $gcCfgPath = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $bin 'agentq-config.json' }
+      $gcCfg = Get-Content -LiteralPath $gcCfgPath -Raw | ConvertFrom-Json -AsHashtable
+      # the repo NAME (the leaf of the git common dir's parent), as -RepoSuites resolves it: a slot names its repo
+      $gcTop = Split-Path -Parent $root
+      $gcKey = ''
+      $gcCommon = "$(& git -C $gcTop rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
+      if ($LASTEXITCODE -eq 0 -and $gcCommon -and (Test-Path -LiteralPath $gcCommon)) { $gcKey = Split-Path (Split-Path ($gcCommon -replace '/', '\') -Parent) -Leaf }
+      $gcRoots = @(Get-AqGateCacheRoots $gcCfg $gcKey)
+      if ($gcKey -and $gcRoots.Count) {
+        $gcFp = Get-AqGateFingerprint $gcTop $gcRoots
+        if ($gcFp) { $gateCache = @{ key = $gcKey; top = $gcTop; roots = $gcRoots; fp = $gcFp; ttl = (Get-AqGateCacheTtlHours $gcCfg) } }
+        else { Write-Host "gate cache: this run records no gate verdict - uncommitted or untracked changes under $($gcRoots -join ', ')" }
+      }
+    } catch { Write-Host "gate cache: unavailable ($($_.Exception.Message))"; $gateCache = $null }
+  }
+}
 # Suites that must own the machine: they install, reap terminals, interrupt a shell or rewrite git state.
 # Under -Parallel they are a barrier - the pool drains, they run alone, the pool resumes.
 # `agentq v3` joined 2026-12-01: it asserts QUEUE-ORDER and a "waiter holds nothing while the machine is
@@ -836,6 +865,25 @@ function Drain-Pool {
     if (Finish-Suite $j) { $script:bad += $j.Name }
   }
 }
+# ADR 0019 D2 (2026-12-24): under -Parallel the ORDER is the schedule. A serial-only suite drained the WHOLE pool
+# where it sat in the table - up to n-1 idle workers waiting for the slowest running suite, ~13 times in a full
+# run - and a long suite that happened to start last set the finish time. Now the serial-only suites run FIRST
+# (alone and one after another, in table order - exactly as before, only earlier), and the pool starts
+# LONGEST-first by the durations the last pooled run recorded (unknown ones first: they may be long). Which
+# suites run, their isolation, their verdicts and the BARRIER lines are unchanged; only WHEN each one starts
+# moves. -Parallel 1 keeps the table order.
+$script:SuiteSecs = @{}
+$suiteSecFile = Join-Path $(if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }) 'suite-seconds.json'
+if ($usePool) {
+  $prevSecs = $null
+  try { if (Test-Path -LiteralPath $suiteSecFile) { $prevSecs = Get-Content -LiteralPath $suiteSecFile -Raw | ConvertFrom-Json -AsHashtable } } catch { $prevSecs = $null }
+  if (-not ($prevSecs -is [Collections.IDictionary])) { $prevSecs = @{} }
+  $barrierFirst = @($selected | Where-Object { $serialOnly -contains $_ })
+  $poolRest = @($selected | Where-Object { $serialOnly -notcontains $_ })
+  $poolUnknown = @($poolRest | Where-Object { -not $prevSecs.Contains($_) })
+  $poolKnown = @($poolRest | Where-Object { $prevSecs.Contains($_) } | Sort-Object { $(try { [double]$prevSecs[$_] } catch { 0.0 }) } -Descending)
+  $selected = @($barrierFirst) + @($poolUnknown) + @($poolKnown)
+}
 foreach ($k in $selected) {
   $a = $suites[$k]
   if ($skipWhy.ContainsKey($k)) { Write-Host "SKIP $k ($($skipWhy[$k]))"; $skipped++; continue }
@@ -912,6 +960,20 @@ if ($running.Count) { Drain-Pool }
   # Platform-aware: `cmd /c rmdir` is meaningless on Linux, where it also SPAMMED an error per run.
   Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue
 if ($null -ne $prevNoAdmission) { $env:AGENTQ_NO_ADMISSION = $prevNoAdmission } else { Remove-Item Env:AGENTQ_NO_ADMISSION -ErrorAction SilentlyContinue }
+# ADR 0019 D2: keep each suite's duration for the next pooled run's order (merged; a failed write only costs order).
+if ($ran -gt 0 -and $script:SuiteSecs.Count) {
+  try {
+    $secMerged = @{}
+    if (Test-Path -LiteralPath $suiteSecFile) {
+      try { $secOld = Get-Content -LiteralPath $suiteSecFile -Raw | ConvertFrom-Json -AsHashtable; if ($secOld -is [Collections.IDictionary]) { foreach ($sk in $secOld.Keys) { $secMerged[$sk] = $secOld[$sk] } } } catch { }
+    }
+    foreach ($sk in $script:SuiteSecs.Keys) { $secMerged[$sk] = $script:SuiteSecs[$sk] }
+    New-Item -ItemType Directory -Force (Split-Path -Parent $suiteSecFile) | Out-Null
+    $secTmp = "$suiteSecFile.$PID.tmp"
+    [IO.File]::WriteAllText($secTmp, ($secMerged | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $secTmp -Destination $suiteSecFile -Force
+  } catch { }
+}
 Write-Host ("TOTAL sec={0} suites={1} failed={2} skipped={3}" -f [int][math]::Round($total.Elapsed.TotalSeconds), $ran, $bad.Count, $skipped)
 if ($retried) {
   $recovered = @($initFails | Where-Object { $_ -notin $bad }).Count
@@ -934,5 +996,14 @@ if (-not $onlyNames.Count -and -not $skipWhy.Count -and -not $skipped) {
     Write-Host "green record: $greenFile"
     }
   } catch { Write-Host "green record: not written ($($_.Exception.Message))" }
+  if ($gateCache) {
+    try {
+      $gcNow = Get-AqGateFingerprint $gateCache.top $gateCache.roots
+      if (-not $gcNow -or $gcNow.key -ne $gateCache.fp.key) { Write-Host 'gate cache: NOT recorded - the suite inputs changed while the suites ran' }
+      elseif (Write-AqGateGreen $gateCache.key $gateCache.fp @($names) 'run-all full' ([int][math]::Round($total.Elapsed.TotalSeconds)) $gateCache.ttl) {
+        Write-Host "gate cache: recorded - this content passed all $ran suites ($(Format-AqGateFingerprint $gateCache.fp)); a land gate of it is a lookup"
+      }
+    } catch { Write-Host "gate cache: not recorded ($($_.Exception.Message))" }
+  }
 }
 Write-Host 'ALL SUITES PASS'; exit 0

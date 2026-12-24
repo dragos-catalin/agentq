@@ -121,6 +121,8 @@ $script:AqSuiteInputMap = [ordered]@{
     'lease session liveness'  = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-lease-session-liveness.ps1')
     'slot quarantine'         = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-agentq-slot-quarantine.ps1')
     'post-land hook'          = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-post-land.ps1')
+    # ADR 0019 (2026-12-24): the gate cache - the module, the gate that reads/writes it, and the selection it rides on.
+    'gate cache'              = @('ps/bin/agentq-gate-cache.ps1', 'ps/devcloud/gate.ps1', 'ps/bin/agentq-suite-inputs.ps1', 'ps/tests/test-gate-cache.ps1')
     # ADR 0018 (2026-12-24, P0): app-managed worktrees are never pruned/migrated/moved; the prune task's gate. migrate
     # shells out to `agentq backup`, hence the engine.
     'worktree app guard'      = @('ps/bin/worktree.ps1', 'ps/bin/worktree-prune-task.ps1', 'ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-worktree-app-guard.ps1')
@@ -216,6 +218,7 @@ $script:AqGlobalInputGlobs = @(
     'ps/devcloud/gate.ps1'                 # the caller
     'ps/devcloud/pool-suites.ps1'          # the pool half the selection is transported to
     'ps/bin/agentq-suite-inputs.ps1'       # this map
+    'ps/bin/agentq-gate-cache.ps1'         # ADR 0019: whether the gate runs at all for this content
     # DELIBERATELY NOT HERE (measured 2026-12-16): `ps/install.ps1`. It was listed as a global AND
     # declared scoped below ('install' = ps/**, 'script scope' = ps/**, 'install wiring' = ps/install.ps1),
     # so the global won and ANY change touching the installer widened to all 70 suites - a measured

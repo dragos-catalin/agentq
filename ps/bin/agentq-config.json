@@ -143,6 +143,9 @@
     "_comment": "Surfaces a repo's land resolver/finalizer REGENERATES. A merge conflict on one of these is not a conflict: the land rewrites the file anyway, so the precheck must not refuse what the resolver can fix. Plain paths are exact; `*` inside one entry is a wildcard. The built-ins (CHANGELOG.md, package.json, changes/**) are always skipped and need no entry. Declared from each resolver's own surfaces list.",
     "frontiers-index": ["research/problems.jsonl", "research/atlas.html"]
   },
+  "gateCacheRoots": { "agentq": ["ps", "tools", ".gitattributes"] },
+  "gateCacheTtlHours": 24,
+  "_why_gateCache": "ADR 0019 (2026-12-24): a gate's verdict is recorded under a fingerprint of the files its suites read - git's content address of each root at HEAD plus the pwsh and node versions (ps/bin/agentq-gate-cache.ps1) - by a green ps/devcloud/gate.ps1 run and by a FULL green run-all. A later gate of the same content passes from the record without running a suite. A land pays one verdict instead of three: its pre-gate, its second round when origin/main moved (only the tracker mirror, outside these roots), and its in-queue gate (2026-12-24: 52 + 42 + 50 min for one verdict). A tree with uncommitted or untracked changes under a root has no fingerprint, so it neither reads nor writes. A record lives gateCacheTtlHours. AGENTQ_GATE_NO_CACHE=1 forces a real run. A repo without gateCacheRoots has no cache.",
   "gateSuites": {
     "agentq": [
       "guard",
@@ -244,7 +247,8 @@
       "cloud status",
       "cloud azure",
       "azure estate",
-      "worktree app guard"
+      "worktree app guard",
+      "gate cache"
     ]
   },
   "agentqCloudStallAbortSec": 2400,

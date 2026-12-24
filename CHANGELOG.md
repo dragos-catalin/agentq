@@ -6,6 +6,29 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A land pays one gate verdict per content, not three (2026-12-24, ADR 0019).** The B1-B6 land ran its gate
+  three times for one verdict: the pre-gate (52 min), a second round because origin/main had moved (42 min), then
+  the in-queue gate (50 min). main had moved only in `.agentq/state.json`, the tracker mirror that commits every
+  ~15 min and that no suite reads. The land engine's in-queue narrowing (`AGENTQ_GATE_BASE_TREE`, 2026-12-16) was
+  never read by anything.
+  - The gate now records its verdict under a fingerprint of the files its suites read: git's content address of
+    `gateCacheRoots.agentq` (`ps`, `tools`, `.gitattributes`) at HEAD, plus the pwsh and node versions. A later
+    gate of the same content passes from the record without running a suite.
+  - A full green `run-all.ps1` records too, so a land after a green full run is a lookup from its first gate.
+  - A dirty tree has no fingerprint and neither reads nor writes. A record lives `gateCacheTtlHours` (24).
+    `AGENTQ_GATE_NO_CACHE=1` forces a run.
+  - Only agentq's own gate (`ps/devcloud/gate.ps1`) uses it; every other repo's gate is unchanged. It takes
+    effect with the first topic that carries it, because a land runs the topic's own gate.
+  - Suite `gate cache`: 28 checks. With the pre-change gate, G1-G5 fail.
+
+- **A pooled run no longer idles behind each serial-only suite (2026-12-24, ADR 0019 D2).** Under `-Parallel`,
+  every serial-only suite drained the whole pool where it sat in the table: up to n-1 idle workers waiting for the
+  slowest running suite, about 13 times in a full run. A long suite that started last also set the finish time.
+  - The serial-only suites now run first, alone and in table order, as before.
+  - The pool then starts longest-first, by the durations the last pooled run recorded in
+    `~/.codai/coord/suite-seconds.json`.
+  - Verdicts, isolation and the BARRIER lines are unchanged, and `-Parallel 1` keeps the table order.
+
 - **`worktree.ps1` never deletes a Copilot app session's worktree (2026-12-24, P0, ADR 0018).**
   - 19:58Z the hourly `copilot-worktree-prune` task removed WS10's live checkout
     `...\copilot-worktrees\codai\test-user-special-chainsaw` ("clean, pushed, idle") and its branch. Earlier runs
