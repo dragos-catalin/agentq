@@ -187,6 +187,20 @@ function Test-QueueEntryFresh([string]$objName, [datetime]$nowUtc, [int]$maxAgeM
   if (-not [datetime]::TryParseExact($m.Groups[1].Value, 'yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$t)) { return $true }
   (($nowUtc - $t).TotalMinutes -le $maxAgeMin)
 }
+# Queue depth per workspace from ONE `gcloud storage ls --recursive gs://<bucket>/ws/` listing. That listing
+# prints a header line per directory (`gs://.../ws/<ws>/queue/:`), which matched the entry pattern and, having
+# no timestamp, counted as one more FRESH job: every non-empty queue read one deeper than it was (measured
+# 2026-12-24, one synthetic entry read as depth 2 and want 2). Headers are skipped; only fresh entries count. Pure.
+function Get-QueueDepthsFromListing([string[]]$lines, [datetime]$nowUtc, [int]$maxAgeMin) {
+  $d = @{}
+  foreach ($ln in @($lines)) {
+    $x = "$ln".Trim()
+    if (-not $x -or $x.EndsWith(':')) { continue }
+    $m = [regex]::Match($x, '/ws/([^/]+)/queue/[^/]+$')
+    if ($m.Success -and (Test-QueueEntryFresh $x $nowUtc $maxAgeMin)) { $w = $m.Groups[1].Value; $d[$w] = [int]($d[$w]) + 1 }
+  }
+  $d
+}
 # A node is busy only when its VM can run anything (2026-12-24). Measured 2026-12-21: ws-agentq had been
 # TERMINATED since 2026-12-15 with its last heartbeat frozen at `state: busy`, and that stale flag alone
 # held `busy = 1` (so want >= 1) for the whole group. A heartbeat older than the window is not evidence
@@ -511,11 +525,7 @@ function Get-FleetSnapshot {
   $snap = @{ depth = @{}; state = @{}; projects = $proj; ok = $true; cells = @{}; cellsOk = @{}; names = @() }
   $r = Gcloud @('storage', 'ls', '--recursive', "gs://$($Bucket -replace '^gs://', '')/ws/", '--quiet') 120
   if ($r -and $r.exit -eq 0) {
-    $now = [DateTime]::UtcNow
-    foreach ($ln in @($r.out -split "`n")) {
-      $m = [regex]::Match($ln.Trim(), "/ws/([^/]+)/queue/[^/]+$")
-      if ($m.Success -and (Test-QueueEntryFresh $ln.Trim() $now $StaleQueueMin)) { $w = $m.Groups[1].Value; $snap.depth[$w] = [int]($snap.depth[$w]) + 1 }
-    }
+    $snap.depth = Get-QueueDepthsFromListing @($r.out -split "`n") ([DateTime]::UtcNow) $StaleQueueMin
   } else { $snap.ok = $false }
   foreach ($p in $proj) {
     $ri = Gcloud @('compute', 'instances', 'list', '--project', $p, '--format', 'json') 120
@@ -641,7 +651,7 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
   # reserve kept available: a group with fewer members than its reserve (any state) gets one created
   $reserveHave = Get-ReserveHave $rows $stem
   if ($reserveN -gt $reserveHave -and $liveN -lt [int]$pol.maxNodesPerWs -and -not ($actions | Where-Object kind -like '*member*')) {
-    $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem $taken); why = "reserve $reserveN not met (members $reserveHave)" }
+    $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem $taken); why = "reserve $reserveN not met (members $reserveHave)"; reserve = $true }
   }
   # ---- scale-down / hygiene (janitor passes only)
   if (-not $demandOnly) {
@@ -717,6 +727,9 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
           $refusals = @()
           foreach ($cell in $cells) {
             if ("$($cell.provider)" -eq 'azure') {
+              # A reserve is a DURABLE member (parked, resumed): an Azure node deletes itself when idle and never
+              # counts toward it (Get-ReserveHave), so a reserve spawn there would repeat every tick.
+              if ($a.PSObject.Properties['reserve'] -and [bool]$a.reserve) { $refusals += 'azure: a reserve must be a durable GCE member (an Azure node deletes itself when idle)'; continue }
               # An EPHEMERAL Azure node (az-provision.ps1): the estate picks the subscription x region with a free
               # slot (live quota re-checked, never raised), the node deletes itself when idle, and it is registered
               # below WITH its provider so nothing ever treats it as a GCE VM.
