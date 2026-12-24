@@ -237,6 +237,11 @@ Check 'waiter for build:<repo> holds no build:machine ticket' ($machine.Count -e
 
 # 9. while waiting for build:machine, the already-held build:<repo> ticket keeps beating.
 #    Fill build:machine with two live foreign tickets owned by this test process.
+#    CAUSAL (2026-12-24): this used to backdate `[0]` of every .hb in the queue - not necessarily the beater's
+#    ticket - and demand a refresh within 5 s. One Wait-All poll (heartbeat, admission-load probe, scheduler
+#    mutex, 1.5 s sleep) ran past 5 s under peer load: the full run read age 7205 s, the 2 h backdate + 5 s.
+#    Now the BEATER's own ticket is backdated, twice, and each time it must be touched again while the beater
+#    is still WAITING (alive, build:machine not granted - both slots are filled). Its -TimeoutMin 1 bounds it.
 $fill = foreach ($n in 1, 2) {
   $f = Join-Path $mq ("0000000$n-fill000$n.json")
   @{ id = "fill000$n"; seq = $n; resource = 'build:machine'; pid = $PID; procStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o'); session = 'fill'; purpose = 'fill'; created = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content $f
@@ -246,12 +251,25 @@ $fill = foreach ($n in 1, 2) {
 $repoHold.WaitForExit(30000) | Out-Null; $waiter.WaitForExit(30000) | Out-Null
 $beater = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', 'beater', '-MinFreeGB', '0', '-TimeoutMin', '1', '--', 'pwsh', '-NoProfile', '-Command', 'exit 0') -WorkingDirectory $repo -PassThru -WindowStyle Hidden
 $rq = Join-Path $env:AGENTQ_HOME 'queues\build_repo'
-$w = 0; while ($w -lt 60 -and -not (Get-ChildItem $rq -Filter '*.json.hb' -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 250; $w++ }
-$hbFile = @(Get-ChildItem $rq -Filter '*.json.hb')[0].FullName
-[IO.File]::SetLastWriteTimeUtc($hbFile, [DateTime]::UtcNow.AddHours(-2))
-Start-Sleep -Seconds 5
-$age = ([DateTime]::UtcNow - (Get-Item $hbFile).LastWriteTimeUtc).TotalSeconds
-Check 'held build:<repo> heartbeat refreshed while waiting for build:machine' ($age -lt 10) "age ${age}s"
+function Get-BeaterTicket([string]$dir) { @(Get-ChildItem $dir -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { try { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).purpose -eq 'beater' } catch { $false } }) | Select-Object -First 1 }
+$bt = $null
+for ($i = 0; $i -lt 240 -and -not $bt -and -not $beater.HasExited; $i++) { $bt = Get-BeaterTicket $rq; if (-not $bt) { Start-Sleep -Milliseconds 250 } }
+$hbFile = if ($bt) { "$($bt.FullName).hb" } else { '' }
+for ($i = 0; $i -lt 120 -and $hbFile -and -not (Test-Path -LiteralPath $hbFile); $i++) { Start-Sleep -Milliseconds 250 }
+$beats = 0; $beatWhy = if ($hbFile) { '' } else { "no build:<repo> ticket of the beater (exited=$($beater.HasExited))" }
+if ($hbFile -and (Test-Path -LiteralPath $hbFile)) {
+  foreach ($round in 1, 2) {
+    $back = [DateTime]::UtcNow.AddHours(-2)
+    [IO.File]::SetLastWriteTimeUtc($hbFile, $back)
+    while (-not $beater.HasExited -and (Test-Path -LiteralPath $hbFile) -and (Get-Item -LiteralPath $hbFile).LastWriteTimeUtc -lt $back.AddHours(1)) { Start-Sleep -Milliseconds 200 }
+    $touched = (Test-Path -LiteralPath $hbFile) -and (Get-Item -LiteralPath $hbFile).LastWriteTimeUtc -ge $back.AddHours(1)
+    $mt = Get-BeaterTicket $mq
+    $granted = [bool]($mt -and $(try { [bool](Get-Content -LiteralPath $mt.FullName -Raw | ConvertFrom-Json).held } catch { $false }))
+    if ($touched -and -not $beater.HasExited -and -not $granted) { $beats++ }
+    else { $beatWhy = "round ${round}: touched=$touched exited=$($beater.HasExited) machineGranted=$granted"; break }
+  }
+}
+Check 'held build:<repo> heartbeat refreshed while waiting for build:machine' ($beats -eq 2) "beats=$beats $beatWhy"
 
 # 10. break without -Id refuses when several tickets exist, and names them.
 $out = (& pwsh -NoProfile -File $aq break -Resource 'build:machine' -Reason 'ambiguous' 2>&1) -join ' '
