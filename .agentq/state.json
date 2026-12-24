@@ -1,30 +1,6 @@
 {
-  "exportedAt": "2026-12-24T23:18:07.305Z",
-  "plans": [
-    {
-      "goal": "LIVE-PROOF 2026-12-17: resume hook re-injects only THIS chat plan/handoff",
-      "next": [],
-      "sessionId": "00e59d61-fe79-4ae1-8b01-0b4c0eb36b82",
-      "updatedAt": "2026-12-17T21:34:19.366Z",
-      "version": 1
-    },
-    {
-      "doneMeans": [
-        "hook suite rewritten with two killed mutations writer default confirmed-only",
-        "suite green"
-      ],
-      "goal": "Resume-hook fix: a \"continue\" re-injects only THIS chat's plan/handoff (chat-scoped ownership)",
-      "next": [
-        {
-          "status": "todo",
-          "title": "commit the agentq source changes"
-        }
-      ],
-      "sessionId": "b4e92486-08c4-4965-865e-84441e264c7e",
-      "updatedAt": "2026-12-17T21:40:42.673Z",
-      "version": 1
-    }
-  ],
+  "exportedAt": "2026-12-24T23:33:35.730Z",
+  "plans": [],
   "tasks": [],
   "version": 1
 }
