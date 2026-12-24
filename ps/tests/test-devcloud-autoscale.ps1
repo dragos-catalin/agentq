@@ -25,7 +25,7 @@ $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($tool, [ref]$null, [ref]$errs)
 Check 'tool parses' (@($errs).Count -eq 0) (@($errs | ForEach-Object { $_.Message }) -join '; ')
 
-$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion', 'Test-QueueEntryFresh', 'Test-NodeBusy', 'Test-SpawnBudget', 'Get-MachineRamGb', 'Get-SpawnCells', 'Get-CellRefusal', 'ConvertTo-QuotaFree', 'Get-ReserveHave', 'Get-JanitorDeletes', 'Get-EntryProvider', 'Get-AzureMemberState'
+$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion', 'Test-QueueEntryFresh', 'Test-NodeBusy', 'Test-SpawnBudget', 'Get-MachineRamGb', 'Get-SpawnCells', 'Get-CellRefusal', 'ConvertTo-QuotaFree', 'Get-ReserveHave', 'Get-JanitorDeletes', 'Get-EntryProvider', 'Get-AzureMemberState', 'Get-QueueDepthsFromListing'
 $fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true))
 Check 'all pure functions present' ($fns.Count -eq $want.Count) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
 if ($fns.Count -ne $want.Count) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
@@ -152,6 +152,15 @@ $cl2 = @(Get-SpawnCells @() @('europe-west1-b', 'europe-west6-a') 'codai-trainin
 Check 'cells: legacy burstZones + own zone, stem project' ($cl2.Count -eq 3 -and $cl2[2].zone -eq 'europe-north1-b' -and @($cl2 | Where-Object { $_.project -ne 'codai-training' }).Count -eq 0)
 Check 'cells: legacy zoneMachineTypes override' ($cl2[0].machineType -eq 'c2d-standard-32' -and $cl2[1].machineType -eq 'n2-standard-32')
 
+# --- queue depth from the recursive listing (2026-12-24): the directory header is not a queued job ---------
+$fr = $now.AddMinutes(-5).ToString('yyyyMMdd-HHmmss'); $st = $now.AddHours(-5).ToString('yyyyMMdd-HHmmss')
+$listing = @('gs://b/ws/aztest/:', '', 'gs://b/ws/aztest/queue/:', "gs://b/ws/aztest/queue/$fr-e2e0aa.json", 'gs://b/ws/aztest/heartbeat', 'gs://b/ws/codai/queue/:', "gs://b/ws/codai/queue/$st-aaaa11.json", "gs://b/ws/codai-b2/queue/$fr-bbbb22.json", "gs://b/ws/codai-b2/queue/$fr-cccc33.json")
+$qd = Get-QueueDepthsFromListing $listing $now 120
+Check 'depth: one entry is depth 1 (the queue/: header line is not a job)' ($qd['aztest'] -eq 1) "aztest=$($qd['aztest'])"
+Check 'depth: two entries are depth 2' ($qd['codai-b2'] -eq 2) "codai-b2=$($qd['codai-b2'])"
+Check 'depth: a queue holding only a stale entry is not demand' (-not $qd.ContainsKey('codai')) "codai=$($qd['codai'])"
+Check 'depth: a heartbeat object is never a job' (@($qd.Keys).Count -eq 2) (@($qd.Keys) -join ',')
+
 # --- ephemeral Azure members (2026-12-24): read from their heartbeat, never counted as a reserve ------
 Check 'provider: an azure registry entry' ((Get-EntryProvider ([pscustomobject]@{ provider = 'azure'; project = 's' })) -eq 'azure')
 Check 'provider: a hashtable entry' ((Get-EntryProvider @{ provider = 'Azure' }) -eq 'azure')
@@ -202,6 +211,7 @@ Check 'an Azure member reads its state from Get-AzureMemberState, not gcloud' ($
 Check 'the janitor deletes dead Azure members (group + registry)' ($txt.Contains('kind = ''delete-azure-member''') -and $txt.Contains('$r = Remove-AzureMember $a.node; if ($r.ok) { $applied += $a; $null = Remove-ConfigMember $a.node'))
 Check 'an Azure spawn goes through az-provision and registers its provider' ($txt.Contains('''az-provision.ps1''') -and $txt.Contains('Add-ConfigMember $stem $a.node $spawned.zone $spawned.project $extra'))
 Check '-All never skips a group holding an Azure member (its janitor must run)' ($txt.Contains('-and -not @($members | Where-Object { "$($registry[$_][''provider''])" -eq ''azure'' }).Count'))
+Check 'a reserve spawn never lands on an Azure cell (it would repeat every tick: Azure never counts as a reserve)' ($txt.Contains('why = "reserve $reserveN not met (members $reserveHave)"; reserve = $true }') -and $txt.Contains('if ($a.PSObject.Properties[''reserve''] -and [bool]$a.reserve) { $refusals += ''azure: a reserve must be a durable GCE member'))
 Check 'the Azure estate tick runs from the janitor pass only, bounded, and honours the freeze' ($txt.Contains('if ($All -and $Apply -and -not $Demand) {') -and $txt.Contains('''tick'', ''-Apply''') -and $txt.Contains('$ep.WaitForExit(600000)') -and $txt.Contains('$estOn = -not ($auto -and $auto.PSObject.Properties[''enabled''] -and -not [bool]$auto.enabled)'))
 Check 'the janitor deletes through Get-JanitorDeletes (no shared, never-decremented parked test)' ($txt.Contains('Get-JanitorDeletes $rows $stem $reserveN') -and -not $txt.Contains('$keep = $parkedCount - 1 -ge $reserveN'))
 # the consumer side: agentq-cloud.ps1 launches this tool DETACHED on every submit; agentq.ps1 reads
