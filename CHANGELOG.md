@@ -73,6 +73,12 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   allowed". The two fixtures now pin the blocking mode under the name the installed gate accepts: `enforce` from
   axiom 3, `deny` before it. The assertions are unchanged. No shipped code writes a gate mode.
 
+- **Suite `commit fast` measures the queue wait it claims to (2026-12-24).** Check 3 proves that `commit`'s index
+  phase does not queue behind another push's 8 s gate (ADR 0014 D1). It measured from the `queued` row to the
+  `commit` row, so it also counted the commit's own git work. Under peer load that was 3.6 s, over its 3.5 s bound,
+  with no gate wait in it. It now measures `queued` to `acquired`, the grant of the commit ticket, which is the
+  queue wait alone. The bound is unchanged, and the old single-ticket behaviour still fails it at 8 s or more.
+
 - **The Stop hook's block reasons rendered the prompt fence tag as a backtick, a TAB and "ext", and a DONE
   after an answered askQuestions round was let through (2026-12-19).** Five reasons in `ps/hooks/lib/StopClassifier.psm1` wrote
   the fence inside a double-quoted string, where PowerShell reads a backtick and `` `t `` as a TAB. They are
