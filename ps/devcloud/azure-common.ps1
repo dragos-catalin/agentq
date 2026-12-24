@@ -123,7 +123,14 @@ function Connect-App([string]$tenantId) {
   if (-not (Test-Path -LiteralPath $CertPath)) { throw "no certificate at $CertPath - run: azure-estate.ps1 identity -Apply" }
   New-Item -ItemType Directory -Force $AppCli | Out-Null
   $r = Invoke-Az @('login', '--service-principal', '--username', $appId, '--tenant', $tenantId, '--certificate', $CertPath, '--allow-no-subscriptions') $AppCli
-  if (-not $r.ok) { return [pscustomobject]@{ ok = $false; why = ($r.text -split "`n")[0]; appId = $appId } }
+  if (-not $r.ok) {
+    # The useful line of a failed login is the AADSTS one (an unconsented tenant: AADSTS700016; an unknown one:
+    # AADSTS90002); az may print a Python traceback first, whose first line says nothing.
+    $lines = @($r.text -split "`n" | Where-Object { $_.Trim() })
+    $why = @($lines | Where-Object { $_ -match 'AADSTS\d+' } | Select-Object -First 1)
+    if (-not $why.Count) { $why = @($lines | Select-Object -Last 1) }
+    return [pscustomobject]@{ ok = $false; why = "$($why[0])".Trim(); appId = $appId }
+  }
   [pscustomobject]@{ ok = $true; why = ''; appId = $appId; subscriptions = @($r.obj | Where-Object { $_.id } | ForEach-Object { [pscustomobject]@{ id = $_.id; name = $_.name; state = $_.state; tenant = $_.tenantId } }) }
 }
 

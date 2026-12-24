@@ -797,7 +797,7 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
   # ---- state document (always written: it is the hub panel's data source)
   $counters = @{ spawned = 0; resumed = 0; deleted = 0 }
   if ($st -and $st.counters) { foreach ($k in 'spawned', 'resumed', 'deleted') { if ($null -ne $st.counters.$k) { $counters[$k] = [int]$st.counters.$k } } }
-  foreach ($a in $applied) { if ($a.kind -eq 'spawn-member') { $counters.spawned++ }; if ($a.kind -in 'resume-member', 'start-member') { $counters.resumed++ }; if ($a.kind -eq 'delete-member') { $counters.deleted++ } }
+  foreach ($a in $applied) { if ($a.kind -eq 'spawn-member') { $counters.spawned++ }; if ($a.kind -in 'resume-member', 'start-member') { $counters.resumed++ }; if ($a.kind -in 'delete-member', 'delete-azure-member') { $counters.deleted++ } }
   $scaleUp = @($applied | Where-Object { $_.kind -in 'resume-member', 'start-member', 'spawn-member' })
   $doc = [ordered]@{
     stem = $stem; updatedAt = $now.ToString('o'); queueDepth = $groupDepth; running = $running; busy = $busyN; want = $want
