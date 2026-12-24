@@ -93,6 +93,12 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   with no gate wait in it. It now measures `queued` to `acquired`, the grant of the commit ticket, which is the
   queue wait alone. The bound is unchanged, and the old single-ticket behaviour still fails it at 8 s or more.
 
+- **Suite `agentq v1` case 9 watches the beater's own heartbeat while it waits (2026-12-24).** It backdated the
+  first `.hb` in the `build:<repo>` queue, which need not be the beater's, and demanded a refresh within 5 s. One
+  `Wait-All` poll (heartbeat, admission-load probe, scheduler mutex, 1.5 s sleep) ran past 5 s under peer load: the
+  full run read age 7205 s, which is the 2 h backdate plus 5 s. The check now backdates the beater's own ticket twice.
+  Each time it must be touched again while the beater still waits: alive, with `build:machine` not granted. The
+  beater's `-TimeoutMin 1` bounds the wait. The property is unchanged, and it is checked twice instead of once.
 - **Suite `post-land hook` case 7 waits for each waiter's own land ticket (2026-12-24).** It counted every `queued`
   row, the blocker's other tickets included, so "w2 queued" could be true while w2's pwsh was still starting. Under
   load w2 then queued after w1 had taken the lock, and the waiters landed singly: three pushes instead of two. That
