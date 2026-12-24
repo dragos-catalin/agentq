@@ -6,6 +6,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`worktree.ps1` never deletes a Copilot app session's worktree (2026-12-24, P0, ADR 0018).**
+  - 19:58Z the hourly `copilot-worktree-prune` task removed WS10's live checkout
+    `...\copilot-worktrees\codai\test-user-special-chainsaw` ("clean, pushed, idle") and its branch. Earlier runs
+    took WS3's checkout and six more, and each session lost its working directory mid-task.
+  - Why every disposability test passed: a session that works in leased slots leaves its own checkout clean, pushed
+    and idle, and its working directory is on no command line.
+  - Any worktree under `copilot-worktrees` or `CopilotCodingHome` is now app-managed. `prune`, `migrate`,
+    `relocate` and `remove` never delete, move or park it, `remove -Force` included.
+  - `git worktree prune` is skipped while an app worktree is missing on disk, and under `-WhatIf`.
+  - The task runs `prune` and `migrate` only with `worktreePruneTask: true`. The new key defaults to false, which
+    runs both as a logged `-WhatIf` dry run. `agentq sweep`, `jobs prune` and the store sync always run, each step
+    in its own process.
+  - Suite `worktree app guard`: 14 of its 22 checks were red before the change.
+
 - **A lease follows its holder's conversation, not the owner pid (2026-12-24, ADR 0017).** 03:10Z the scheduled
   dead-lease reaper freed 13 of 15 leases after an app restart ("pid N does not exist"); every holder was working,
   and WS2's `git reset --hard` in task-8 then discarded WS9's edits to 7 files. 07:11Z codai/task-10 was freed six
@@ -78,6 +92,12 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   `commit` row, so it also counted the commit's own git work. Under peer load that was 3.6 s, over its 3.5 s bound,
   with no gate wait in it. It now measures `queued` to `acquired`, the grant of the commit ticket, which is the
   queue wait alone. The bound is unchanged, and the old single-ticket behaviour still fails it at 8 s or more.
+
+- **Suite `post-land hook` case 7 waits for each waiter's own land ticket (2026-12-24).** It counted every `queued`
+  row, the blocker's other tickets included, so "w2 queued" could be true while w2's pwsh was still starting. Under
+  load w2 then queued after w1 had taken the lock, and the waiters landed singly: three pushes instead of two. That
+  failed the B1-B6 land gate on timing alone. The wait now keys on the waiter's `(session, land:<repo>)` row. A new
+  precondition check names a waiter that never queued. The assertions are unchanged.
 
 - **The Stop hook's block reasons rendered the prompt fence tag as a backtick, a TAB and "ext", and a DONE
   after an answered askQuestions round was let through (2026-12-19).** Five reasons in `ps/hooks/lib/StopClassifier.psm1` wrote

@@ -364,6 +364,10 @@ $suites = [ordered]@{
   'land share lock' = @('-File', (Join-Path $PSScriptRoot 'test-land-share-lock.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land holder reap' = @('-File', (Join-Path $PSScriptRoot 'test-land-holder-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land batch faults' = @('-File', (Join-Path $PSScriptRoot 'test-land-batch-faults.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-24 (ADR 0018, P0): worktree.ps1 prune/migrate/relocate/remove never touch a Copilot app session's
+  # worktree (a path under copilot-worktrees / CopilotCodingHome), and the hourly prune task runs its destructive
+  # steps only with worktreePruneTask: true (otherwise a -WhatIf dry run) while its housekeeping always runs.
+  'worktree app guard' = @('-File', (Join-Path $PSScriptRoot 'test-worktree-app-guard.ps1'), '-Bin', $bin)
   #  - args comma: `pwsh -File agentq.ps1 -Repo a,b` binds ONE comma-containing string, so a filter built
   #    from it matches nothing and reads as "no such work"; the single-value parameters now refuse it.
   'args comma'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-args-comma.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
