@@ -288,6 +288,9 @@ $map = [ordered]@{
   'tests\test-land-batch-faults.ps1' = 'bin\test-land-batch-faults.ps1'
   # ADR 0018 (2026-12-24, P0): app-managed worktrees are outside worktree.ps1's lifecycle.
   'tests\test-worktree-app-guard.ps1' = 'bin\test-worktree-app-guard.ps1'
+  # ADR 0019 (2026-12-24): the gate cache module (gate.ps1 and run-all.ps1 dot-source it) and its suite.
+  'bin\agentq-gate-cache.ps1' = 'bin\agentq-gate-cache.ps1'
+  'tests\test-gate-cache.ps1' = 'bin\test-gate-cache.ps1'
   'tests\test-agentq-args-comma.ps1' = 'bin\test-agentq-args-comma.ps1'
   'tests\test-agentq-fairshare.ps1' = 'bin\test-agentq-fairshare.ps1'; 'tests\test-agentq-slotshare.ps1' = 'bin\test-agentq-slotshare.ps1'; 'tests\test-land-default-gate.ps1' = 'bin\test-land-default-gate.ps1'
   # 2026-11-26 (owner-ticked wave 20): the gate input-selection MODULE (a suite resolves it as ..\bin\<x>,
