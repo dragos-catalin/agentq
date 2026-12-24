@@ -159,6 +159,30 @@ try {
   Check '3e a scalar the checkout made an array takes the checkout value (shape change propagates)' ($code -eq 0 -and ($gv -join ',') -eq ($sv -join ',') -and $o -match 'changed cloudWorkspaces\.vitals') "got=$($gv -join ',') || $o"
   Check '3e the shape change is in sync afterwards (a re-install changes nothing)' ((Install $Src @('-Check')) -match 'in sync')
 
+  # 3f. an array of OBJECTS (2026-12-24): `cloudAutoscale.burstTargets` = [{project, zone, ...}] was the
+  # first one, and the union compared its items by reference - a parsed map is a new instance on every read,
+  # so every install re-appended all of them (3 -> 6 -> 9) and the config was never in sync. Items compare
+  # by value now: an installed list that already holds the checkout's objects gains nothing, and a new
+  # object from the checkout is still added once. Mutation: compare with `$tv -notcontains $_` again.
+  # $Src is this suite's own snapshot, so its config is edited for this case and restored after it.
+  $srcCfgPath = Join-Path $Src $cfgKey
+  $srcCfgText = [IO.File]::ReadAllText($srcCfgPath)
+  try {
+    $so = $srcCfgText | ConvertFrom-Json -AsHashtable
+    $so['objList'] = @([ordered]@{ project = 'p'; zone = 'z-a' }, [ordered]@{ project = 'p'; zone = 'z-b' })
+    [IO.File]::WriteAllText($srcCfgPath, ($so | ConvertTo-Json -Depth 8))
+    $co = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+    $co['objList'] = @([ordered]@{ project = 'p'; zone = 'z-a' })
+    [IO.File]::WriteAllText($cfgDst, ($co | ConvertTo-Json -Depth 8))
+    $o = Install $Src @('-SkipTests')
+    $co2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+    $zones = @($co2['objList'] | ForEach-Object { $_['zone'] })
+    Check '3f an object list gains only the new object (no duplicate of an equal one)' ($code -eq 0 -and ($zones -join ',') -eq 'z-a,z-b') "zones=$($zones -join ',') || $o"
+    Check '3f the object union is in sync afterwards (a re-install changes nothing)' ((Install $Src @('-Check')) -match 'in sync')
+  } finally { [IO.File]::WriteAllText($srcCfgPath, $srcCfgText) }
+  $co3 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $co3.Remove('objList'); [IO.File]::WriteAllText($cfgDst, ($co3 | ConvertTo-Json -Depth 8))
+
   # 4. a hand-edited installed file: reported, restored, the edit kept in the backup
   Start-Sleep -Milliseconds 1100   # backup folders are named to the second
   $victim = Join-Path $dst 'hooks\hook-pre.ps1'

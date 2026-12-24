@@ -25,9 +25,9 @@ $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($tool, [ref]$null, [ref]$errs)
 Check 'tool parses' (@($errs).Count -eq 0) (@($errs | ForEach-Object { $_.Message }) -join '; ')
 
-$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion', 'Test-QueueEntryFresh', 'Test-NodeBusy', 'Test-SpawnBudget', 'Get-MachineRamGb', 'Get-SpawnCells', 'Get-CellRefusal', 'ConvertTo-QuotaFree'
+$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion', 'Test-QueueEntryFresh', 'Test-NodeBusy', 'Test-SpawnBudget', 'Get-MachineRamGb', 'Get-SpawnCells', 'Get-CellRefusal', 'ConvertTo-QuotaFree', 'Get-ReserveHave', 'Get-JanitorDeletes'
 $fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true))
-Check 'all thirteen pure functions present' ($fns.Count -eq $want.Count) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
+Check 'all fifteen pure functions present' ($fns.Count -eq $want.Count) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
 if ($fns.Count -ne $want.Count) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
 
 # eval ONLY the extracted function texts (no bleed from the rest of the file)
@@ -94,6 +94,23 @@ Check 'busy: RUNNING VM with a fresh busy heartbeat is busy' (Test-NodeBusy 'bus
 Check 'busy: RUNNING VM with a stale busy heartbeat is NOT busy' (-not (Test-NodeBusy 'busy' $false 'RUNNING' 3600 900))
 Check 'busy: busy marker on a RUNNING VM is busy' (Test-NodeBusy 'idle' $true 'RUNNING' 20 900)
 Check 'busy: unknown VM state keeps the marker (not measured)' (Test-NodeBusy '' $true '' $null 900)
+
+# --- reserve + janitor (2026-12-24: a dry run planned `spawn-member codai-b4` while codai-b2/b3 were awake) ---
+function Row([string]$n, [string]$s, $hbAge = 60) { [pscustomobject]@{ name = $n; state = $s; heartbeatAgeSec = $hbAge } }
+$h = 3600
+Check 'reserve: two RUNNING reserves are two reserves (no spawn of a third)' ((Get-ReserveHave @((Row 'codai' 'RUNNING'), (Row 'codai-b2' 'RUNNING'), (Row 'codai-b3' 'RUNNING')) 'codai') -eq 2)
+Check 'reserve: running + parked members both count' ((Get-ReserveHave @((Row 'codai' 'RUNNING'), (Row 'codai-b2' 'RUNNING'), (Row 'codai-b3' 'SUSPENDED')) 'codai') -eq 2)
+Check 'reserve: the primary never counts' ((Get-ReserveHave @((Row 'codai' 'SUSPENDED')) 'codai') -eq 0)
+Check 'reserve: a registered member whose VM is gone does not count' ((Get-ReserveHave @((Row 'codai' 'RUNNING'), (Row 'codai-b2' ''), (Row 'codai-b3' 'SUSPENDED')) 'codai') -eq 1)
+$quiet = @((Row 'codai' 'SUSPENDED' (200 * $h)), (Row 'codai-b2' 'SUSPENDED' (100 * $h)), (Row 'codai-b3' 'SUSPENDED' (90 * $h)))
+Check 'janitor: a quiet day never deletes the reserve (2 old parked members, reserve 2)' (@(Get-JanitorDeletes $quiet 'codai' 2 24).Count -eq 0)
+$five = $quiet + @((Row 'codai-b4' 'SUSPENDED' (30 * $h)), (Row 'codai-b5' 'TERMINATED' (50 * $h)))
+$del = @(Get-JanitorDeletes $five 'codai' 2 24)
+Check 'janitor: deletes exactly the members above the reserve, oldest first' ($del.Count -eq 2 -and $del[0].name -eq 'codai-b2' -and $del[1].name -eq 'codai-b3') (@($del | ForEach-Object name) -join ',')
+Check 'janitor: the primary is never deleted' (@($del | Where-Object { $_.name -eq 'codai' }).Count -eq 0)
+Check 'janitor: one spare member -> one delete, not one per old row' (@(Get-JanitorDeletes ($quiet + @((Row 'codai-b4' 'SUSPENDED' (30 * $h)))) 'codai' 2 24).Count -eq 1)
+Check 'janitor: nothing while two nodes run' (@(Get-JanitorDeletes @((Row 'codai' 'RUNNING'), (Row 'codai-b2' 'RUNNING'), (Row 'codai-b3' 'SUSPENDED' (90 * $h)), (Row 'codai-b4' 'SUSPENDED' (90 * $h))) 'codai' 1 24).Count -eq 0)
+Check 'janitor: a member parked less than idleDeleteHours stays' (@(Get-JanitorDeletes @((Row 'codai' 'SUSPENDED' (200 * $h)), (Row 'codai-b2' 'SUSPENDED' (10 * $h)), (Row 'codai-b3' 'SUSPENDED' (10 * $h))) 'codai' 0 24).Count -eq 0)
 $t3 = @($now.AddHours(-1).ToString('o'), $now.AddHours(-2).ToString('o'), $now.AddHours(-3).ToString('o'))
 Check 'budget: 3 spawns in 24 h under a cap of 4 = allowed' (Test-SpawnBudget $t3 $now 4)
 Check 'budget: 4 spawns in 24 h under a cap of 4 = refused' (-not (Test-SpawnBudget (@($t3) + $now.AddMinutes(-5).ToString('o')) $now 4))
@@ -154,6 +171,8 @@ Check 'a spawned node is registered in the project it was created in' ($txt.Cont
 Check 'spawn budget enforced before any create' ($txt.Contains('Test-SpawnBudget $spawnTimes $now'))
 Check 'fleet snapshot takes a VM state only from its registered project + zone' ($txt.Contains('$registry[$n].project -eq $p -and $registry[$n].zone -eq $iz'))
 Check 'busy derives from Test-NodeBusy (VM state + heartbeat age)' ($txt.Contains('$busy = Test-NodeBusy'))
+Check 'the reserve rule counts members in any state, not parked ones' ($txt.Contains('$reserveHave = Get-ReserveHave $rows $stem') -and $txt.Contains('if ($reserveN -gt $reserveHave') -and -not $txt.Contains('$reserveN -gt $parked.Count'))
+Check 'the janitor deletes through Get-JanitorDeletes (no shared, never-decremented parked test)' ($txt.Contains('Get-JanitorDeletes $rows $stem $reserveN') -and -not $txt.Contains('$keep = $parkedCount - 1 -ge $reserveN'))
 # the consumer side: agentq-cloud.ps1 launches this tool DETACHED on every submit; agentq.ps1 reads
 # the loadmap for placement. Both are the wiring this suite can check without running the fleet.
 $cloud = Join-Path $PSScriptRoot 'agentq-cloud.ps1'
