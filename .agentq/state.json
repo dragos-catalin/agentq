@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-24T18:47:02.611Z",
+  "exportedAt": "2026-12-24T19:02:02.971Z",
   "plans": [
     {
       "goal": "LIVE-PROOF 2026-12-17: resume hook re-injects only THIS chat plan/handoff",
@@ -22,13 +22,6 @@
       ],
       "sessionId": "b4e92486-08c4-4965-865e-84441e264c7e",
       "updatedAt": "2026-12-17T21:40:42.673Z",
-      "version": 1
-    },
-    {
-      "goal": "r40 item 5: pin arkiemit module behaviour",
-      "next": [],
-      "sessionId": "c06efba8",
-      "updatedAt": "2026-12-17T18:08:53.605Z",
       "version": 1
     },
     {
