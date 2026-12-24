@@ -52,6 +52,14 @@ exit 0
 } else { Write-Host "  layout: installed ($hookDir)" }
 $hook = $Hook
 $hasAxiom = Test-Path -LiteralPath (Join-Path $env:APPDATA 'npm\axiom.cmd')
+# The BLOCKING gate mode is pinned by two fixtures below. axiom 3 renamed it "deny" -> "enforce" and rejects the old
+# name with ERR_INVALID_PROFILE, which the gate turns into a deny of EVERY write (measured 2026-12-24, axiom 3.0.0:
+# five checks red, "a write the profile allows" denied). Use the name the installed gate accepts.
+$denyMode = 'deny'
+if ($hasAxiom) {
+  $axv = "$(& (Join-Path $env:APPDATA 'npm\axiom.cmd') --version 2>$null | Select-Object -First 1)".Trim()
+  if ($axv -match '^(\d+)\.' -and [int]$Matches[1] -ge 3) { $denyMode = 'enforce' }
+}
 $coord = Join-Path $env:TEMP ("hook-pre-coord-{0}" -f [guid]::NewGuid().ToString('N'))
 $oldHome = $env:AGENTQ_HOME; $oldWt = $env:CODAI_WT_ROOT
 $env:AGENTQ_HOME = $coord
@@ -112,7 +120,7 @@ try {
   # three deny cases reported `allow-context` forever - a red suite that said nothing about hook-pre.
   # Pinning the mode keeps the case hermetic (it tests hook-pre's deny pass-through, not the machine's
   # policy) and still fails if the dispatcher stops passing a deny on.
-  $own = New-Repo 'own' '{"mode":"deny","deny":["blocked/**"]}'     # own profile, no repo hook: hook-pre runs the gate
+  $own = New-Repo 'own' ('{"mode":"' + $denyMode + '","deny":["blocked/**"]}')     # own profile, no repo hook: hook-pre runs the gate
   $warn = New-Repo 'warn' '{"deny":["blocked/**"],"mode":"warn"}'
   $forcePush = 'git push' + ' --force origin main'
   $addAll = 'git add' + ' -A'
@@ -160,7 +168,7 @@ try {
   if ($hasAxiom) {
     # Mode pinned for the same reason as the `own` fixture above: the global profile is warn (D-40), and
     # the F1 mutation check must observe a real deny or it cannot prove the read fast path skips the gate.
-    $ro = New-Repo 'ro' '{"mode":"deny","deny":["blocked/**"]}'
+    $ro = New-Repo 'ro' ('{"mode":"' + $denyMode + '","deny":["blocked/**"]}')
     $vr = @{ hook_event_name = 'PreToolUse'; session_id = 'test-hook-pre'; cwd = $ro }
     Case 'F1 read: a read-only tool in a repo whose gate judges writes is allowed' ($vr + @{ tool_name = 'read_file'; tool_input = @{ filePath = "$ro\blocked\x.txt" } }) 'allow'
     Ok (-not (Gate-Wrote $ro)) 'F1 read: the AXIOM gate was NOT run for the read-only call (no trace in .axiom)' "trace=$(if (Gate-Wrote $ro) { 'present' } else { 'none' })"

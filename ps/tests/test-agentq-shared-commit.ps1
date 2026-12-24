@@ -25,6 +25,8 @@ $env:AGENTQ_CONFIG = Join-Path $tmp 'cfg.json'
 # E:\gh\.wt happens to exist on the machine running the suite (2026-11-25).
 $env:CODAI_WT_ROOT = Join-Path $tmp '.wt'
 Remove-Item Env:AGENTQ_SHARED_CLONE_COMMIT_OK -ErrorAction SilentlyContinue
+# One fixed committer: case 2 commits in a slot this session holds (B1, ADR 0017: a slot commit needs its lease).
+$env:AGENTQ_SESSION = 'shared-commit-test'
 @{
   machineCap = 2; quickBurst = 1; agingMin = 5; idleYieldMin = 5; idleCpuSec = 10; minFreeCommitGB = 0
   sharedCloneMode = 'warn'
@@ -75,7 +77,14 @@ Check '1 refusal staged nothing' (-not (@(git -C $repo diff --cached --name-only
 $j = @(Get-Content (Join-Path $env:AGENTQ_HOME 'journal.jsonl') -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json })
 Check '1 refusal journaled as shared-clone-refused' (@($j | Where-Object { $_.event -eq 'shared-clone-refused' -and $_.verb -eq 'commit' }).Count -ge 1)
 
-# 2. the leased slot (a LINKED worktree) is allowed - this is the 2026-11-19 regression
+# 2. the leased slot (a LINKED worktree) is allowed - this is the 2026-11-19 regression. Since B1 (ADR 0017) a
+#    commit in a slot also needs the caller to HOLD the slot's lease, so the slot gets the record `agentq lease`
+#    writes, held by this session: the case keeps judging the shared-clone guard on a real leased slot.
+$ld = Join-Path $env:AGENTQ_HOME 'leases\repo'
+New-Item -ItemType Directory -Force $ld | Out-Null
+[ordered]@{ leaseId = 'sc000001'; repo = 'repo'; slot = 'task-1'; role = 'task'; path = $slot; chat = ''; branch = 'topic'; purpose = 'shared-commit test'
+  session = $env:AGENTQ_SESSION; pid = $PID; procStart = $null; created = [DateTime]::UtcNow.ToString('o'); host = $env:COMPUTERNAME; claims = @() } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $ld 'task-1.json')
 $r = Invoke-Commit $slot 'slot.txt' 'test: slot allowed'
 Check '2 slot commit allowed (exit 0)' ($r.code -eq 0) "exit $($r.code): $($r.out)"
 Check '2 slot commit did not print the refusal' ($r.out -notmatch 'is the SHARED clone') $r.out
