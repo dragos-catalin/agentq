@@ -499,6 +499,12 @@ if (-not $Force -and $installedSha -and $srcSha -and $srcSha -ne $installedSha) 
 # EXCEPT `landGate` itself: a land gate is a REPO policy, not a machine value, so the CHECKOUT owns it
 # and the installed copy only contributes repos the checkout does not name (2026-11-25).
 # Returns the merged text, or $null when nothing is missing (file left untouched).
+# The comparison key of one array item: a scalar as its text (the `-notcontains` semantics the union always
+# had), a map or a list as its compact JSON, so two reads of the same object compare equal.
+function Get-ConfigItemKey($item) {
+  if ($item -is [Collections.IDictionary] -or (($item -is [Collections.IList]) -and -not ($item -is [string]))) { return ($item | ConvertTo-Json -Depth 8 -Compress) }
+  "$item"
+}
 function Merge-ConfigMap([string]$prefix, $to, $from) {
   $o = [ordered]@{}
   foreach ($k in $to.Keys) {
@@ -510,9 +516,13 @@ function Merge-ConfigMap([string]$prefix, $to, $from) {
       # scalar ("the installed copy wins") means a new list item NEVER reaches the live config - 2026-11-23:
       # `gateSuites.agentq` gained the six land suites in the checkout, the merge kept the installed
       # 17-name list, and the gate therefore ran without the very suites that cover the land engine.
-      $add = @($fv | Where-Object { $tv -notcontains $_ })
+      # Items compare by VALUE: an object item (a parsed map) is a fresh instance on every read, so
+      # `-notcontains` never found it and every install re-appended it - 2026-12-24, the first object
+      # list (`cloudAutoscale.burstTargets`) grew 3 -> 6 -> 9 and the config was never in sync.
+      $have = @($tv | ForEach-Object { Get-ConfigItemKey $_ })
+      $add = @($fv | Where-Object { $have -notcontains (Get-ConfigItemKey $_) })
       $o[$k] = @($tv) + $add
-      if ($add.Count) { $script:CfgAdded = @($script:CfgAdded) + @("$path += $($add -join ', ')") }
+      if ($add.Count) { $script:CfgAdded = @($script:CfgAdded) + @("$path += $(@($add | ForEach-Object { Get-ConfigItemKey $_ }) -join ', ')") }
     } elseif ($path -eq 'landGate' -and $fv -is [Collections.IDictionary] -and $tv -is [Collections.IDictionary]) {
       # Installed-wins is WRONG for a gate, and the old code had a second defect on top of the value:
       # it reported only ADDED keys, so a checkout that changed an EXISTING gate rewrote nothing at all.

@@ -29,9 +29,10 @@ TRIGGERS
 
 POLICY (config `cloudAutoscale`, all optional; defaults = the 2026-12-17 owner decision)
   enabled            true
-  reserve            { "<stem>": N } parked members to KEEP for that group (owner: 2 for codai, 1 for
-                     brivio). The janitor never deletes below the reserve; a missing reserve is created
-                     in park mode (it boots, claims nothing, suspends itself after its idle window).
+  reserve            { "<stem>": N } members to KEEP besides the primary, counted in ANY VM state (a
+                     reserve that is running a job is still a reserve). The janitor never deletes below
+                     it; a missing one is created in park mode (it boots, claims nothing, suspends itself
+                     after its idle window). Owner 2026-12-24: codai 2 (codai-b2, codai-b3), brivio 0.
   maxNodesPerWs      6 (the group cap: primary + reserves + bursts; codai already has 5 members)
   maxNodesPerStem    { "<stem>": N } per-group override of maxNodesPerWs (1 = never burst: Windows lanes,
                      and lanes whose client clone is shallow so a fresh node cannot take a full bundle)
@@ -197,6 +198,25 @@ function Test-SpawnBudget([string[]]$spawnTimes, [datetime]$nowUtc, [int]$maxPer
     if ([datetime]::TryParse("$s", [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$t) -and (($nowUtc - $t).TotalHours -lt 24)) { $recent++ }
   }
   ($recent -lt $maxPerDay)
+}
+# Members that EXIST besides the primary, in ANY VM state. A reserve is "members kept available": one that is
+# RUNNING a job (or idling toward its self-suspend) is still one of them. Counting only SUSPENDED/TERMINATED
+# members read every awake reserve as missing - measured 2026-12-24 in a dry run of this script: with
+# codai-b2/b3 RUNNING minutes before their suspend it planned `spawn-member codai-b4`, and every later tick
+# would have planned another. A registered member whose VM is gone has no state and does not count. Pure.
+function Get-ReserveHave($rows, [string]$stem) {
+  @($rows | Where-Object { $_ -and "$($_.name)" -ne $stem -and "$($_.state)" }).Count
+}
+# The parked members the janitor deletes: past idleDeleteHours, oldest heartbeat first, never the primary,
+# never more than the members above the reserve, and only while the group is quiet (at most one RUNNING).
+# The old per-row `parked - 1 >= reserve` test was never decremented, so on a quiet day EVERY old parked
+# member passed it in the same tick (both codai reserves deleted at once, then respawned elsewhere). Pure.
+function Get-JanitorDeletes($rows, [string]$stem, [int]$reserveN, [int]$idleDeleteHours) {
+  $spare = (Get-ReserveHave $rows $stem) - $reserveN
+  if ($spare -le 0) { return @() }
+  if (@($rows | Where-Object { $_ -and "$($_.state)" -eq 'RUNNING' }).Count -gt 1) { return @() }
+  $old = @($rows | Where-Object { $_ -and "$($_.name)" -ne $stem -and "$($_.state)" -in 'SUSPENDED', 'TERMINATED' -and $null -ne $_.heartbeatAgeSec -and [int]([int]$_.heartbeatAgeSec / 3600) -ge $idleDeleteHours } | Sort-Object { [int]$_.heartbeatAgeSec } -Descending)
+  @($old | Select-Object -First $spare)
 }
 # RAM of a machine type in GB. A SUSPENDED VM's memory is stored against the region's DISKS_TOTAL_GB:
 # measured 2026-12-23, every idle self-suspend of ws-agentq-b11 failed "Quota 'DISKS_TOTAL_GB' exceeded.
@@ -542,9 +562,10 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
     if ($cand.Count -and -not [bool]$pol.preferSpawn) { $actions += [pscustomobject]@{ kind = $(if ($cand[0].state -eq 'SUSPENDED') { 'resume-member' } else { 'start-member' }); node = $cand[0].name; why = "want $want > running $running (depth $groupDepth, busy $busyN)" } }
     elseif ($liveN -lt [int]$pol.maxNodesPerWs) { $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem $taken); why = ('want ' + $want + ' > running ' + $running + '; live ' + $liveN + ' cap ' + [int]$pol.maxNodesPerWs + '; ' + $(if ($cand.Count) { 'preferSpawn on (' + @($parked).Count + ' parked not resumable under the clamp)' } else { 'no parked member' })) } }
   }
-  # reserve kept available: a group below its reserve gets a parked member created once
-  if ($reserveN -gt $parked.Count -and $liveN -lt [int]$pol.maxNodesPerWs -and -not ($actions | Where-Object kind -like '*member*')) {
-    $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem $taken); why = "reserve $reserveN not met (parked $(@($parked).Count))" }
+  # reserve kept available: a group with fewer members than its reserve (any state) gets one created
+  $reserveHave = Get-ReserveHave $rows $stem
+  if ($reserveN -gt $reserveHave -and $liveN -lt [int]$pol.maxNodesPerWs -and -not ($actions | Where-Object kind -like '*member*')) {
+    $actions += [pscustomobject]@{ kind = 'spawn-member'; node = (Get-NextNodeName $stem $taken); why = "reserve $reserveN not met (members $reserveHave)" }
   }
   # ---- scale-down / hygiene (janitor passes only)
   if (-not $demandOnly) {
@@ -553,14 +574,6 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
       if ($r.state -eq 'RUNNING' -and $r.heartbeatAgeSec -ne $null -and $r.heartbeatAgeSec -gt ($StallResetMin * 60) -and ($r.idleSec -eq $null -or $r.idleSec -gt ($StallResetMin * 60))) {
         $actions += [pscustomobject]@{ kind = 'reset-member'; node = $r.name; why = "heartbeat stale $($r.heartbeatAgeSec)s (wedged across a suspend)" }
       }
-      if ($r.state -in 'SUSPENDED', 'TERMINATED' -and $r.heartbeatAgeSec -ne $null) {
-        $parkedH = [int]($r.heartbeatAgeSec / 3600)
-        $parkedCount = @($parked).Count
-        $keep = $parkedCount - 1 -ge $reserveN
-        if ($parkedH -ge [int]$pol.idleDeleteHours -and $keep -and @($rows | Where-Object state -eq 'RUNNING').Count -le 1) {
-          $actions += [pscustomobject]@{ kind = 'delete-member'; node = $r.name; why = "parked ${parkedH}h >= $([int]$pol.idleDeleteHours)h and reserve $reserveN kept" }
-        }
-      }
       if ($r.freeGB -ne $null -and $r.freeGB -lt [double]$pol.diskFloorGB) {
         $lastAlarm = if ($st -and $st.diskAlarmAt) { [DateTime]$st.diskAlarmAt } else { [datetime]::MinValue }
         if (($now - $lastAlarm.ToUniversalTime()).TotalHours -ge 6) {
@@ -568,6 +581,9 @@ function Invoke-GroupTick([string]$stem, [bool]$apply, [bool]$demandOnly, [hasht
           Send-Signal 'cloud' "disk-low node=$($r.name) free=$($r.freeGB) GB (floor $([double]$pol.diskFloorGB))"
         }
       }
+    }
+    foreach ($d in @(Get-JanitorDeletes $rows $stem $reserveN ([int]$pol.idleDeleteHours))) {
+      $actions += [pscustomobject]@{ kind = 'delete-member'; node = $d.name; why = "parked $([int]([int]$d.heartbeatAgeSec / 3600))h >= $([int]$pol.idleDeleteHours)h, reserve $reserveN kept" }
     }
   }
   # ---- apply (at most TWO scale-ups per pass, cooldown-guarded between passes)
