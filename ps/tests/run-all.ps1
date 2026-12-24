@@ -22,6 +22,9 @@
 param([string[]]$Only, [string[]]$Skip, [switch]$List, [switch]$RepoSuites, [switch]$LastGreen, [string]$LogDir, [int]$TimeoutMin = 0, [int]$Parallel = 1,
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest)
 $ErrorActionPreference = 'Continue'
+# ADR 0019 D3: an -Only the CALLER passed always runs what it names (the suite cache never answers for it); the
+# -RepoSuites path below sets $Only itself, so this is read from the binding, before that assignment.
+$userOnly = [bool]$PSBoundParameters.ContainsKey('Only')
 # Without this a second bare word would bind to the next parameter (-Only a b = "skip b").
 if ($Rest) { Write-Host "run-all: unexpected argument(s): $($Rest -join ' ') - pass several suite names as ONE comma-separated value, e.g. -Only 'args,slo'"; exit 2 }
 if ($TimeoutMin -lt 0) { Write-Host 'run-all: -TimeoutMin must be 0 (no limit) or more'; exit 2 }
@@ -663,8 +666,11 @@ function Complete-Suite($Job) {
 # one result line per suite (+ FAIL lines, + the tail of the log when a suite died without a FAIL line)
 function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath, [string]$T0 = '', [string]$T1 = '') {
   # ADR 0019 D2: remember how long each suite took, so the next pooled run can start the longest first. Saved
-  # as each suite finishes, so an interrupted run still informs the next one.
-  if ($null -ne $script:SuiteSecs -and $Name) { $script:SuiteSecs[$Name] = $Sec; Save-SuiteSecs }
+  # as each suite finishes, so an interrupted run still informs the next one. D3: and that it RAN (the suite
+  # cache records only a suite that ran and passed). A retry reports as '<name> (retry)': same suite.
+  $baseName = $Name -replace ' \(retry\)$', ''
+  if ($null -ne $script:RanNames -and $baseName) { $script:RanNames.Add($baseName) }
+  if ($null -ne $script:SuiteSecs -and $baseName) { $script:SuiteSecs[$baseName] = $Sec; Save-SuiteSecs }
   # A process that never INITIALISED is not a verdict about the code (see the RETRY block at the end of the
   # run): 0xC0000142 STATUS_DLL_INIT_FAILED / 0xC0000140 is what the box returns when it cannot create the
   # process at all. Remember the name so the suite can be re-run serially after the pool drains.
