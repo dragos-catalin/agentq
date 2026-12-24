@@ -25,10 +25,10 @@ $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($tool, [ref]$null, [ref]$errs)
 Check 'tool parses' (@($errs).Count -eq 0) (@($errs | ForEach-Object { $_.Message }) -join '; ')
 
-$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion'
+$want = 'Get-WsStem', 'Get-GroupMembers', 'Get-WantNodes', 'Get-NextNodeName', 'Get-MachineQuotaKey', 'Get-ZoneRegion', 'Test-QueueEntryFresh', 'Test-NodeBusy', 'Test-SpawnBudget', 'Get-MachineRamGb', 'Get-SpawnCells', 'Get-CellRefusal', 'ConvertTo-QuotaFree', 'Get-ReserveHave', 'Get-JanitorDeletes'
 $fns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true))
-Check 'all six pure functions present' ($fns.Count -eq 6) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
-if ($fns.Count -ne 6) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
+Check 'all fifteen pure functions present' ($fns.Count -eq $want.Count) ("found: " + (@($fns | ForEach-Object Name) -join ', '))
+if ($fns.Count -ne $want.Count) { Write-Output ("pass=$pass fail=$fail"); exit 1 }
 
 # eval ONLY the extracted function texts (no bleed from the rest of the file)
 $sb = [scriptblock]::Create(("Set-StrictMode -Version 3`n" + (($fns | ForEach-Object { $_.Extent.Text }) -join "`n")))
@@ -80,6 +80,78 @@ Check "region('europe-west6-a') = europe-west6" ((Get-ZoneRegion 'europe-west6-a
 Check "region('us-east4-c') = us-east4" ((Get-ZoneRegion 'us-east4-c') -eq 'us-east4')
 Check 'region of empty = empty' ((Get-ZoneRegion '') -eq '')
 
+# --- runaway guards (2026-12-24): stale queue entries and stale busy flags are not demand ------------
+# The 2026-12-21 runaway: one dead job on a parked member's queue (2026-12-15) + a TERMINATED primary whose
+# frozen heartbeat said `busy` kept want > running, and 23 burst nodes were created in 30 h.
+$now = [datetime]::new(2026, 12, 24, 0, 0, 0, [DateTimeKind]::Utc)
+Check 'queue entry 10 min old is fresh' (Test-QueueEntryFresh 'gs://b/ws/codai/queue/20261223-235000-9afd93.json' $now 120)
+Check 'queue entry 9 days old is NOT fresh (the agentq-b2 dead job)' (-not (Test-QueueEntryFresh 'gs://b/ws/agentq-b2/queue/20261215-175205-f8ad69.json' $now 120))
+Check 'queue entry exactly at the window is fresh' (Test-QueueEntryFresh '20261223-220000-abcdef.json' $now 120)
+Check 'unparsable queue name counts as demand' (Test-QueueEntryFresh 'gs://b/ws/x/queue/weird.json' $now 120)
+Check 'busy: TERMINATED VM with a frozen busy heartbeat is NOT busy' (-not (Test-NodeBusy 'busy' $false 'TERMINATED' 708000 900))
+Check 'busy: SUSPENDED VM with a busy marker is NOT busy' (-not (Test-NodeBusy 'idle' $true 'SUSPENDED' 30 900))
+Check 'busy: RUNNING VM with a fresh busy heartbeat is busy' (Test-NodeBusy 'busy' $false 'RUNNING' 20 900)
+Check 'busy: RUNNING VM with a stale busy heartbeat is NOT busy' (-not (Test-NodeBusy 'busy' $false 'RUNNING' 3600 900))
+Check 'busy: busy marker on a RUNNING VM is busy' (Test-NodeBusy 'idle' $true 'RUNNING' 20 900)
+Check 'busy: unknown VM state keeps the marker (not measured)' (Test-NodeBusy '' $true '' $null 900)
+
+# --- reserve + janitor (2026-12-24: a dry run planned `spawn-member codai-b4` while codai-b2/b3 were awake) ---
+function Row([string]$n, [string]$s, $hbAge = 60) { [pscustomobject]@{ name = $n; state = $s; heartbeatAgeSec = $hbAge } }
+$h = 3600
+Check 'reserve: two RUNNING reserves are two reserves (no spawn of a third)' ((Get-ReserveHave @((Row 'codai' 'RUNNING'), (Row 'codai-b2' 'RUNNING'), (Row 'codai-b3' 'RUNNING')) 'codai') -eq 2)
+Check 'reserve: running + parked members both count' ((Get-ReserveHave @((Row 'codai' 'RUNNING'), (Row 'codai-b2' 'RUNNING'), (Row 'codai-b3' 'SUSPENDED')) 'codai') -eq 2)
+Check 'reserve: the primary never counts' ((Get-ReserveHave @((Row 'codai' 'SUSPENDED')) 'codai') -eq 0)
+Check 'reserve: a registered member whose VM is gone does not count' ((Get-ReserveHave @((Row 'codai' 'RUNNING'), (Row 'codai-b2' ''), (Row 'codai-b3' 'SUSPENDED')) 'codai') -eq 1)
+$quiet = @((Row 'codai' 'SUSPENDED' (200 * $h)), (Row 'codai-b2' 'SUSPENDED' (100 * $h)), (Row 'codai-b3' 'SUSPENDED' (90 * $h)))
+Check 'janitor: a quiet day never deletes the reserve (2 old parked members, reserve 2)' (@(Get-JanitorDeletes $quiet 'codai' 2 24).Count -eq 0)
+$five = $quiet + @((Row 'codai-b4' 'SUSPENDED' (30 * $h)), (Row 'codai-b5' 'TERMINATED' (50 * $h)))
+$del = @(Get-JanitorDeletes $five 'codai' 2 24)
+Check 'janitor: deletes exactly the members above the reserve, oldest first' ($del.Count -eq 2 -and $del[0].name -eq 'codai-b2' -and $del[1].name -eq 'codai-b3') (@($del | ForEach-Object name) -join ',')
+Check 'janitor: the primary is never deleted' (@($del | Where-Object { $_.name -eq 'codai' }).Count -eq 0)
+Check 'janitor: one spare member -> one delete, not one per old row' (@(Get-JanitorDeletes ($quiet + @((Row 'codai-b4' 'SUSPENDED' (30 * $h)))) 'codai' 2 24).Count -eq 1)
+Check 'janitor: nothing while two nodes run' (@(Get-JanitorDeletes @((Row 'codai' 'RUNNING'), (Row 'codai-b2' 'RUNNING'), (Row 'codai-b3' 'SUSPENDED' (90 * $h)), (Row 'codai-b4' 'SUSPENDED' (90 * $h))) 'codai' 1 24).Count -eq 0)
+Check 'janitor: a member parked less than idleDeleteHours stays' (@(Get-JanitorDeletes @((Row 'codai' 'SUSPENDED' (200 * $h)), (Row 'codai-b2' 'SUSPENDED' (10 * $h)), (Row 'codai-b3' 'SUSPENDED' (10 * $h))) 'codai' 0 24).Count -eq 0)
+$t3 = @($now.AddHours(-1).ToString('o'), $now.AddHours(-2).ToString('o'), $now.AddHours(-3).ToString('o'))
+Check 'budget: 3 spawns in 24 h under a cap of 4 = allowed' (Test-SpawnBudget $t3 $now 4)
+Check 'budget: 4 spawns in 24 h under a cap of 4 = refused' (-not (Test-SpawnBudget (@($t3) + $now.AddMinutes(-5).ToString('o')) $now 4))
+Check 'budget: spawns older than 24 h do not count' (Test-SpawnBudget @($now.AddHours(-30).ToString('o'), $now.AddHours(-48).ToString('o'), $now.AddHours(-25).ToString('o'), $now.AddHours(-26).ToString('o')) $now 4)
+Check 'budget: cap 0 = no ceiling' (Test-SpawnBudget @($t3) $now 0)
+Check 'budget: empty history = allowed' (Test-SpawnBudget @() $now 4)
+
+# --- placement (2026-12-24): suspended RAM + boot disk vs DISKS_TOTAL_GB, one node per cell ---------
+Check 'ram(n2-standard-32) = 128' ((Get-MachineRamGb 'n2-standard-32') -eq 128)
+Check 'ram(c2d-standard-32) = 128' ((Get-MachineRamGb 'c2d-standard-32') -eq 128)
+Check 'ram(n2-highcpu-32) = 32' ((Get-MachineRamGb 'n2-highcpu-32') -eq 32)
+Check 'ram(n4-highcpu-48) = 96' ((Get-MachineRamGb 'n4-highcpu-48') -eq 96)
+Check 'ram(n2-highmem-8) = 64' ((Get-MachineRamGb 'n2-highmem-8') -eq 64)
+Check 'ram(custom-8) = null' ($null -eq (Get-MachineRamGb 'custom-8'))
+# The REAL region payload shape: LOCAL_SSD_TOTAL_GB has a ~9.2e18 limit; an [int] map overflowed and the whole
+# quota read became $null (not measured), so every check was skipped (caught 2026-12-24 before it shipped).
+$qf = $null; $qfErr = ''
+try { $qf = ConvertTo-QuotaFree @([pscustomobject]@{ metric = 'LOCAL_SSD_TOTAL_GB'; limit = 9.223372036854776E+18; usage = 0 }, [pscustomobject]@{ metric = 'N2_CPUS'; limit = 32; usage = 32 }, [pscustomobject]@{ metric = 'DISKS_TOTAL_GB'; limit = 2048; usage = 2012 }) } catch { $qfErr = $_.Exception.Message }
+Check 'quota map survives the 9.2e18 LOCAL_SSD limit' ($null -ne $qf -and -not $qfErr) $qfErr
+Check 'quota map: N2 32/32 used = 0 free' ($null -ne $qf -and [double]$qf['N2_CPUS'] -eq 0)
+Check 'quota map feeds the refusal: full N2 is refused' ([bool](Get-CellRefusal $qf 0 32 'N2_CPUS' 428))
+$free = @{ N2_CPUS = 32; INSTANCES = 8; DISKS_TOTAL_GB = 2048 }
+Check 'cell: free region, no node = accepted' ($null -eq (Get-CellRefusal $free 0 32 'N2_CPUS' 428))
+Check 'cell: hosting a devcloud node = refused' ([bool](Get-CellRefusal $free 1 32 'N2_CPUS' 428))
+Check 'cell: occupancy unknown = refused (a failed read never adds a node)' ([bool](Get-CellRefusal $free $null 32 'N2_CPUS' 428))
+Check 'cell: N2 full = refused' ([bool](Get-CellRefusal @{ N2_CPUS = 0; INSTANCES = 8; DISKS_TOTAL_GB = 2048 } 0 32 'N2_CPUS' 428))
+Check 'cell: INSTANCES full = refused' ([bool](Get-CellRefusal @{ N2_CPUS = 32; INSTANCES = 0; DISKS_TOTAL_GB = 2048 } 0 32 'N2_CPUS' 428))
+Check 'cell: 36 GB disk left (europe-west8 on 2026-12-23) = refused' ([bool](Get-CellRefusal @{ N2_CPUS = 32; INSTANCES = 3; DISKS_TOTAL_GB = 36 } 0 32 'N2_CPUS' 428))
+Check 'cell: quota unreadable = accepted (the create is the test)' ($null -eq (Get-CellRefusal $null 0 32 'N2_CPUS' 428))
+$tg = @([pscustomobject]@{ project = 'dragos-devcloud'; zone = 'europe-west1-b'; serviceAccount = 'devcloud-ws@dragos-devcloud.iam.gserviceaccount.com' }, [pscustomobject]@{ project = 'dragos-devcloud'; zone = 'europe-west3-a'; machineType = 'c2d-standard-32' }, [pscustomobject]@{ project = ''; zone = 'x' })
+$cl = @(Get-SpawnCells $tg @('europe-west6-a') 'codai-training' 'europe-north1-b' 'n2-standard-32' $null)
+Check 'cells: burstTargets win over burstZones (2 valid of 3)' ($cl.Count -eq 2) ("got " + $cl.Count)
+Check 'cells: target project kept' ($cl[0].project -eq 'dragos-devcloud' -and $cl[0].zone -eq 'europe-west1-b')
+Check 'cells: default machine type when the target names none' ($cl[0].machineType -eq 'n2-standard-32')
+Check 'cells: per-target machine type override' ($cl[1].machineType -eq 'c2d-standard-32')
+Check 'cells: service account carried' ($cl[0].serviceAccount -like 'devcloud-ws@dragos-devcloud*')
+$zm = [pscustomobject]@{ 'europe-west1-b' = 'c2d-standard-32' }
+$cl2 = @(Get-SpawnCells @() @('europe-west1-b', 'europe-west6-a') 'codai-training' 'europe-north1-b' 'n2-standard-32' $zm)
+Check 'cells: legacy burstZones + own zone, stem project' ($cl2.Count -eq 3 -and $cl2[2].zone -eq 'europe-north1-b' -and @($cl2 | Where-Object { $_.project -ne 'codai-training' }).Count -eq 0)
+Check 'cells: legacy zoneMachineTypes override' ($cl2[0].machineType -eq 'c2d-standard-32' -and $cl2[1].machineType -eq 'n2-standard-32')
+
 # --- wiring guards (string contracts other components read) ----------------------------------------
 $txt = Get-Content -LiteralPath $tool -Raw
 foreach ($ev in 'node-created', 'node-deleted', 'node-resumed', 'node-reset', 'disk-low', 'autoscale') {
@@ -91,8 +163,16 @@ Check "demand mode scale-up only" ($txt.Contains('$demandOnly'))
 Check "config registration edit present" ($txt.Contains('Add-ConfigMember'))
 Check "spawn passes the burst label" ($txt.Contains("'-ExtraLabels', `"devcloud-burst="))
 Check 'spawn unions the python-uv toolchain' ($txt.Contains("'-ExtraToolchains', 'python-uv'"))
-Check 'spawn pre-checks the region family quota' ($txt.Contains('$freeCpu = Get-RegionFreeCpus'))
-Check 'quota-skip is named in the all-zones-failed warn' ($txt.Contains('family quota full - another stem holds it'))
+Check 'spawn refuses a cell by the full quota check (CPU family + INSTANCES + disk + occupancy)' ($txt.Contains('$why = Get-CellRefusal $quota $occ'))
+Check 'spawn names every refused cell in the all-cells-failed warn' ($txt.Contains('failed in every cell: '))
+Check 'spawn passes the clone source project + zone (2026-12-23: source looked up in the wrong zone)' ($txt.Contains("'-Source', `$src, '-Project', `$registry[`$src].project, '-Zone', `$registry[`$src].zone"))
+Check 'spawn passes the target project + zone' ($txt.Contains("'-TargetProject', `$cell.project, '-TargetZone', `$cell.zone"))
+Check 'a spawned node is registered in the project it was created in' ($txt.Contains('Add-ConfigMember $stem $a.node $spawned.zone $spawned.project'))
+Check 'spawn budget enforced before any create' ($txt.Contains('Test-SpawnBudget $spawnTimes $now'))
+Check 'fleet snapshot takes a VM state only from its registered project + zone' ($txt.Contains('$registry[$n].project -eq $p -and $registry[$n].zone -eq $iz'))
+Check 'busy derives from Test-NodeBusy (VM state + heartbeat age)' ($txt.Contains('$busy = Test-NodeBusy'))
+Check 'the reserve rule counts members in any state, not parked ones' ($txt.Contains('$reserveHave = Get-ReserveHave $rows $stem') -and $txt.Contains('if ($reserveN -gt $reserveHave') -and -not $txt.Contains('$reserveN -gt $parked.Count'))
+Check 'the janitor deletes through Get-JanitorDeletes (no shared, never-decremented parked test)' ($txt.Contains('Get-JanitorDeletes $rows $stem $reserveN') -and -not $txt.Contains('$keep = $parkedCount - 1 -ge $reserveN'))
 # the consumer side: agentq-cloud.ps1 launches this tool DETACHED on every submit; agentq.ps1 reads
 # the loadmap for placement. Both are the wiring this suite can check without running the fleet.
 $cloud = Join-Path $PSScriptRoot 'agentq-cloud.ps1'
@@ -110,6 +190,22 @@ if (Test-Path -LiteralPath $aq) {
   Check 'agentq.ps1 has the cloud verb' ($atxt.Contains("-eq 'cloud'"))
   Check 'agentq.ps1 exempts cloud gates from the load hold' ($atxt.Contains('Test-CloudGateWrapper'))
 } else { Check 'agentq.ps1 found (repo layout)' $false $aq }
+
+# --- Get-AutoPolicy: per-stem cap + burstTargets (2026-12-24) ----------------------------------------
+$apFns = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AutoPolicy' }, $true))
+Check 'Get-AutoPolicy extracted' ($apFns.Count -eq 1)
+if ($apFns.Count -eq 1) {
+  $CooldownMin = -1; $MaxNodes = -1; $IdleDeleteHours = -1
+  $auto = [pscustomobject]@{ maxNodesPerWs = 6; maxNodesPerStem = [pscustomobject]@{ 'agentq-win' = 1; brivio = 1 }; burstTargets = @([pscustomobject]@{ project = 'dragos-devcloud'; zone = 'europe-west10-a' }); maxSpawnsPerDay = 3 }
+  . ([scriptblock]::Create("Set-StrictMode -Version 3`n" + $apFns[0].Extent.Text))
+  Check 'per-stem cap: agentq-win = 1 (a Windows lane never gets a Linux burst)' ((Get-AutoPolicy 'agentq-win').maxNodesPerWs -eq 1)
+  Check 'per-stem cap: brivio = 1' ((Get-AutoPolicy 'brivio').maxNodesPerWs -eq 1)
+  Check 'per-stem cap: codai keeps the global 6' ((Get-AutoPolicy 'codai').maxNodesPerWs -eq 6)
+  Check 'burstTargets read into the policy' (@((Get-AutoPolicy 'codai').burstTargets).Count -eq 1)
+  Check 'maxSpawnsPerDay read into the policy' ((Get-AutoPolicy 'codai').maxSpawnsPerDay -eq 3)
+  $auto = $null
+  Check 'no cloudAutoscale: default spawn budget 4' ((Get-AutoPolicy 'codai').maxSpawnsPerDay -eq 4)
+}
 
 # --- Remove-ConfigMember: a one-element cloudWorkspaces value stays a LIST (2026-12-17) ------------
 # Owner-ticked ratchet: a scale-down left `cloudWorkspaces.codai = "codai"` (a scalar) and every
