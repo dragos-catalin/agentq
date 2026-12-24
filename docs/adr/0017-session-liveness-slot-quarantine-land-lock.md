@@ -192,6 +192,8 @@ another process, and the session beat gives the same protection without touching
 - A dead owner pid with a recently touched slot is no longer taken over inline (`dead takeover` a0/a).
 - Fresh unsaved work in the only free slot is no longer handed out (`lease fresh work` B/C).
 - `agentq-reclaim` releases only what agentq judges stale (`agentq reclaim` l).
+- A commit in a slot nobody leases is refused (exit 3): `shared commit` case 2 now leases its slot to the committing
+  session first, so it keeps judging the shared-clone guard on a real leased slot.
 - `land precheck` case 4: a diverged rebased local topic is exit 5 until `-Ref` chooses.
 - New exit code 12 for `land` (environment push failure); `docs/agent-contract.md`.
 - `worktree v2`, last check (not a fix of this ADR; found red while proving it): it asserted that a lease REFUSES an

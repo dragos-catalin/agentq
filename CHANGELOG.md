@@ -67,6 +67,12 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   `fair share` run `agentq run` in the caller's checkout against a throwaway store. They now also use a throwaway
   worktree root, so the writer check above does not judge a leased slot by a store where nobody holds it.
 
+- **Suite `hook pre` follows axiom 3's gate-profile schema (2026-12-24).** axiom 3.0.0, installed on this machine,
+  renamed the blocking gate mode from `deny` to `enforce`. It rejects the old name with ERR_INVALID_PROFILE, and the
+  gate turns that into a deny of every write: five checks were red, among them "a write the profile allows is
+  allowed". The two fixtures now pin the blocking mode under the name the installed gate accepts: `enforce` from
+  axiom 3, `deny` before it. The assertions are unchanged. No shipped code writes a gate mode.
+
 - **The Stop hook's block reasons rendered the prompt fence tag as a backtick, a TAB and "ext", and a DONE
   after an answered askQuestions round was let through (2026-12-19).** Five reasons in `ps/hooks/lib/StopClassifier.psm1` wrote
   the fence inside a double-quoted string, where PowerShell reads a backtick and `` `t `` as a TAB. They are
