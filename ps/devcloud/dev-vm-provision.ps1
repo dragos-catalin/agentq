@@ -22,6 +22,10 @@
 # USAGE
 #   pwsh -NoProfile -File ps/devcloud/dev-vm-provision.ps1 -Source agentq-win -Name agentq-win-2
 #   pwsh -NoProfile -File ps/devcloud/dev-vm-provision.ps1 -Source agentq-win -Name agentq-win-2 -Apply
+#   # cross-project: read ws-codai where it lives, create ws-codai-b2 in the devcloud project
+#   pwsh -NoProfile -File ps/devcloud/dev-vm-provision.ps1 -Source codai -Project codai-training -Zone europe-north1-b `
+#     -Name codai-b2 -TargetProject dragos-devcloud -TargetZone europe-west1-b `
+#     -ServiceAccount devcloud-ws@dragos-devcloud.iam.gserviceaccount.com -Standard -Apply
 param(
   [Parameter(Mandatory = $true)][string]$Source,   # existing workspace name WITHOUT the ws- prefix, e.g. agentq-win
   [Parameter(Mandatory = $true)][string]$Name,     # new workspace name, WITHOUT the ws- prefix
@@ -47,6 +51,21 @@ param(
   [string]$BootImage = '',
   [string]$BootImageProject = '',
   [string]$TargetZone = '',
+  # CROSS-PROJECT (2026-12-24): -Project/-Zone name where the SOURCE workspace lives (it is only read);
+  # -TargetProject is where the clone is created. Measured 2026-12-23: every region of codai-training
+  # was either full (N2 32/32) or out of disk quota (DISKS_TOTAL_GB 2012/2048 from parked clones),
+  # while the devcloud control project dragos-devcloud (job bucket, secrets, devcloud-ws SA and the
+  # devcloudSelfSuspend role already there) had its whole EU quota free. Default = -Project.
+  [string]$TargetProject = '',
+  # The VM service account. Default = the source VM's. Pass the TARGET project's own workspace SA when
+  # cloning across projects (devcloud-ws@<target>): an SA from another project needs extra grants.
+  [string]$ServiceAccount = '',
+  # Boot disk size override (GB). The source's size is copied otherwise; pd-balanced counts against
+  # SSD_TOTAL_GB (250 per region under the clamp), so a 300 GB clone must shrink to use it.
+  [int]$BootDiskSizeGb = 0,
+  # SET the toolchain list (replaces the copied `devcloud-toolchains`); -ExtraToolchains still unions.
+  # A lane primary cloned from another workspace must not inherit that workspace's toolchains.
+  [string]$Toolchains = $null,
   [string]$SubnetUrl = '',
   # Deliver the runner files from a LOCAL directory instead of copying the source VM's metadata values:
   # keys runner-agent / spec-marker / startup-script are read from <dir>/runner-agent.mjs etc., and a
@@ -58,6 +77,32 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($Name -match '^ws-') { throw "pass the workspace name without the ws- prefix (got '$Name')" }
 $srcVm = "ws-$Source"; $newVm = "ws-$Name"
+$tp = $(if ($TargetProject) { $TargetProject } else { $Project })
+$setToolchains = $PSBoundParameters.ContainsKey('Toolchains')
+
+# gcloud DICT/LIST flags split on ',' - a VALUE holding a comma (`devcloud-toolchains=android-jdk21,python-uv`)
+# broke every spawn that unioned a toolchain (measured 2026-12-23: "Bad syntax for dict arg: [python-uv]").
+# `gcloud topic escaping`: a value starting with ^D^ uses D as the delimiter instead. Pure (the suite calls it).
+function Join-GcloudDict([string[]]$pairs) {
+  $items = @($pairs | Where-Object { $null -ne $_ })
+  $all = ($items -join '')
+  if (-not ($all.Contains(','))) { return ($items -join ',') }
+  foreach ($d in '~', '|', '#', ';', '!', '@') { if (-not $all.Contains($d)) { return ('^' + $d + '^' + ($items -join $d)) } }
+  throw 'no free delimiter for a gcloud dict value (every candidate occurs in the metadata)'
+}
+# Labels: the clone's copied labels, then -ExtraLabels (a key overrides the copied one; `key=` with an empty
+# value REMOVES it), and `ws` always rewritten. A lane primary cloned from another workspace must not keep
+# that workspace's `devcloud-burst=<stem>` (the burst-discovery label). Pure (the suite calls it).
+function Merge-Labels($copied, [string]$extra, [string]$wsName) {
+  $m = [ordered]@{}
+  if ($copied) { foreach ($p in $copied.PSObject.Properties) { $m[$p.Name] = "$($p.Value)" } }
+  foreach ($kv in @("$extra" -split ',' | Where-Object { $_.Trim() })) {
+    $k, $v = $kv.Trim() -split '=', 2
+    if ($null -eq $v -or $v -eq '') { $m.Remove($k) } else { $m[$k] = $v }
+  }
+  $m['ws'] = $wsName
+  @($m.Keys | ForEach-Object { "$_=$($m[$_])" })
+}
 
 function Show-Plan([string[]]$argv) {
   'DRY RUN - nothing was created. The exact command:'
@@ -67,10 +112,10 @@ function Show-Plan([string[]]$argv) {
   ''
   '  (argv length: ' + (($argv -join ' ').Length) + ' chars - Windows caps a command line near 32767)'
   ''
-  "After the create: bind projects/$Project/roles/devcloudSelfSuspend on the instance (idle self-suspend)."
+  "After the create: bind projects/$tp/roles/devcloudSelfSuspend on the instance (idle self-suspend)."
   ''
   'Register it (then land the config change):'
-  "  cloudRegistry.'$Name'   = { project = '$Project'; zone = '$Zone' }"
+  "  cloudRegistry.'$Name'   = { project = '$tp'; zone = '$tz' }"
   "  cloudWorkspaces.'<repo>' = [ ..., '$Name' ]"
 }
 
@@ -109,31 +154,37 @@ if ($BootImage) { $bootDiskArg = @("--image=$BootImage") + $(if ($BootImageProje
     # Only pass the flag when the resource name parses; otherwise let the image's default stand.
     $dt = [regex]::Match("$($d.type)", 'diskTypes/([A-Za-z0-9-]+)$')
     if ($dt.Success) { $bootTypeArg = @("--boot-disk-type=$($dt.Groups[1].Value)") }
-if ($BootDiskType) { $bootTypeArg = @("--boot-disk-type=$BootDiskType") }
   }
 }
+# The override applies on EVERY path (2026-12-24). It used to sit inside the disk-describe branch, so a
+# caller passing -BootImage (the autoscaler always does) had -BootDiskType silently ignored and every burst
+# got the image default (pd-standard) while cloudAutoscale.bootDiskType said pd-balanced.
+if ($BootDiskType) { $bootTypeArg = @("--boot-disk-type=$BootDiskType") }
 if (-not $bootDiskArg) { throw "cannot derive a boot image for ${srcVm}: its disk has no sourceImage/sourceSnapshot - snapshot it (gcloud compute snapshots create) and pass the snapshot, or set --image-family/--image-project by hand" }
 $sa = @($vm.serviceAccounts)[0]
+$saEmail = $(if ($ServiceAccount) { $ServiceAccount } else { [string]$sa.email })
 $nic = @($vm.networkInterfaces)[0]
 $subnet = [string]$nic.subnetwork
 $tz = $(if ($TargetZone) { $TargetZone } else { $Zone })
 if ($SubnetUrl) { $subnet = $SubnetUrl }
-elseif ($tz -ne $Zone) {
-  # CROSS-REGION clone: the subnet URL names the SOURCE region. On the auto-mode `default` network every
-  # region has a subnet literally named `default`; rewrite the region segment. A custom subnet cannot be
-  # guessed - the caller passes -SubnetUrl.
-  if ($subnet -notmatch 'regions/[^/]+/subnetworks/default$') { throw "cross-region clone needs -Subnet: source subnet is '$subnet'" }
+elseif ($tz -ne $Zone -or $tp -ne $Project) {
+  # CROSS-REGION / CROSS-PROJECT clone: the subnet URL names the SOURCE project and region. On the
+  # auto-mode `default` network every region of every project has a subnet literally named `default`;
+  # rewrite both segments. A custom subnet cannot be guessed - the caller passes -SubnetUrl.
+  if ($subnet -notmatch 'regions/[^/]+/subnetworks/default$') { throw "cross-region/project clone needs -SubnetUrl: source subnet is '$subnet'" }
   $tgtRegion = ($tz -replace '-[a-z]$', '')
   $subnet = $subnet -replace 'regions/[^/]+/subnetworks/default$', "regions/$tgtRegion/subnetworks/default"
+  $subnet = $subnet -replace '/projects/[^/]+/regions/', "/projects/$tp/regions/"
 }
 $tags = (@($vm.tags.items) | Where-Object { $_ }) -join ','
+$diskGb = $(if ($BootDiskSizeGb -gt 0) { $BootDiskSizeGb } else { [int][math]::Round([double]$boot.diskSizeGb) })
 
 # @($bootDiskArg) keeps the image flags FLAT: a nested array element would be splatted as one argument.
 $argv = @(
-  "--project=$Project", "--zone=$tz",
+  "--project=$tp", "--zone=$tz",
   "--machine-type=$mt"
 ) + @($bootDiskArg) + @(
-  "--boot-disk-size=$([math]::Round([double]$boot.diskSizeGb))GB"
+  "--boot-disk-size=$($diskGb)GB"
 ) + @($bootTypeArg) + @(
   "--network-interface=subnet=$subnet"
 )
@@ -141,16 +192,14 @@ $argv = @(
 # an on-demand rate). -Standard skips these flags: an on-demand node survives preemption, worth it for a
 # parked reserve whose whole job is to be available the moment a queue appears.
 if (-not $Standard) { $argv += @('--provisioning-model=SPOT', '--instance-termination-action=STOP') }
-if ($sa.email) { $argv += "--service-account=$($sa.email)" }
+if ($saEmail) { $argv += "--service-account=$saEmail" }
 if (@($sa.scopes).Count) { $argv += "--scopes=$((@($sa.scopes) -join ','))" }
 if ($tags) { $argv += "--tags=$tags" }
 # IDENTITY IS REWRITTEN, not copied (2026-12-17): `ws` (label) and `devcloud-ws` (metadata) name the workspace
 # the RUNNER claims jobs for. Copied verbatim they made every clone register as the SOURCE workspace (measured:
 # ws-codai-2 described itself as ws=codai and a job addressed to codai-2 had no claimant at all).
-$lbl = @()
-if ($vm.labels) { $lbl += @($vm.labels.PSObject.Properties | ForEach-Object { if ($_.Name -eq 'ws') { "ws=$Name" } else { "$($_.Name)=$($_.Value)" } }) }
-if ($ExtraLabels) { $lbl += @($ExtraLabels -split ',' | Where-Object { $_.Trim() }) }
-if ($lbl.Count) { $argv += "--labels=$($lbl -join ',')" }
+$lbl = @(Merge-Labels $vm.labels $ExtraLabels $Name)
+if ($lbl.Count) { $argv += "--labels=$(Join-GcloudDict $lbl)" }
 # metadata: carry the workspace's own keys, never the per-instance ones (fingerprints, ssh keys accumulate).
 $skipMeta = 'fingerprint', 'ssh-keys', 'instance-id', 'startup-script-state'
 $metaFiles = @()
@@ -175,6 +224,9 @@ foreach ($it in $items) {
     # `devcloud-toolchains=android-jdk21` only, and every land gate on it failed gate:codai1-pool-suite with
     # `ModuleNotFoundError: No module named 'fakeredis'` (the gate prefers `uv`, a python-uv toolchain
     # install). Union the caller's extras in instead of trusting the source.
+    # PSBoundParameters, not `$null -ne `$Toolchains`: a [string] parameter turns $null into '' (measured in the dry run:
+    # every clone lost its copied list and kept only the -ExtraToolchains union).
+    if ($it.key -eq 'devcloud-toolchains' -and $setToolchains) { $val = "$Toolchains" }
     if ($it.key -eq 'devcloud-toolchains' -and $ExtraToolchains) {
       $have = @("$val" -split ',' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })
       foreach ($tc in @($ExtraToolchains -split ',' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })) {
@@ -190,17 +242,21 @@ foreach ($it in $items) {
       $inline += "$($it.key)=$val"
     }
   }
-  if ($ExtraToolchains -and -not (@($items | ForEach-Object key) -contains 'devcloud-toolchains')) {
-    $inline += "devcloud-toolchains=$((@($ExtraToolchains -split ',' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })) -join ',')"
+  if (($ExtraToolchains -or $setToolchains) -and -not (@($items | ForEach-Object key) -contains 'devcloud-toolchains')) {
+    $inline += "devcloud-toolchains=$((@(("$Toolchains,$ExtraToolchains") -split ',' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() } | Select-Object -Unique)) -join ',')"
   }
   $mi = @($inline)
-  if ($mi) { $argv += "--metadata=$($mi -join ',')" }
-  foreach ($mf in $metaFiles) { $argv += "--metadata-from-file=$mf" }
+  if ($mi) { $argv += "--metadata=$(Join-GcloudDict $mi)" }
+  # ONE flag for every file-backed key. gcloud declares --metadata-from-file with argparse's default 'store'
+  # action (lib/googlecloudsdk/api_lib/compute/metadata_utils.py; --metadata is StoreOnceAction), so a REPEATED
+  # flag keeps only its LAST occurrence: that, not an unreliable create, is why ws-codai-6 got spec-marker but
+  # no runner-agent on 2026-12-17. Joined, the first boot already sees the whole bootstrap.
+  if ($metaFiles.Count) { $argv += "--metadata-from-file=$(Join-GcloudDict $metaFiles)" }
 }
 
 # 3. GATES: the name must be free, the ticket must be live, and -Apply must be explicit.
-$exists = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=name 2>$null)
-if ($LASTEXITCODE -eq 0 -and $exists) { throw "$newVm already exists in $Project/$Zone" }
+$exists = @(& gcloud compute instances describe $newVm --project $tp --zone $tz --format=name 2>$null)
+if ($LASTEXITCODE -eq 0 -and $exists) { throw "$newVm already exists in $tp/$tz" }
 if (-not (Test-Path $Ticket)) { Show-Plan $argv; throw "no ticket at $Ticket - create it before -Apply" }
 $t = Get-Content $Ticket -Raw | ConvertFrom-Json
 # ARRAY FIRST (measured 2026-12-21): on a root-array ticket file `$t.approvals` member-enumerates into one
@@ -215,7 +271,7 @@ if (-not $Apply) { Show-Plan $argv; 'ticket: live until ' + ([datetime]$live[0].
 'creating ' + $newVm + ' from ' + $srcVm + ' (' + $mt + ', ' + $(if ($Standard) { 'STANDARD' } else { 'SPOT' }) + ', ' + $tz + ') ...'
 & gcloud compute instances create $newVm @argv
 if ($LASTEXITCODE -ne 0) { throw "create failed with exit $LASTEXITCODE" }
-$back = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>&1) -join "`n"
+$back = @(& gcloud compute instances describe $newVm --project $tp --zone $tz --format=json 2>&1) -join "`n"
 $nv = $back | ConvertFrom-Json
 "created: $($nv.name) status=$($nv.status) machine=$([string]($nv.machineType -split '/')[-1]) spot=$($nv.scheduling.provisioningModel) zone=$tz"
 # SELF-SUSPEND BINDING (measured 2026-12-21 on ws-adonivo): the runner suspends the VM itself after
@@ -224,55 +280,62 @@ $nv = $back | ConvertFrom-Json
 # inherited it: the first idle suspend of ws-adonivo was refused (Required 'compute.instances.suspend'
 # permission) and the VM kept running and billing until it was suspended by hand. Grant it here, read the
 # policy back, and fail loudly at the very end (after the metadata is complete) when it is not there.
-$selfSuspendRole = "projects/$Project/roles/devcloudSelfSuspend"
+$selfSuspendRole = "projects/$tp/roles/devcloudSelfSuspend"
 $selfSuspendOk = $false
-if ($sa.email) {
-  $selfSuspendMember = "serviceAccount:$($sa.email)"
-  & gcloud compute instances add-iam-policy-binding $newVm --project $Project --zone $tz --member $selfSuspendMember --role $selfSuspendRole --format=none --quiet 2>&1 | Out-Null
+if ($saEmail) {
+  $selfSuspendMember = "serviceAccount:$saEmail"
+  & gcloud compute instances add-iam-policy-binding $newVm --project $tp --zone $tz --member $selfSuspendMember --role $selfSuspendRole --format=none --quiet 2>&1 | Out-Null
   $grantExit = $LASTEXITCODE
   $pol = $null
-  try { $pol = (@(& gcloud compute instances get-iam-policy $newVm --project $Project --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json } catch { $pol = $null }
+  try { $pol = (@(& gcloud compute instances get-iam-policy $newVm --project $tp --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json } catch { $pol = $null }
   $polBindings = @(if ($pol -and $pol.PSObject.Properties['bindings']) { $pol.bindings })
   $selfSuspendOk = (@($polBindings | Where-Object { $_ -and $_.role -eq $selfSuspendRole -and @($_.members) -contains $selfSuspendMember }).Count -gt 0)
   'self-suspend binding: ' + $(if ($selfSuspendOk) { 'present' } else { "MISSING (grant exit $grantExit)" })
 } else { 'self-suspend binding: MISSING (the source VM has no service account to bind)' }
-# gcloud compute instances create SILENTLY DROPS --metadata-from-file keys (measured 2026-12-17: a
-# 38 KB runner-agent and a 21 KB startup-script never reached ws-codai-6, while a 2.7 KB spec-marker
-# did; the same keys applied with add-metadata DO stick - both verified against the API). Without the
-# startup-script the VM boots stock with no runner, and the failure is silent: the node looks RUNNING
-# and never claims a job (this is also why ws-codai-2/3 sat idle: created with the create-time flag).
-# So after the create, apply the long metadata AGAIN and VERIFY each key is present; refuse loudly if
-# one still is not, instead of leaving a zombie node.
+# LONG METADATA CHECK. The create now carries every file-backed key in ONE joined --metadata-from-file flag
+# (above), so the first boot already runs the whole bootstrap and nothing is restarted. Still verified against
+# the API: a key that is missing is applied with add-metadata (also ONE joined flag - measured 2026-12-17 on
+# ws-codai-b1, the repeated-flag form answered 'No change requested; skipping update' with the keys absent),
+# and only THEN is the VM restarted, so its bootstrap runs with the complete metadata. Refuse loudly when a key
+# still is not there, instead of leaving a zombie node that looks RUNNING and never claims a job.
 if ($metaFiles.Count) {
-  'applying long metadata (create-time --metadata-from-file is unreliable)...'
-  # ONE comma-joined flag, not N repeated flags: measured 2026-12-17 on ws-codai-b1 - the repeated-flag form had gcloud answer 'No change requested; skipping update' while the keys were in fact absent from the VM, and the same files applied as a single --metadata-from-file=<k=v,k=v> landed immediately.
-  $mfJoined = ($metaFiles -join ',')
-  & gcloud compute instances add-metadata $newVm --project $Project --zone $tz "--metadata-from-file=$mfJoined" --quiet | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "add-metadata failed with exit $LASTEXITCODE" }
-  $chk = @(((& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json)
-  $chkKeys = @($chk.metadata.items | ForEach-Object { $_.key })
-  $miss1 = @($metaFiles | ForEach-Object { ($_ -split '=')[0] } | Where-Object { $chkKeys -notcontains $_ })
-  if ($miss1.Count) {
-    # one confirmation retry: a create that is still settling can drop a just-added key
-    Start-Sleep -Seconds 3
-    & gcloud compute instances add-metadata $newVm --project $Project --zone $tz "--metadata-from-file=$mfJoined" --quiet | Out-Null
-    $chk2 = @(((& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json)
-    $chkKeys = @($chk2.metadata.items | ForEach-Object { $_.key })
-    $miss2 = @($metaFiles | ForEach-Object { ($_ -split '=')[0] } | Where-Object { $chkKeys -notcontains $_ })
-    if ($miss2.Count) { throw ("metadata keys still missing after two add-metadata passes on ${newVm}: " + ($miss2 -join ', ')) }
+  $want = @($metaFiles | ForEach-Object { ($_ -split '=')[0] })
+  $mfJoined = Join-GcloudDict $metaFiles
+  $chk0 = @(((& gcloud compute instances describe $newVm --project $tp --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json)
+  $have0 = @($chk0.metadata.items | ForEach-Object { $_.key })
+  $miss0 = @($want | Where-Object { $have0 -notcontains $_ })
+  if (-not $miss0.Count) {
+    'long metadata present from the create: ' + ($want -join ', ')
+  } else {
+    'long metadata missing after the create (' + ($miss0 -join ', ') + '): applying with add-metadata...'
+    & gcloud compute instances add-metadata $newVm --project $tp --zone $tz "--metadata-from-file=$mfJoined" --quiet | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "add-metadata failed with exit $LASTEXITCODE" }
+    $chk = @(((& gcloud compute instances describe $newVm --project $tp --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json)
+    $chkKeys = @($chk.metadata.items | ForEach-Object { $_.key })
+    $miss1 = @($want | Where-Object { $chkKeys -notcontains $_ })
+    if ($miss1.Count) {
+      # one confirmation retry: a create that is still settling can drop a just-added key
+      Start-Sleep -Seconds 3
+      & gcloud compute instances add-metadata $newVm --project $tp --zone $tz "--metadata-from-file=$mfJoined" --quiet | Out-Null
+      $chk2 = @(((& gcloud compute instances describe $newVm --project $tp --zone $tz --format=json 2>$null) -join "`n") | ConvertFrom-Json)
+      $chkKeys = @($chk2.metadata.items | ForEach-Object { $_.key })
+      $miss2 = @($want | Where-Object { $chkKeys -notcontains $_ })
+      if ($miss2.Count) { throw ("metadata keys still missing after two add-metadata passes on ${newVm}: " + ($miss2 -join ', ')) }
+    }
+    'long metadata verified: ' + ($want -join ', ')
+    # The VM booted WITHOUT these keys, so its first boot already ran (or skipped) the bootstrap: restart it,
+    # CLEANLY. Never `instances reset` here - a reset is a power cut in the middle of the first boot, and ext4
+    # had not written that boot's files yet. Measured 2026-12-24 on ws-frontiers (reset ~40 s into its first
+    # boot): every /etc/ssh/ssh_host_* key was 0 bytes (sshd: 'no hostkeys available') and `dev` was in
+    # /etc/passwd with NO /home/dev, so each later boot skipped useradd and `pnpm config set` died with
+    # EACCES - the node never claimed a job. `stop` is an ACPI shutdown that flushes the filesystem first.
+    'restarting cleanly (stop + start) so the startup script runs with the COMPLETE metadata...'
+    & gcloud compute instances stop $newVm --project $tp --zone $tz --quiet | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "stop failed with exit $LASTEXITCODE" }
+    & gcloud compute instances start $newVm --project $tp --zone $tz --quiet | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "start failed with exit $LASTEXITCODE" }
   }
-  $raw2 = @(& gcloud compute instances describe $newVm --project $Project --zone $tz --format=json 2>&1) -join "`n"
-  $got = @((($raw2 | ConvertFrom-Json).metadata.items) | ForEach-Object { $_.key })
-  $missing = @()
-  foreach ($mf in $metaFiles) { $k = ($mf -split '=')[0]; if ($got -notcontains $k) { $missing += $k } }
-  if ($missing.Count) { throw ("metadata keys still missing after add-metadata on ${newVm}: " + ($missing -join ', ')) }
-  'long metadata verified: ' + (($metaFiles | ForEach-Object { ($_ -split '=')[0] }) -join ', ')
-  # The VM booted BEFORE its long metadata was re-applied, so google-startup-scripts has already run (or
-  # skipped) the boot script. One reset makes the bootstrap deterministic - measured 2026-12-17: ws-codai-b1
-  # needed exactly this, and without it the node looks RUNNING and never claims a job (a zombie).
-  'resetting once so the startup script runs with the COMPLETE metadata...'
-  & gcloud compute instances reset $newVm --project $Project --zone $tz --quiet | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "reset failed with exit $LASTEXITCODE" }
-}'Next: register it in ps/bin/agentq-config.json (cloudRegistry + cloudWorkspaces) and land that change.'
-'Teardown when done:  gcloud compute instances delete ' + $newVm + " --project=$Project --zone=$tz --quiet"
-if (-not $selfSuspendOk) { throw "$newVm was created but CANNOT SUSPEND ITSELF: the instance binding $selfSuspendRole is missing, so it keeps running (and billing) after every job until someone suspends it. Bind the role to the VM service account on the instance (gcloud compute instances add-iam-policy-binding $newVm --project $Project --zone $tz --member serviceAccount:<vm service account> --role $selfSuspendRole) or suspend the VM now." }
+}
+'Next: register it in ps/bin/agentq-config.json (cloudRegistry + cloudWorkspaces) and land that change.'
+'Teardown when done:  gcloud compute instances delete ' + $newVm + " --project=$tp --zone=$tz --quiet"
+if (-not $selfSuspendOk) { throw "$newVm was created but CANNOT SUSPEND ITSELF: the instance binding $selfSuspendRole is missing, so it keeps running (and billing) after every job until someone suspends it. Bind the role to the VM service account on the instance (gcloud compute instances add-iam-policy-binding $newVm --project $tp --zone $tz --member serviceAccount:<vm service account> --role $selfSuspendRole) or suspend the VM now." }
