@@ -17,16 +17,16 @@ never data.
 
 ## Moving parts
 
-| Piece | Where |
-| --- | --- |
-| estate tool (identities, tenants, enroll, survey, discover, new-subscription, delete-node, sweep, tick) | `ps/devcloud/azure-estate.ps1` (+ shared `azure-common.ps1`) |
-| one node | `ps/devcloud/az-provision.ps1` |
-| the node itself | `cloud/runner-agent.mjs` + `cloud/workspace-startup.sh` (provider-aware: same runner as a GCE lane) |
-| client | `ps/bin/agentq-cloud.ps1` (an Azure member is never woken, healed or suspended; its state is its heartbeat) |
-| autoscaler | `ps/devcloud/devcloud-autoscale.ps1` (`burstTargets` entry `{ "provider": "azure", "stems": [...] }`) |
-| machine state | `~/.codai/coord/azure/estate.json` (tenants, enrolled subscriptions, their identity and cells) |
-| policy | config `azureEstate` (defaults in `Get-EstatePolicy`: tenant, billing scope, regions, sizes, exclusions) |
-| suites | `ps/tests/test-azure-estate.ps1`, `ps/tests/test-agentq-cloud-azure.ps1`, Azure cases in `test-devcloud-autoscale.ps1` |
+| Piece                                                                                                   | Where                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| estate tool (identities, tenants, enroll, survey, discover, new-subscription, delete-node, sweep, tick) | `ps/devcloud/azure-estate.ps1` (+ shared `azure-common.ps1`)                                                           |
+| one node                                                                                                | `ps/devcloud/az-provision.ps1`                                                                                         |
+| the node itself                                                                                         | `cloud/runner-agent.mjs` + `cloud/workspace-startup.sh` (provider-aware: same runner as a GCE lane)                    |
+| client                                                                                                  | `ps/bin/agentq-cloud.ps1` (an Azure member is never woken, healed or suspended; its state is its heartbeat)            |
+| autoscaler                                                                                              | `ps/devcloud/devcloud-autoscale.ps1` (`burstTargets` entry `{ "provider": "azure", "stems": [...] }`)                  |
+| machine state                                                                                           | `~/.codai/coord/azure/estate.json` (tenants, enrolled subscriptions, their identity and cells)                         |
+| policy                                                                                                  | config `azureEstate` (defaults in `Get-EstatePolicy`: tenant, billing scope, regions, sizes, exclusions)               |
+| suites                                                                                                  | `ps/tests/test-azure-estate.ps1`, `ps/tests/test-agentq-cloud-azure.ps1`, Azure cases in `test-devcloud-autoscale.ps1` |
 
 Identities (created once by `azure-estate.ps1 identity -Apply`, run with the owner's `az login`):
 
@@ -142,6 +142,7 @@ A frozen autoscaler (`cloudAutoscale.enabled=false`) skips the tick too.
 
   The toolchains are the group primary's `devcloud-toolchains` plus `python-uv`. codai stays on the 32-vCPU GCE
   cells.
+
 - **By hand**: `az-provision.ps1 -Name <ws> [-Subscription s -Region r -Size z] [-Toolchains a,b] [-Stem s] -Register -Apply`.
   It needs the cost ticket (`~/.codai/dev-vm-approval.json`, any live entry), like `dev-vm-provision.ps1`.
 - **Read**:

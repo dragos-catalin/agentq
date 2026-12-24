@@ -96,12 +96,15 @@ async function gcpTokenViaFederation() {
     if (!s.ok) throw new Error(`STS exchange -> ${s.status} ${(await s.text()).slice(0, 300)}`);
     const fed = (await s.json()).access_token;
     const sa = fileAttr("devcloud-gcp-sa") || "";
-    const g = await fetch(`https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${sa}:generateAccessToken`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${fed}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ scope: ["https://www.googleapis.com/auth/cloud-platform"], lifetime: "3600s" }),
-        signal: T(30_000),
-    });
+    const g = await fetch(
+        `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${sa}:generateAccessToken`,
+        {
+            method: "POST",
+            headers: { Authorization: `Bearer ${fed}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ scope: ["https://www.googleapis.com/auth/cloud-platform"], lifetime: "3600s" }),
+            signal: T(30_000),
+        },
+    );
     if (!g.ok) throw new Error(`generateAccessToken ${sa} -> ${g.status} ${(await g.text()).slice(0, 300)}`);
     const j = await g.json();
     return { v: j.accessToken, exp: Date.parse(j.expireTime) || Date.now() + 50 * 60_000 };
