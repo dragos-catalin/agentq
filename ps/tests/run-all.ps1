@@ -662,8 +662,9 @@ function Complete-Suite($Job) {
 }
 # one result line per suite (+ FAIL lines, + the tail of the log when a suite died without a FAIL line)
 function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath, [string]$T0 = '', [string]$T1 = '') {
-  # ADR 0019 D2: remember how long each suite took, so the next pooled run can start the longest first.
-  if ($null -ne $script:SuiteSecs -and $Name) { $script:SuiteSecs[$Name] = $Sec }
+  # ADR 0019 D2: remember how long each suite took, so the next pooled run can start the longest first. Saved
+  # as each suite finishes, so an interrupted run still informs the next one.
+  if ($null -ne $script:SuiteSecs -and $Name) { $script:SuiteSecs[$Name] = $Sec; Save-SuiteSecs }
   # A process that never INITIALISED is not a verdict about the code (see the RETRY block at the end of the
   # run): 0xC0000142 STATUS_DLL_INIT_FAILED / 0xC0000140 is what the box returns when it cannot create the
   # process at all. Remember the name so the suite can be re-run serially after the pool drains.
@@ -874,6 +875,20 @@ function Drain-Pool {
 # moves. -Parallel 1 keeps the table order.
 $script:SuiteSecs = @{}
 $suiteSecFile = Join-Path $(if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }) 'suite-seconds.json'
+# Merged into the file (other suites' durations stay), written atomically; a failed write only costs order.
+function Save-SuiteSecs {
+  try {
+    $secMerged = @{}
+    if (Test-Path -LiteralPath $suiteSecFile) {
+      try { $secOld = Get-Content -LiteralPath $suiteSecFile -Raw | ConvertFrom-Json -AsHashtable; if ($secOld -is [Collections.IDictionary]) { foreach ($sk in $secOld.Keys) { $secMerged[$sk] = $secOld[$sk] } } } catch { }
+    }
+    foreach ($sk in $script:SuiteSecs.Keys) { $secMerged[$sk] = $script:SuiteSecs[$sk] }
+    New-Item -ItemType Directory -Force (Split-Path -Parent $suiteSecFile) | Out-Null
+    $secTmp = "$suiteSecFile.$PID.tmp"
+    [IO.File]::WriteAllText($secTmp, ($secMerged | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $secTmp -Destination $suiteSecFile -Force
+  } catch { }
+}
 if ($usePool) {
   $prevSecs = $null
   try { if (Test-Path -LiteralPath $suiteSecFile) { $prevSecs = Get-Content -LiteralPath $suiteSecFile -Raw | ConvertFrom-Json -AsHashtable } } catch { $prevSecs = $null }
@@ -960,20 +975,6 @@ if ($running.Count) { Drain-Pool }
   # Platform-aware: `cmd /c rmdir` is meaningless on Linux, where it also SPAMMED an error per run.
   Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue
 if ($null -ne $prevNoAdmission) { $env:AGENTQ_NO_ADMISSION = $prevNoAdmission } else { Remove-Item Env:AGENTQ_NO_ADMISSION -ErrorAction SilentlyContinue }
-# ADR 0019 D2: keep each suite's duration for the next pooled run's order (merged; a failed write only costs order).
-if ($ran -gt 0 -and $script:SuiteSecs.Count) {
-  try {
-    $secMerged = @{}
-    if (Test-Path -LiteralPath $suiteSecFile) {
-      try { $secOld = Get-Content -LiteralPath $suiteSecFile -Raw | ConvertFrom-Json -AsHashtable; if ($secOld -is [Collections.IDictionary]) { foreach ($sk in $secOld.Keys) { $secMerged[$sk] = $secOld[$sk] } } } catch { }
-    }
-    foreach ($sk in $script:SuiteSecs.Keys) { $secMerged[$sk] = $script:SuiteSecs[$sk] }
-    New-Item -ItemType Directory -Force (Split-Path -Parent $suiteSecFile) | Out-Null
-    $secTmp = "$suiteSecFile.$PID.tmp"
-    [IO.File]::WriteAllText($secTmp, ($secMerged | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $secTmp -Destination $suiteSecFile -Force
-  } catch { }
-}
 Write-Host ("TOTAL sec={0} suites={1} failed={2} skipped={3}" -f [int][math]::Round($total.Elapsed.TotalSeconds), $ran, $bad.Count, $skipped)
 if ($retried) {
   $recovered = @($initFails | Where-Object { $_ -notin $bad }).Count
