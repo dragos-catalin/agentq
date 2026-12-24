@@ -8,7 +8,24 @@ exec > >(tee -a /var/log/devcloud-startup.log) 2>&1
 # A rerun over ssh (workspace.ps1 -UpdateAgent) starts in the caller's home, which `dev` cannot
 # read: pnpm then dies with ERR_PNPM_CLI_PREFIX_IO_ERROR and set -e skipped everything after it.
 cd /
-md() { curl -fsS -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1" || true; }
+# Attributes: GCE serves them from the metadata server; an EPHEMERAL Azure node (2026-12-24) gets them as files
+# written by cloud-init (az-provision.ps1), one file per key, and has no metadata server to ask.
+md() { if [ -f "/etc/devcloud/attrs/$1" ]; then cat "/etc/devcloud/attrs/$1"; return 0; fi; [ -f /etc/devcloud/attrs/devcloud-provider ] && return 0; curl -fsS -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1" || true; }
+ON_AZURE=0; [ "$(md devcloud-provider)" = azure ] && ON_AZURE=1
+# A GCP access token for this VM: the metadata token on GCE; on Azure the keyless federation (managed-identity
+# JWT for the codwen-devcloud app -> GCP STS -> the devcloud service account), exactly what the runner does.
+gcp_token() {
+  if [ "$ON_AZURE" = 1 ]; then
+    local mi fed
+    mi="$(curl -fsS -H 'Metadata: true' --get --data-urlencode 'api-version=2018-02-01' --data-urlencode "resource=$(md devcloud-azure-resource)" --data-urlencode "client_id=$(md devcloud-azure-client-id)" 'http://169.254.169.254/metadata/identity/oauth2/token' 2>/dev/null | jq -r '.access_token // empty' || true)"
+    [ -n "$mi" ] || return 0
+    fed="$(jq -nc --arg a "$(md devcloud-gcp-audience)" --arg t "$mi" '{audience:$a,grantType:"urn:ietf:params:oauth:grant-type:token-exchange",requestedTokenType:"urn:ietf:params:oauth:token-type:access_token",scope:"https://www.googleapis.com/auth/cloud-platform",subjectTokenType:"urn:ietf:params:oauth:token-type:jwt",subjectToken:$t}' | curl -fsS -H 'Content-Type: application/json' --data @- 'https://sts.googleapis.com/v1/token' 2>/dev/null | jq -r '.access_token // empty' || true)"
+    [ -n "$fed" ] || return 0
+    curl -fsS -H "Authorization: Bearer $fed" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"3600s"}' "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$(md devcloud-gcp-sa):generateAccessToken" 2>/dev/null | jq -r '.accessToken // empty' || true
+  else
+    curl -fsS -H 'Metadata-Flavor: Google' 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' 2>/dev/null | jq -r '.access_token // empty' || true
+  fi
+}
 # apt with retries (measured 2026-12-17 on ws-codai-b3): the first boot of a fresh image can carry a
 # package cache that answers every mirror with 'Hit' yet has no Packages file for `universe`, so
 # `apt-get install ripgrep` dies with 'Unable to locate package' and set -e kills the whole bootstrap
@@ -67,8 +84,9 @@ if [ ! -f /opt/devcloud/.installed-$NODE_VERSION-$PNPM_VERSION ]; then
   else
     npm install -g "pnpm@${PNPM_VERSION}"
   fi
-  # Tailscale (joined by DC-055 with an OAuth client; installed now so the image has it)
-  curl -fsSL https://tailscale.com/install.sh | sh || true
+  # Tailscale (joined by DC-055 with an OAuth client; installed now so the image has it). An ephemeral Azure
+  # node never joins the tailnet, so it skips the ~20 s install.
+  if [ "$ON_AZURE" = 0 ]; then curl -fsSL https://tailscale.com/install.sh | sh || true; fi
   mkdir -p /opt/devcloud && touch /opt/devcloud/.installed-$NODE_VERSION-$PNPM_VERSION
   # file watchers for dev servers / vitest
   echo 'fs.inotify.max_user_watches=1048576' > /etc/sysctl.d/90-devcloud.conf; sysctl --system >/dev/null
@@ -320,7 +338,7 @@ if [ ! -f /opt/devcloud/.gh-token-v1 ]; then
   GH_SP="$(md devcloud-secret-project)"
   GH_VAL=''
   if [ -n "$GH_SP" ] && command -v gh >/dev/null 2>&1; then
-    MT="$(curl -fsS -H 'Metadata-Flavor: Google' 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' 2>/dev/null | jq -r '.access_token // empty' || true)"
+    MT="$(gcp_token)"
     if [ -n "$MT" ]; then
       GH_VAL="$(curl -fsS -H "Authorization: Bearer $MT" "https://secretmanager.googleapis.com/v1/projects/$GH_SP/secrets/$GH_SECRET/versions/latest:access" 2>/dev/null | jq -r '.payload.data // empty' | base64 -d 2>/dev/null || true)"
       case "$GH_VAL" in ''|null|*'<'*'Error'*) GH_VAL='' ;; esac
@@ -367,4 +385,29 @@ EOF
 systemctl daemon-reload
 systemctl enable devcloud-agent
 systemctl restart devcloud-agent
+# Ephemeral Azure node: a hard lifetime independent of the agent process. The runner deletes the node when
+# it goes idle; this timer deletes it past devcloud-max-hours of uptime even if the agent is wedged, so a
+# stuck node can never bill for days in a subscription nothing else watches.
+if [ "$ON_AZURE" = 1 ]; then
+  cat > /etc/systemd/system/devcloud-ttl.service <<'EOF'
+[Unit]
+Description=devcloud ephemeral node lifetime check
+[Service]
+Type=oneshot
+User=dev
+Environment=HOME=/home/dev
+ExecStart=/usr/local/bin/node /opt/devcloud/runner-agent.mjs --ttl-check
+EOF
+  cat > /etc/systemd/system/devcloud-ttl.timer <<'EOF'
+[Unit]
+Description=devcloud ephemeral node lifetime check, every 10 min
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now devcloud-ttl.timer
+fi
 echo DEVCLOUD_STARTUP_OK
