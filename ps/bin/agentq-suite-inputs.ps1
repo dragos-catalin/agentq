@@ -109,7 +109,7 @@ $script:AqSuiteInputMap = [ordered]@{
     'land default gate'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-default-gate.ps1')
     'land finalize'           = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-finalize.ps1')
     'land flakes'             = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-flakes.ps1')
-    'land install'            = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-install.ps1')
+    'land install'            = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/fake-gate.ps1', 'ps/tests/test-land-install.ps1')
     'land reclaim'            = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-reclaim.ps1')
     # B3-B6 (2026-12-24, ADR 0017): the land topic ref, the land lock vs the land slot, the stall/futile reaper, and
     # the batch faults (environment push failures, a stale-base member). They drive real lands through the fake gate.

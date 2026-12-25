@@ -6,6 +6,27 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The land slot's deps follow main's lockfile, and an install that cannot run here defers to a gate that installs
+  (2026-12-25, F3, coordinator ba444d3f, ADR 0024 section 2).** `agentq land` installed the merged lockfile in the
+  land slot only when the TOPIC changed a lockfile. EB3's codai land exited 10 in 1 s because pnpm cannot start in a
+  restricted process (os error 448). The one-off AGENTQ_NO_LAND_INSTALL=1 that let it through then left the land
+  slot's node_modules behind main (apps/hub -> @codai/providers), with nothing to notice.
+  - Every successful install writes a stamp, `git rev-parse --git-path agentq-deps.json` in the land slot:
+    `{lockfiles: {path: blob}, at, session, cmd}`. A stamp that names other blobs than HEAD's lockfiles installs
+    even when the topic changed no lockfile.
+  - A repo with no stamp yet keeps the old trigger, unless it declares landInstallInGate. So the change adds no
+    install that a restricted process could fail on.
+  - AGENTQ_NO_LAND_INSTALL=1 is journalled now (`land-install-skipped`) and leaves the stamp stale.
+  - New config `landInstallInGate` (codai: true): the repo's gate installs the exact lockfile itself.
+    - An install there that fails with the 448 signature is skipped and journalled (`land-install-envblocked`). The
+      stamp is not advanced.
+    - The gate's PASS then counts only from a cloud run that attested the exact tree. A local gate run on stale deps
+      exits 10 (`land-deps-stale-local-gate`) before the red/infra read, so nothing is quarantined. A green-ledger
+      entry not verified by an attest no longer skips the gate.
+  - Undeclared repos, and failures without the 448 signature, exit 10 as before.
+  - No scheduled resync task (coordinator, F3.3): the first unrestricted land resyncs.
+  - Suite `land install` cases 4-10. 10 checks fail on the engine before this change.
+
 - **A gate verdict is credited only to the tree its evidence attests (2026-12-25, P1, coordinator ba444d3f,
   ADR 0023).** The codai pre-gate of `retention-budget-sweeps` credited tree 23f233c2 while its cloud run attested
   main's 31dec912. The lander had checked out a new branch at origin/main in its own slot 7 s after the pre-gate

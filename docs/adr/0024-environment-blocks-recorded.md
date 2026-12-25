@@ -1,4 +1,4 @@
-# ADR 0024: an environment block is never silent - deferrals are journalled with the sha
+# ADR 0024: an environment block is never silent - deferrals are journalled with the sha, land deps follow a stamp
 
 Status: accepted (coordinator ba444d3f, 2026-12-25, follow-ups F2 and F3 after P1, approved as designed and
 packaged). Builds on ADR 0023 (a gate verdict is credited only to the tree its evidence attests) and on codai
@@ -20,8 +20,14 @@ codai 1a0ae0bccac4 (the follow-up topic; F1 + F2-codai + the WS10 design (7) a-f
   puts a no-new-drift prettier ratchet into gate:land), the platform gates, and turbo lint/typecheck/test.
 - Every other step still blocks, and a step that RAN and failed still blocks.
 
-What was missing is the record. A deferral printed in a hook's output is gone when the terminal is. The one-off HUSKY=0
-commits were documented by hand, with an `agentq note` per commit.
+What was missing on the agentq side is twofold:
+
+- **The record.** A deferral printed in a hook's output is gone when the terminal is. The one-off HUSKY=0 commits were
+  documented by hand, with an `agentq note` per commit.
+- **The land slot's own install.** `agentq land` runs `pnpm install` in the land slot when a topic changes the
+  lockfile. A restricted process cannot start pnpm, so EB3's land exited 10 in 1 s on 2026-12-25. The one-off
+  AGENTQ_NO_LAND_INSTALL=1 that let it through then left the land slot's node_modules behind main with nothing to
+  notice.
 
 ## Decision
 
@@ -47,6 +53,39 @@ commits were documented by hand, with an `agentq note` per commit.
   the land: the gate runs on the exact tree (ADR 0023), and gate:land runs every deferrable step. A commit that never
   lands needs no such guarantee.
 
+### 2. The land slot installs on a stamp; an env-blocked install defers to a gate that installs (F3)
+
+- **The lag.** `Restore-LandDeps` installed the merged lockfile in the land slot only when the TOPIC's diff touched a
+  lockfile. So any install that did not happen - AGENTQ_NO_LAND_INSTALL=1 (EB3's one-off on 2026-12-25), a failed
+  install, a hand edit - left the land slot's node_modules behind main until the next lockfile-changing land. Measured
+  that day: apps/hub -> @codai/providers.
+- **The stamp.** Every successful install writes `git rev-parse --git-path agentq-deps.json` in the land slot:
+  `{lockfiles: {path: blob}, at, session, cmd}`. The install runs when:
+  - the topic changed a lockfile (as before);
+  - the stamp names other blobs than HEAD's lockfiles - the lag, whatever caused it;
+  - or there is no stamp yet, but only for a repo that declares landInstallInGate. Any other repo keeps the old
+    trigger until its first successful install writes a stamp. So the change never adds an install that a
+    restricted process could fail on.
+  - AGENTQ_NO_LAND_INSTALL=1 is still honoured. It is journalled (`land-install-skipped`) and leaves the stamp stale,
+    so the next land resyncs.
+- **Under os error 448.** pnpm's own bootstrap cannot start in a restricted process (EB3's land exited 10 in 1 s).
+  - **Declared repo** (new config `landInstallInGate.<repo>`, a JSON true; codai is true because its cloud gate
+    installs the exact lockfile in the workspace it gates). The failure carries the 448 signature, so:
+    - the install is skipped, journalled `land-install-envblocked {exit, lockfiles, tail}`, with one loud line;
+    - the stamp is NOT advanced;
+    - the land goes on with `$script:LandDepsStale` set. From then on a gate PASS counts only from a cloud run that
+      attested the exact tree (ADR 0023's `how = attest`). A green-ledger entry not verified that way no longer skips
+      the gate (`land-gate-green-stale-deps`).
+    - A gate that ran in this process judged stale deps, so pass or fail it proves nothing. Exit 10,
+      `land-deps-stale-local-gate`, decided BEFORE the red/infra read, so no topic is quarantined for the
+      environment.
+    - A declared repo with no land gate also exits 10: nothing would install the exact lockfile.
+  - **Undeclared repo, or any failure without the 448 signature:** exit 10, as before.
+- **The resync.** The first land from an unrestricted process (the owner's terminal, any unrestricted agent) finds the
+  stale stamp and installs. The coordinator's decision (F3.3): there is NO scheduled task. A task running as the owner
+  would execute outside the app's RedirectionGuard on the agents' behalf. In restricted lands nothing local reads
+  node_modules: every such step is 448-blocked and covered by the exact-tree verdict.
+
 ## Alternatives considered
 
 - **Filter the deferral lines by timestamp.** Rejected: hook and agentq clocks are the same machine's, but a commit
@@ -55,6 +94,12 @@ commits were documented by hand, with an `agentq note` per commit.
 - **Let the hook call agentq itself.** Rejected: the hook does not know the sha (the commit does not exist yet), and
   the repo must not depend on agentq being installed (CI and the cloud pool run the same hooks).
 - **Keep HUSKY=0 with a note.** Rejected by the coordinator: it skips the steps that could run.
+- **Install on no stamp for every repo.** Rejected: the first land of an undeclared repo would try an install the
+  old code never tried, and a restricted process would fail it with exit 10 - a new failure, introduced by a
+  hot-swapped install while 10+ sessions land.
+- **Skip every env-blocked install.** Rejected: a repo whose gate runs locally would then gate on stale deps. Only a
+  repo that declares its gate installs may skip, and only behind a cloud attest.
+- **A scheduled owner task to resync the land slot.** Rejected by the coordinator (F3.3, above).
 
 ## Consequences
 
@@ -64,6 +109,12 @@ commits were documented by hand, with an `agentq note` per commit.
   is reset only when the slot is recreated. At a few lines per commit that is acceptable; rotation can come later
   without changing the contract (a shrunk file is read whole).
 - Nothing changes for a commit whose hook defers nothing: no file read beyond one `stat`, and no event.
+- The land slot's deps follow main's lockfile, not only lockfile-changing topics. The first unrestricted land after a
+  lag pays one install (`--frozen-lockfile --prefer-offline`).
+- In a declared repo, a restricted land never fails on its own install any more, and can never push on a local verdict
+  about stale deps. Before the first unrestricted install writes a stamp, every restricted codai land attempts the
+  install once (about 1 s to the 448) and journals `land-install-envblocked`. That is the visible signal that the
+  land slot lags.
 
 ## Tests
 
@@ -75,3 +126,13 @@ commits were documented by hand, with an `agentq note` per commit.
   - D4: a refused commit journals nothing, and the next commit does not inherit its line;
   - D5: two steps -> one event naming both, in order.
 - Red first: on the engine before this change, D1 (event, printed line) and D5 fail - 3 checks.
+- `land install` (ps/tests/test-land-install.ps1), real lands with a fake `pnpm` on PATH that can fail plainly or
+  with pnpm's 448 bootstrap error, and the fake gate's cloud-attest mode:
+  - 4: the opt-out leaves the stamp stale;
+  - 5: a stale stamp installs although the topic changed no lockfile, and the stamp then names main's lockfile;
+  - 6: a fresh stamp means no install;
+  - 7: 448 + declared + a cloud-attested gate -> lands, journalled, stamp not advanced;
+  - 8: 448 + declared + a local gate -> exit 10, nothing pushed, nothing quarantined;
+  - 9: 448 + undeclared -> exit 10;
+  - 10: a non-448 failure in a declared repo -> exit 10.
+- Red first: on the engine before this change, 10 of the F3 checks fail; cases 1-4 of the suite (CS-56) still pass.
