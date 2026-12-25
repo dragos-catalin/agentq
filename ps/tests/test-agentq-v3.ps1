@@ -26,7 +26,9 @@ $J = Join-Path $env:AGENTQ_HOME 'journal.jsonl'
 function Journal { @(Get-Content $J -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
 $mq = Join-Path $env:AGENTQ_HOME 'queues\build_machine'
 function Start-Run([string]$dir, [string]$purpose, [string]$lane, [string]$body, [int]$prio = 0) {
-  $a = @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', $purpose, '-Lane', $lane, '-Priority', "$prio", '-MinFreeGB', '0', '-TimeoutMin', '3', '--', 'pwsh', '-NoProfile', '-Command', $body)
+  # -TimeoutMin is the QUEUE wait (Wait-All), a tolerance: it must outlast the 180 s precondition waits below, or a
+  # correct waiter gives up while the fixture is still waiting for its sibling to queue.
+  $a = @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', $purpose, '-Lane', $lane, '-Priority', "$prio", '-MinFreeGB', '0', '-TimeoutMin', '8', '--', 'pwsh', '-NoProfile', '-Command', $body)
   Start-Process pwsh -ArgumentList $a -WorkingDirectory $dir -PassThru -WindowStyle Hidden
 }
 # The default poll budget is 90 s, not 30 s (2026-12-02): every condition here waits for a CHILD `agentq run`
@@ -54,11 +56,17 @@ $order = Join-Path $tmp 'order.log'
 # (measured 2026-11-29: suite red inside the land gate with fail=1 while it passed standalone).
 $release = Join-Path $tmp 'release'
 $h = Start-Run $repo 'holder' 'gate' "while (-not (Test-Path '$release')) { Start-Sleep -Milliseconds 250 }"
-Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -ge 1 } 60 | Out-Null
+$okHold = Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -ge 1 } 180
 $b = Start-Run $repo2 'batchy' 'batch' "Add-Content '$order' batch"
-Wait-ForWaiting 'batchy' 60 | Out-Null
+$okB = Wait-ForWaiting 'batchy' 180
 $g = Start-Run $repo2 'urgent' 'heavy' "Add-Content '$order' heavy" 40
-Wait-ForWaiting 'urgent' 60 | Out-Null
+$okG = Wait-ForWaiting 'urgent' 180
+# The order verdict below means something only if BOTH waiters were waiting when the holder let go. The three waits
+# used to be `| Out-Null`, so a waiter that had not queued yet - a pwsh start on this box takes 10-40 s at times - let
+# the release go ahead, the batch waiter took the machine alone and the heavy one then ran BESIDE it (DC-011 soft slot):
+# 'batch,heavy', undiagnosable (2026-12-25 full run, serial phase, both processes exit 0). The precondition is now its
+# own check, and its wait is a tolerance (Wait-For), never a verdict.
+Check 'priority fixture: the holder holds and both waiters are queued before the release' ($okHold -and $okB -and $okG) "holder=$okHold batchy=$okB urgent=$okG"
 New-Item -ItemType File -Path $release -Force | Out-Null
 $h, $b, $g | ForEach-Object { $_.WaitForExit(90000) | Out-Null }
 $o = @(Get-Content $order -ErrorAction SilentlyContinue)
