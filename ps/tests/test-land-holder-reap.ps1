@@ -249,6 +249,33 @@ try {
     Stop-HeartbeatJob $jobT1 $stopT1
     Check 'T1 the teardown leaves the beat COMPLETED (it ended by itself), never Stopped' ("$($jobT1.State)" -eq 'Completed') "state=$($jobT1.State)"
   }
+
+  # ---- T2: the same for `agentq run`'s heartbeat (agentq.ps1) - every gate and build holds one --------------------
+  # It slept in a loop and ran inner pipelines (Get-Process for the idle watchdog), and its teardown was a raw Stop-Job:
+  # the same #28299 crash after the command's work, on the most used verb. The beat - found by its parameters, so the
+  # check runs whatever shape the engine gives it - must end by itself on its stop event, and the teardown must leave it
+  # COMPLETED.
+  $aqsrc = Get-Content -LiteralPath $Aq -Raw
+  $tokR = $null; $errR = $null
+  $astR = [System.Management.Automation.Language.Parser]::ParseInput($aqsrc, [ref]$tokR, [ref]$errR)
+  $beatR = $astR.Find({ param($n) $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and $n.ScriptBlock.ParamBlock -and (@($n.ScriptBlock.ParamBlock.Parameters | ForEach-Object { "$($_.Name)" }) -join ',') -like '$files,$mfile,$rootPid,*' }, $true)
+  Check 'T2 agentq run has its heartbeat beat' ([bool]$beatR) ''
+  $rawRun = @([regex]::Matches($aqsrc, 'Stop-Job \$hb\b') | ForEach-Object { $_.Value })
+  Check 'T2 no run heartbeat is torn down with a raw Stop-Job' ($rawRun.Count -eq 0) ($rawRun -join ', ')
+  if ($beatR -and $stopDef) {
+    if (-not (Get-Command Stop-HeartbeatJob -ErrorAction SilentlyContinue)) { Invoke-Expression $stopDef }
+    $runBeat = [scriptblock]::Create($beatR.ScriptBlock.Extent.Text.Trim().Substring(1).TrimEnd().TrimEnd('}'))
+    $hbR = Join-Path $tmp 't2-run.hb'
+    [IO.File]::WriteAllText($hbR, ''); [IO.File]::SetLastWriteTimeUtc($hbR, [DateTime]::UtcNow.AddMinutes(-5))
+    $stopR = [Threading.ManualResetEventSlim]::new($false)
+    $jobR = Start-ThreadJob -ArgumentList @($hbR), $null, $PID, 0, 0.0, (Join-Path $tmp 't2-journal.jsonl'), 't2', $stopR -ScriptBlock $runBeat
+    $beatOk = $false; $swR = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $beatOk -and "$($jobR.State)" -in 'NotStarted', 'Running' -and $swR.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 250; $beatOk = [IO.File]::GetLastWriteTimeUtc($hbR) -gt [DateTime]::UtcNow.AddMinutes(-1) }
+    Check 'T2 the run heartbeat beats' $beatOk "job state=$($jobR.State)"
+    $swR.Restart()
+    Stop-HeartbeatJob $jobR $stopR
+    Check 'T2 the teardown leaves the run beat COMPLETED (it ended by itself on its stop event), never Stopped' ("$($jobR.State)" -eq 'Completed') "state=$($jobR.State) after $([int]$swR.Elapsed.TotalSeconds)s"
+  }
 } finally {
   foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_HOLD', 'AGENTQ_LAND_NO_PREGATE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
