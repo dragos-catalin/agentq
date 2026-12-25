@@ -288,6 +288,9 @@ $suites = [ordered]@{
   # that never judged the tree used to quarantine the branch for six hours; 1007 of 1062 `cloud-fail` rows
   # carried no reason. Both classifications are pure, so this suite drives the real text.
   'land failure kind' = @('-File', (Join-Path $PSScriptRoot 'test-land-failure-kind.ps1'))
+  # 2026-12-25 (P1, ADR 0023): a gate verdict is credited only to the tree its evidence attests (cloud attest +
+  # slot integrity), the landExactTree path rule, the HUSKY=0 scrub, and GetNewClosure gates under `& agentq.ps1`.
+  'land gate attest' = @('-File', (Join-Path $PSScriptRoot 'test-land-gate-attest.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-23: the waiter reaps a wedged land holder whose gate is green (land-autoreap) and puts its own
   # ticket back at the HEAD of the queue when its window expires instead of leaving (land-requeue).
   'land reap'      = @('-File', (Join-Path $PSScriptRoot 'test-land-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))

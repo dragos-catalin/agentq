@@ -6,6 +6,38 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A gate verdict is credited only to the tree its evidence attests (2026-12-25, P1, coordinator ba444d3f,
+  ADR 0023).** The codai pre-gate of `retention-budget-sweeps` credited tree 23f233c2 while its cloud run attested
+  main's 31dec912. The lander had checked out a new branch at origin/main in its own slot 7 s after the pre-gate
+  detached it. The false credit skipped the in-queue gate and every pre-push gate. Only the 448-restricted push's
+  exact-tree verdict lookup stopped it.
+  - A pre-gate PASS or FAIL counts for tree X only when the evidence names X:
+    - every cloud job of the gate attested X (the first `[devcloud] attest … tree` after each
+      `[agentq-cloud] queued <id>` in the gate's own log);
+    - the gated slot's HEAD and HEAD reflog did not move while it ran.
+  - Otherwise `land-pregate-untrusted`: no green entry, no quarantine, and the queue's land slot gates the real
+    tree.
+  - The in-lock gate is not pushed when its run attested another tree (`land-gate-untrusted`, exit 6, nothing
+    quarantined).
+  - The gate command gets `AGENTQ_GATE_TREE` (the tree agentq means it to judge).
+  - The restore never moves a slot the lander moved (`land-pregate-slot-moved`), and the exit-64 retry runs before
+    the restore.
+  - Credits record `verified` (attest | slot-intact | land-slot). Pre-gate green entries and `land-pregate-ok`
+    lines without it are no longer trusted, so each tree the old engine pre-gated is gated once more.
+  - `agentq land` removes `HUSKY=0`, `HUSKY_SKIP_HOOKS`, `SKIP_HOOKS`, `LEFTHOOK=0` and an injected
+    `core.hooksPath` from its own environment and journals `land-env-scrubbed`. EB3's helper had leaked
+    `HUSKY=0`, and husky 9 then runs no hook.
+  - The coordinator's path rule: new config `landExactTree` (shipped `{"codai": ["docs/**", "plan/**", "*.md"]}`,
+    `*` does not cross directories, so only ROOT-level markdown). For a listed repo, a gate PASS that ran no cloud
+    job (a local run or an own-tree reuse) is credited only when every changed path matches; otherwise the
+    pre-gate re-gates and the in-lock land is not pushed (exit 6), nothing quarantined. codai's wrapper and
+    pre-push hook apply the same rule (separate codai commit, landed first).
+  - Gate closures work however agentq is invoked: a `GetNewClosure()` block could not see agentq's functions when
+    agentq ran as `& agentq.ps1` inside a session, so a queued land died with "Test-LandSlotAdmitGate is not
+    recognized" the moment it was admitted (577ce447, 16:29Z) and the wedge-reap hook failed silently. Each
+    closure now captures its function (`${function:...}`).
+  - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
+
 - **A hook's infrastructure error no longer reads as a deny (2026-12-25, coordinator ba444d3f, ADR 0020
   addendum).** The Copilot app runtime denies a tool call when a preToolUse hook ERRORS (copilot 1.0.57+), and
   exit 2 is its deny code. hookc returned 3 on its own infrastructure errors, a crashed classic guard came back
