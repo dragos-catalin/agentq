@@ -70,7 +70,9 @@ pwsh -NoProfile -File "$b\jobs.ps1" orphans [-Kill]
   single running one; with several candidates and no cwd match it prints the list and exits 2 (it never
   guesses). The notice line `[auto] bound to job <id> …` says which one it took.
 - `-JobIds a,b [-All]` is one wait for a fan-out: it returns when the FIRST of them reaches a terminal
-  state, or when every one has with `-All`; no per-job stall probe in this mode.
+  state, or when every one has with `-All`; no per-job stall probe in this mode. It takes the same bound
+  as a single wait (`-MaxSec` when given, else `-MaxMin`), and a member whose runner process is gone is
+  terminal: its final registry state, else the `EXIT=` line in its log, else `dead` (not clean).
 - **Every verdict appends a line to `<coord>/jobs/wake.jsonl`** (`wokeAfterMs` = how long after the
   job's own end the verdict landed) — `sat-report.ps1` aggregates it, so a regression cannot return
   unnoticed.
