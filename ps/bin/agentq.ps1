@@ -1430,6 +1430,17 @@ function Sort-BySession($waiting, [string[]]$sessions) {
   }
   $out
 }
+# IN-LOCK GATES FIRST (2026-12-25, coordinator ba444d3f). A land holder's own gate (`gateFor` = its land ticket; set
+# by Invoke-GateRun only for the one `agentq run` it makes INSIDE the cap-1 land lock) is the only waiter whose wait
+# blocks every land of the repo - a pre-gate holds no lock. Class `high` (ADR 0017 B4) was not enough: a pre-gate that
+# waited `starvationPromoteMin` is promoted to `high` too and then wins on age, and fair share dropped the gate outright
+# when the holder's session already held a slot. Measured 2026-12-25: an in-lock gate at wait#7 behind six pre-gates
+# while land:codai sat held, lifted only by hand (`bump`). Stable: the order WITHIN each group is kept.
+function Sort-InLockFirst($waiting) {
+  $first = @($waiting | Where-Object { "$(P $_ 'gateFor' '')" })
+  if (-not $first.Count) { return @($waiting) }
+  @($first) + @($waiting | Where-Object { -not "$(P $_ 'gateFor' '')" })
+}
 # Legacy tickets (no `v`, written by agentq <= 0.2 during an install transition) hold by position.
 function Test-Held($t, [object[]]$live, [int]$cap) {
   if (P $t 'v') { return [bool](P $t 'held' $false) }
@@ -1568,6 +1579,8 @@ function Test-Admissible($t, [scriptblock]$gate) {
   $waiting = @($live | Where-Object { ($heldIds -notcontains $_.id) -and ($_.id -eq $t.id -or (P $_ 'ready' $true)) } |
       Sort-Object @{ e = { Get-EffPrio $_ }; Descending = $true }, @{ e = { [long]$_.seq } })
   if ($t.resource -like 'land:*' -and $waiting.Count -gt 1) { $waiting = @(Sort-ByClaims $waiting) }
+  $waiting = @(Sort-InLockFirst $waiting)
+  $tInLock = [bool]"$(P $t 'gateFor' '')"
   $lane = "$(P $t 'lane' 'gate')"
   # D4 (ADR 0014): round-robin the rank order over sessions while >= 2 sessions compete, so one
   # agent's fan-out does not sit as a block in front of another session's single waiter.
@@ -1583,7 +1596,9 @@ function Test-Admissible($t, [scriptblock]$gate) {
       # A session already at its share is NOT ranked at all: the slot a holder just freed goes to the
       # other session instead of idling under a ticket that would be refused anyway. The filter is the
       # same for every caller, so two tickets never disagree about who is in front.
-      $mineShared = ([int]$bySess["$(P $t 'session' '?')"]) -ge $fs.maxPerSession
+      # An in-lock gate is exempt (Sort-InLockFirst): the share is fairness between waiters, and every land of the
+      # repo is waiting on this one.
+      $mineShared = (-not $tInLock) -and (([int]$bySess["$(P $t 'session' '?')"]) -ge $fs.maxPerSession)
       if ($mineShared) {
         $fsRefused = $true
         if ($script:FsNoted -ne $t.id) {
@@ -1592,8 +1607,8 @@ function Test-Admissible($t, [scriptblock]$gate) {
         }
         $script:PreemptNote = "fair share: my session holds $([int]$bySess["$(P $t 'session' '?')"]) of $cap (share $($fs.maxPerSession))"
       }
-      $waiting = @($waiting | Where-Object { ([int]$bySess["$(P $_ 'session' '?')"]) -lt $fs.maxPerSession })
-      $waiting = @(Sort-BySession $waiting $sess)
+      $waiting = @($waiting | Where-Object { "$(P $_ 'gateFor' '')" -or ([int]$bySess["$(P $_ 'session' '?')"]) -lt $fs.maxPerSession })
+      $waiting = @(Sort-InLockFirst (Sort-BySession $waiting $sess))
     }
   }
   $rank = [array]::IndexOf(@($waiting | ForEach-Object id), $t.id)
@@ -1726,6 +1741,10 @@ function New-Ticket([string]$res, [string]$purpose, [string]$cmd, [string]$repoT
       v = 3; lane = (Resolve-Lane $res $script:Lane); prio = [math]::Max(-50, [math]::Min(50, $script:Priority)); bump = 0
       held = $false; ready = $true
     }
+    # A land holder's in-lock gate is published WITH its link (2026-12-25): the class wrapper in agentq-v2.ps1 adds its
+    # fields only after a git call (Get-TicketBranch), seconds on a loaded box, and Sort-InLockFirst pins a waiter by
+    # `gateFor` - without it from the first read, the gate ranked as an ordinary pre-gate for that whole window.
+    if ($env:AGENTQ_GATE_FOR) { $t.gateFor = "$env:AGENTQ_GATE_FOR" }
     $file = Join-Path $dir ('{0:D8}-{1}.json' -f $seq, $id)
     # Atomic publish: a reader must never see a half-written ticket (it would parse-fail,
     # be skipped, and the next waiter would think it is first — observed as an overlap).
@@ -2949,7 +2968,7 @@ function Show-Status {
     if ($res -like 'land:*') { $landEta[$res] = $hs }
     $live = @(Get-Live $res)
     $cap = Get-Capacity $res
-    $wq = @($live | Where-Object { -not (Test-Held $_ $live $cap) } | Sort-Object @{ e = { Get-EffPrio $_ }; Descending = $true }, @{ e = { [long]$_.seq } })
+    $wq = @(Sort-InLockFirst @($live | Where-Object { -not (Test-Held $_ $live $cap) } | Sort-Object @{ e = { Get-EffPrio $_ }; Descending = $true }, @{ e = { [long]$_.seq } }))
     foreach ($t in $live) {
       $isHeld = Test-Held $t $live $cap
       $role = if ($isHeld) { if (P $t 'yielded' $false) { 'HOLD(idle)' } else { 'HOLD' } } else { "wait#$([array]::IndexOf(@($wq | ForEach-Object id), $t.id) + 1)$(if (-not (P $t 'ready' $true)) { '~' })" }
