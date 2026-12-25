@@ -26,6 +26,7 @@ $script:SlotWorkCache = $null
 $script:GateExit = $null
 $script:GateFailedMembers = @()
 $script:GateLog = $null
+$script:GateAttest = @()
 $script:PregateResult = $null
 # B4 (2026-12-24, ADR 0017): the land ticket this process holds (Invoke-GateRun links its gate's own tickets
 # to it, so the stall reaper can see a holder whose gate is queued or running), the New-Lease abort hook (a
@@ -3669,9 +3670,12 @@ function Get-PregateTree([string]$repoName, [string]$branch) {
       if ($ln.IndexOf($needle, [StringComparison]::Ordinal) -lt 0) { continue }
       # the journal carries the repo on the same line; a same-named BRANCH in another repo must not match
       if ($ln.IndexOf('"repo":"' + $repoName + '"', [StringComparison]::Ordinal) -lt 0) { continue }
+      # P1 (ADR 0023): only a pre-gate whose evidence was checked against its tree (`verified`) may narrow the
+      # in-queue gate. An older line may name a tree its gate never judged; narrowing against it skips suites.
+      if ($ln.IndexOf('"verified"', [StringComparison]::Ordinal) -lt 0) { continue }
       try { $j = $ln | ConvertFrom-Json -AsHashtable } catch { continue }
       $t = "$(P $j 'tree' '')"
-      if ($t) { $tree = $t }
+      if ($t -and "$(P $j 'verified' '')") { $tree = $t }
     }
   } catch { return '' }
   $tree
@@ -3688,10 +3692,14 @@ function Test-GreenTree([string]$repoName, [string]$tree, [string]$gate) {
     $c = Get-Config
     $ttl = if ($c.ContainsKey('greenTtlHours')) { [double]$c['greenTtlHours'] } else { 168.0 }
     if (((Now) - (ParseUtc $e['at'])).TotalHours -gt $ttl) { return $null }
+    # P1 (ADR 0023): a PRE-GATE entry counts only when its gate's evidence was checked against this tree. Entries
+    # written before that check existed may name a tree no gate judged (2026-12-25: 23f233c2 was credited while
+    # the cloud run attested main's 31dec912), so they no longer skip anything; the land gates once more.
+    if ("$($e['where'])" -eq 'pre-gate' -and -not "$($e['verified'])") { return $null }
     $e
   } catch { $null }
 }
-function Set-GreenTree([string]$repoName, [string]$tree, [string]$gate, [int]$sec, [string]$where) {
+function Set-GreenTree([string]$repoName, [string]$tree, [string]$gate, [int]$sec, [string]$where, [string]$verified = '') {
   if (-not $tree -or -not $gate -or $env:AGENTQ_NO_GREEN -eq '1') { return }
   try {
     With-Mutex "green-$repoName" {
@@ -3699,7 +3707,9 @@ function Set-GreenTree([string]$repoName, [string]$tree, [string]$gate, [int]$se
       $j = @{}
       if ([IO.File]::Exists($f)) { try { $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json -AsHashtable -DateKind String } catch { $j = @{} } }
       if (-not $j) { $j = @{} }
-      $j[(Get-GateKey $tree $gate)] = [ordered]@{ at = (Iso (Now)); sec = $sec; where = $where; by = $Session; gate = "$gate" }
+      $e = [ordered]@{ at = (Iso (Now)); sec = $sec; where = $where; by = $Session; gate = "$gate" }
+      if ($verified) { $e.verified = $verified }
+      $j[(Get-GateKey $tree $gate)] = $e
       # keep the 300 newest (ISO strings sort by time)
       if ($j.Count -gt 300) { foreach ($old in @($j.Keys | Sort-Object { "$($j[$_]['at'])" } | Select-Object -First ($j.Count - 300))) { $j.Remove($old) } }
       Write-JsonAtomic $f $j
@@ -4076,10 +4086,83 @@ function Get-LandPregateOn([string]$repoName) {
   if ($v -is [Collections.IDictionary]) { if ($v.Contains($repoName)) { return [bool]$v[$repoName] }; return $true }
   [bool]$v
 }
+# ---- P1 (2026-12-25, coordinator ba444d3f; ADR 0023): a gate verdict is credited only to the tree its evidence names --
+# 15:34Z the codai pre-gate detached the LANDER'S OWN slot onto its merge commit (tree 23f233c2); 7 s later the lander
+# itself checked out a new branch at origin/main in that slot, the cloud gate ran there and ATTESTED main's tree 31dec912,
+# and agentq credited 23f233c2 on the exit code alone: land-pregate-ok, the green ledger, land-gate-skipped-green and
+# AGENTQ_LAND_GREEN_TREE - on which .husky/pre-push skips every gate it would have run. Only the 448-restricted push's
+# own exact-tree lookup stopped it. Two pieces of evidence decide now, and either one failing voids the verdict:
+#  * the cloud jobs the gate ran: for each `[agentq-cloud] queued <id>` (agentq-cloud.ps1) the FIRST
+#    `[devcloud] attest sha S delta D tree T` after it (runner-agent.mjs prints it right after the checkout, before the
+#    command's own output, so an attest-shaped line a test echoes later cannot stand in for it) must name the tree;
+#  * the slot itself: its HEAD (commit, and the length of its HEAD reflog - a checkout that comes back still appends)
+#    must be the gated tree's commit when the gate starts and must not have moved when it ends.
+function Get-GateAttest([string[]]$Lines) {
+  $jobs = New-Object System.Collections.Generic.List[object]
+  $cur = $null
+  foreach ($raw in @($Lines)) {
+    $ln = "$raw".TrimEnd()
+    if ($ln -match '^\[agentq-cloud\] queued (\S+)') { $cur = [pscustomobject]@{ id = $Matches[1]; sha = ''; delta = ''; tree = '' }; $jobs.Add($cur); continue }
+    if ($cur -and -not $cur.tree -and $ln -match '^\[devcloud\] attest sha ([0-9a-f]{40,64}) delta ([0-9a-f]+) tree ([0-9a-f]{40,64})\b') { $cur.sha = $Matches[1]; $cur.delta = $Matches[2]; $cur.tree = $Matches[3] }
+  }
+  $jobs.ToArray()
+}
+function Get-SlotHeadMark([string]$path) {
+  $gd = "$(& git -C $path rev-parse --absolute-git-dir 2>$null)".Trim()
+  $rl = if ($gd) { Join-Path $gd 'logs\HEAD' } else { '' }
+  [pscustomobject]@{
+    head = "$(& git -C $path rev-parse -q --verify HEAD 2>$null)".Trim()
+    tree = "$(& git -C $path rev-parse -q --verify 'HEAD^{tree}' 2>$null)".Trim()
+    log  = $(if ($rl -and [IO.File]::Exists($rl)) { ([IO.FileInfo]$rl).Length } else { -1 })
+  }
+}
+# Is a gate's outcome evidence about $Tree? -Pre/-Post are Get-SlotHeadMark of the gated slot before/after the gate;
+# -NoSlot skips that half (the land slot, which agentq alone writes). -ExactPaths are the land's paths that need an
+# exact-tree verdict (Get-LandExactPaths): with any of them, a gate that ran NO cloud job is not credited.
+# Returns @{ ok; how; why; attested; jobs; moved }.
+function Test-GateEvidence([string]$Tree, [object[]]$Jobs, $Pre, $Post, [switch]$NoSlot, [string[]]$ExactPaths = @()) {
+  $js = @($Jobs | Where-Object { $_ })
+  $att = @($js | ForEach-Object { "$($_.tree)" } | Where-Object { $_ } | Select-Object -Unique)
+  $ids = @($js | ForEach-Object { "$($_.id)" })
+  $r = @{ ok = $false; how = ''; why = ''; attested = $att; jobs = $ids; moved = $false }
+  if (-not $NoSlot) {
+    if (-not $Pre -or -not $Post -or -not $Pre.head -or -not $Post.head) { $r.why = 'the gated slot''s HEAD could not be read'; $r.moved = $true; return $r }
+    if ($Pre.tree -ne $Tree) { $r.why = "the gated slot was on tree $(Short $Pre.tree 12), not $(Short $Tree 12), when the gate started"; $r.moved = $true; return $r }
+    if ($Post.head -ne $Pre.head) { $r.why = "the gated slot moved while the gate ran ($(Short $Pre.head 12) -> $(Short $Post.head 12)): something checked out or committed in it"; $r.moved = $true; return $r }
+    if ($Pre.log -ge 0 -and $Post.log -ne $Pre.log) { $r.why = 'the gated slot moved while the gate ran and came back (its HEAD reflog grew)'; $r.moved = $true; return $r }
+  }
+  $un = @($js | Where-Object { -not "$($_.tree)" })
+  if ($un.Count) { $r.why = "cloud job(s) $(@($un | ForEach-Object { $_.id }) -join ', ') left no attest line, so nothing binds the run to a tree"; return $r }
+  $other = @($att | Where-Object { $_ -ne $Tree })
+  if ($other.Count) { $r.why = "the cloud run attested tree $(Short $other[0] 12), not $(Short $Tree 12)"; return $r }
+  $exact = @($ExactPaths | Where-Object { $_ })
+  if (-not $att.Count -and $exact.Count) { $r.why = "no cloud run attested this tree (a local run or an own-tree reuse), and the land touches $($exact[0])$(if ($exact.Count -gt 1) { " and $($exact.Count - 1) more path(s)" }) outside the paths an own-tree verdict may credit (landExactTree): an exact-tree verdict is required"; return $r }
+  $r.ok = $true
+  $r.how = $(if ($att.Count) { 'attest' } elseif ($NoSlot) { 'land-slot' } else { 'slot-intact' })
+  $r
+}
+# The coordinator's path rule (2026-12-25): for a repo in config `landExactTree` ({ "<repo>": [globs] }), only a land
+# whose every changed path matches one of the globs may be credited without a cloud attest of its exact tree. Globs:
+# `**` crosses directories, `*` does not - so "*.md" is a ROOT-level markdown file only (a .md under apps/, packages/,
+# .github/ or scripts/ can be bundled or read by a gate). Returns the land's paths that are NOT exempt; @() when the
+# repo is not configured or every path is exempt. A diff that cannot be listed is one non-exempt "path" (fail closed).
+function Get-LandExactPaths([string]$repoName, [string]$dir, [string]$from, [string]$to) {
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landExactTree')) { $c['landExactTree'] } else { $null }
+  if (-not ($m -is [Collections.IDictionary]) -or -not $m.Contains($repoName)) { return @() }
+  $rxs = @(@($m[$repoName]) | Where-Object { "$_".Trim() } | ForEach-Object { '^' + (([regex]::Escape("$_".Trim()) -replace '\\\*\\\*', '.*' -replace '\\\*', '[^/]*')) + '$' })
+  $paths = @(& git -C $dir diff --name-only --no-renames $from $to 2>$null | Where-Object { $_ })
+  if ($LASTEXITCODE) { return @("(the diff $(Short $from 12)..$(Short $to 12) could not be listed)") }
+  @($paths | Where-Object { $p = "$_"; -not @($rxs | Where-Object { $p -match $_ }).Count })
+}
 # Runs the land gate through run-build in $dir. Sets $script:GateExit / $script:GateSec; output flows on.
-function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
+# P1 (2026-12-25, ADR 0023): -ExpectTree is the tree agentq means this gate to judge. It is handed to the gate command
+# as AGENTQ_GATE_TREE (a wrapper can refuse to judge any other HEAD), and $script:GateAttest lists the trees this run's
+# cloud jobs attested in the gate's own log (Get-GateAttest) - the evidence a PASS is credited on.
+function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName, [string]$ExpectTree = '') {
   $rb = if ($env:AGENTQ_RUN_BUILD) { $env:AGENTQ_RUN_BUILD } else { Join-Path $env:USERPROFILE '.copilot\hooks\run-build.ps1' }
   $sw = [Diagnostics.Stopwatch]::StartNew()
+  $gateStartUtc = [DateTime]::UtcNow
   # Placement of the gate WRAPPER (see Get-GateRunWhere for why `auto` was reverted). A gate whose work
   # runs on the pool still waits for a local gate slot, because the wrapper itself - the process that
   # submits to the pool - is Windows-only: that is the price of not shipping it to Linux, where it died
@@ -4141,6 +4224,8 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
     $dm = [double](P (Get-Config) 'gateDeclareMin' 45)
     Write-Journal @{ event = 'land-gate-progress'; resource = "land:$repoName"; until = (Iso ((Now).AddMinutes($dm))); declareMin = $dm; gate = "$Gate"; holderPid = $PID; ticket = "$(if ($inLock) { $script:LandTicketId })"; repo = $repoName }
   }
+  $prevGateTree = $env:AGENTQ_GATE_TREE
+  if ($ExpectTree) { $env:AGENTQ_GATE_TREE = $ExpectTree } else { Remove-Item Env:\AGENTQ_GATE_TREE -ErrorAction SilentlyContinue }
   try {
     if ($viaVerify) {
       # `-Purpose` goes to BOTH: agentq uses it for the queue ticket, run-build for the log file name
@@ -4156,9 +4241,21 @@ function Invoke-GateRun([string]$dir, [string]$purpose, [string]$repoName) {
     if ($prevNoFairshare) { $env:AGENTQ_NO_FAIRSHARE = $prevNoFairshare } else { Remove-Item Env:\AGENTQ_NO_FAIRSHARE -ErrorAction SilentlyContinue }
     if ($prevGateFor) { $env:AGENTQ_GATE_FOR = $prevGateFor } else { Remove-Item Env:\AGENTQ_GATE_FOR -ErrorAction SilentlyContinue }
     if ($prevGateClass) { $env:AGENTQ_GATE_CLASS = $prevGateClass } else { Remove-Item Env:\AGENTQ_GATE_CLASS -ErrorAction SilentlyContinue }
+    if ($prevGateTree) { $env:AGENTQ_GATE_TREE = $prevGateTree } else { Remove-Item Env:\AGENTQ_GATE_TREE -ErrorAction SilentlyContinue }
   }
   $script:GateExit = [int]$LASTEXITCODE
   $script:GateSec = [int][math]::Round($sw.Elapsed.TotalSeconds)
+  # The cloud evidence of THIS run (P1): the log(s) run-build wrote for this gate command since it started.
+  $script:GateAttest = @()
+  try {
+    $ld = Join-Path $dir '.copilot-tmp\build-logs'
+    $mine = @(Get-ChildItem -LiteralPath $ld -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.CreationTimeUtc -ge $gateStartUtc.AddSeconds(-2) } | Sort-Object CreationTimeUtc)
+    foreach ($lf in $mine) {
+      $lines = @([IO.File]::ReadAllLines($lf.FullName))
+      if (-not $lines.Count -or "$($lines[0])".TrimEnd() -ne "=== $Gate") { continue }
+      $script:GateAttest += @(@(Get-GateAttest $lines) | ForEach-Object { $_ | Add-Member -NotePropertyName log -NotePropertyValue $lf.FullName -Force -PassThru })
+    }
+  } catch {}
   # WHICH member failed (2026-11-26). The verdict used to be only the exit code, and the journal line
   # carried the COMMAND as its reason, so a red pre-gate took four slot scans and two 300 KB logs to
   # attribute (gate:tracker-k2; bench:evidence-suites + bench:tokenizer-suites). run-build writes the
@@ -4533,7 +4630,7 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
     if ($tree -eq "$(& git -C $main rev-parse "$tip^{tree}" 2>$null)".Trim()) { $script:PregateResult = 'ok'; return }   # nothing to land
     $green = Test-GreenTree $repo.Name $tree $Gate
     if ($green) {
-      Write-Journal @{ event = 'land-pregate-ok'; resource = $res; branch = $Branch; tree = $tree; durSec = 0; cached = $true; reason = "tree $(Short $tree 12) already passed this gate at $($green['at'])"; repo = $repo.Name }
+      Write-Journal @{ event = 'land-pregate-ok'; resource = $res; branch = $Branch; tree = $tree; durSec = 0; cached = $true; reason = "tree $(Short $tree 12) already passed this gate at $($green['at'])"; verified = $(if ("$($green['verified'])") { "$($green['verified'])" } else { "$($green['where'])" }); repo = $repo.Name }
       Write-Output "land: pre-gate not needed - tree $(Short $tree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
       $script:PregateResult = 'ok'; return
     }
@@ -4550,7 +4647,7 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       if ($LASTEXITCODE) { & $skip 'could not check out the rebased result in the slot'; return }
       $moved = $true
     }
-    Write-Output "land: pre-gate round $round - '$Gate' on $Branch rebased onto origin/$Onto @ $(Short $tip) (tree $tree) in $sp, before the land ticket"
+    Write-Output "land: pre-gate round $round - '$Gate' on $Branch rebased onto origin/$Onto @ $(Short $tip) (tree $tree) in $sp, before the land ticket. Leave that slot alone until the pre-gate ends: a checkout or commit in it voids the verdict"
     $script:GateExit = 1; $script:GateSec = 0
     # Ask the cloud client to ALSO write the gate's own ledger row into the tree the caller stands in
     # (2026-12-03). The land publishes exactly the tree the gate judged, so that row cannot be part of
@@ -4561,10 +4658,37 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
     if ($cwdN -and (Test-Path -LiteralPath (Join-Path $cwdN '.git') -PathType Leaf) -and (Norm-Dir $cwdN) -ne (Norm-Dir $sp)) { $also = $cwdN }
     $prevAlso = $env:AGENTQ_JOURNAL_ALSO
     if ($also) { $env:AGENTQ_JOURNAL_ALSO = $also }
-    try { Invoke-GateRun $sp "land pregate $Branch" $repo.Name }
+    $gateEv = $null
+    try {
+      $mark0 = Get-SlotHeadMark $sp
+      Invoke-GateRun $sp "land pregate $Branch" $repo.Name $tree
+      # A gate that EXPLODED in under 5 s never judged the tree: 2026-11-26 four DIFFERENT topics were
+      # quarantined in one morning by `exit 64` in 0.1 s (a PowerShell wrapper handed to a Linux pool).
+      # The exit code describes the RUNNER, not the content, so it must not quarantine the topic nor fail
+      # the land: retry ONCE, forced local, and judge only the second verdict. Pre-setting AGENTQ_WHERE is
+      # what forces it - Invoke-GateRun only fills that variable when the caller left it empty.
+      # P1 (2026-12-25): the retry runs HERE, before the slot is put back. Run after the restore it judged the
+      # caller's own branch, and its PASS was credited to the merge tree the land pushes.
+      if ($script:GateExit -eq 64 -and $script:GateSec -le 5) {
+        Write-Journal @{ event = 'land-pregate-infra-64'; resource = $res; exit = $script:GateExit; branch = $Branch; tree = $tree; durSec = $script:GateSec; reason = "the gate died with 64 in $($script:GateSec)s (a runner/platform failure - nothing of the gate executed); retried once forced local; the topic is not quarantined on this verdict"; repo = $repo.Name }
+        [Console]::Error.WriteLine("land: the pre-gate answered 64 in $($script:GateSec)s - that is the runner, not the tree, so the topic is NOT quarantined on it. Retrying once with the wrapper forced LOCAL.")
+        $prevWhere64 = $env:AGENTQ_WHERE
+        $env:AGENTQ_WHERE = 'local'
+        try { Invoke-GateRun $sp "land pregate $Branch (retry after exit 64)" $repo.Name $tree }
+        finally { if ($prevWhere64) { $env:AGENTQ_WHERE = $prevWhere64 } else { Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue } }
+      }
+      $gateEv = Test-GateEvidence -Tree $tree -Jobs $script:GateAttest -Pre $mark0 -Post (Get-SlotHeadMark $sp) -ExactPaths (Get-LandExactPaths $repo.Name $main $tip $tree)
+    }
     finally {
       if ($also) { if ($prevAlso) { $env:AGENTQ_JOURNAL_ALSO = $prevAlso } else { Remove-Item Env:AGENTQ_JOURNAL_ALSO -ErrorAction SilentlyContinue } }
-      if ($moved) {
+      $nowHead = if ($moved) { "$(& git -C $sp rev-parse HEAD 2>$null)".Trim() } else { '' }
+      if ($moved -and $nowHead -ne $m) {
+        # P1: the slot is not on the pre-gate commit any more - its lander checked out or committed in it while the
+        # gate ran. Putting it back would move it again under whoever moved it (15:36:52Z codai/task-5 was switched
+        # back to waitlist-leave-link under b0b362b5), so it stays where it is; the caller's branch was never touched.
+        Write-Journal @{ event = 'land-pregate-slot-moved'; resource = $res; branch = $Branch; slot = "$(P $slot 'slot')"; head = $nowHead; expected = $m; restore = $(if ($branchNow) { $branchNow } else { $head }); reason = 'the slot was moved while its pre-gate ran; it is left where it was put, not checked out again'; repo = $repo.Name }
+        [Console]::Error.WriteLine("land: $sp was moved while its pre-gate ran (HEAD $(Short $nowHead 12), not the pre-gate commit $(Short $m 12)) - it is left where it is, and $(if ($branchNow) { "branch $branchNow" } else { "commit $(Short $head 12)" }) is untouched.")
+      } elseif ($moved) {
         if ($branchNow) { & git -C $sp checkout -q $branchNow 2>$null } else { & git -C $sp checkout -q --detach $head 2>$null }
         if ($LASTEXITCODE -or "$(& git -C $sp rev-parse HEAD 2>$null)".Trim() -ne $head) {
           # The usual cause is the gate's OWN ledger row (2026-12-03). The cloud runner appends one row to
@@ -4591,18 +4715,15 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
         }
       }
     }
-    # A gate that EXPLODED in under 5 s never judged the tree: 2026-11-26 four DIFFERENT topics were
-    # quarantined in one morning by `exit 64` in 0.1 s (a PowerShell wrapper handed to a Linux pool).
-    # The exit code describes the RUNNER, not the content, so it must not quarantine the topic nor fail
-    # the land: retry ONCE, forced local, and judge only the second verdict. Pre-setting AGENTQ_WHERE is
-    # what forces it - Invoke-GateRun only fills that variable when the caller left it empty.
-    if ($script:GateExit -eq 64 -and $script:GateSec -le 5) {
-      Write-Journal @{ event = 'land-pregate-infra-64'; resource = $res; exit = $script:GateExit; branch = $Branch; tree = $tree; durSec = $script:GateSec; reason = "the gate died with 64 in $($script:GateSec)s (a runner/platform failure - nothing of the gate executed); retried once forced local; the topic is not quarantined on this verdict"; repo = $repo.Name }
-      [Console]::Error.WriteLine("land: the pre-gate answered 64 in $($script:GateSec)s - that is the runner, not the tree, so the topic is NOT quarantined on it. Retrying once with the wrapper forced LOCAL.")
-      $prevWhere64 = $env:AGENTQ_WHERE
-      $env:AGENTQ_WHERE = 'local'
-      try { Invoke-GateRun $sp "land pregate $Branch (retry after exit 64)" $repo.Name }
-      finally { if ($prevWhere64) { $env:AGENTQ_WHERE = $prevWhere64 } else { Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue } }
+    # P1 (ADR 0023): the verdict - pass OR fail - is credited only when the evidence is about $tree. A PASS judged on
+    # another tree must not skip a single gate, and a FAILURE judged on another tree is not the topic's to be
+    # quarantined for: hand the land to the queue, where the land slot (which agentq alone writes) gates the real tree.
+    if (-not $gateEv -or -not $gateEv.ok) {
+      $whyU = if ($gateEv) { "$($gateEv.why)" } else { 'the gate''s evidence could not be read' }
+      Write-Journal @{ event = 'land-pregate-untrusted'; resource = $res; branch = $Branch; tree = $tree; exit = $script:GateExit; durSec = $script:GateSec; attested = $(if ($gateEv) { @($gateEv.attested) } else { @() }); jobs = $(if ($gateEv) { @($gateEv.jobs) } else { @() }); moved = [bool]($gateEv -and $gateEv.moved); why = $whyU; reason = $Gate; repo = $repo.Name }
+      [Console]::Error.WriteLine("land: the pre-gate's verdict (exit $($script:GateExit)) is NOT credited to tree $(Short $tree 12): $whyU. Nothing is quarantined; the gate re-runs in the queue, in the land slot, on the tree that is pushed.")
+      $script:PregateResult = 'skipped'
+      return
     }
     if ($script:GateExit) {
       # Classify BEFORE anything is written, quarantined or failed (Get-GateFailureKind): a gate that never
@@ -4641,8 +4762,8 @@ function Invoke-LandPregate($repo, [string]$main, [string]$topicRef) {
       [Console]::Error.WriteLine("land: gate failed ($($script:GateExit)) for $Branch rebased onto origin/$Onto running '$Gate', BEFORE the queue - nothing queued, nothing pushed. Fix it in the slot and land again. (AGENTQ_LAND_NO_PREGATE=1 runs the gate in the queue instead.)")
       $script:PregateResult = 'failed'; return
     }
-    Set-GreenTree $repo.Name $tree $Gate $script:GateSec 'pre-gate'
-    Write-Journal @{ event = 'land-pregate-ok'; resource = $res; branch = $Branch; tree = $tree; durSec = $script:GateSec; cached = $false; reason = $Gate; repo = $repo.Name }
+    Set-GreenTree $repo.Name $tree $Gate $script:GateSec 'pre-gate' $gateEv.how
+    Write-Journal @{ event = 'land-pregate-ok'; resource = $res; branch = $Branch; tree = $tree; durSec = $script:GateSec; cached = $false; reason = $Gate; verified = $gateEv.how; attested = @($gateEv.attested); jobs = @($gateEv.jobs); repo = $repo.Name }
     $script:PregateResult = 'ok'
     Invoke-GitNet @('-C', $main, 'fetch', '-q', 'origin', $Onto) | Out-Null
     if ("$(& git -C $main rev-parse "origin/$Onto" 2>$null)".Trim() -eq $tip) { return }
@@ -5084,10 +5205,18 @@ function Invoke-LandSet([object[]]$set) {
           }
         }
         Assert-LandTicketHeld $script:LandTicket 'the gate'
-        try { Invoke-GateRun $wt "land gate $names" $repo.Name }
+        try { Invoke-GateRun $wt "land gate $names" $repo.Name $gateTree }
         finally { if ($narrowed) { Remove-Item Env:\AGENTQ_GATE_BASE_TREE -ErrorAction SilentlyContinue } }
         $gx = $script:GateExit
         if ($script:LandAcc) { $script:LandAcc.gateRuns = [int]$script:LandAcc.gateRuns + 1; $script:LandAcc.gateSec = [int]$script:LandAcc.gateSec + [int]$script:GateSec }
+        # P1 (ADR 0023): the land slot is agentq's own, so only the cloud evidence is checked here. A run that attested
+        # another tree is a verdict about something else: not credited, not pushed, nobody quarantined.
+        $inEv = Test-GateEvidence -Tree $gateTree -Jobs $script:GateAttest -NoSlot -ExactPaths (Get-LandExactPaths $repo.Name $wt "origin/$Onto" 'HEAD')
+        if (-not $inEv.ok) {
+          Write-Journal @{ event = 'land-gate-untrusted'; resource = $res; branch = $names; tree = $gateTree; exit = $gx; attested = @($inEv.attested); jobs = @($inEv.jobs); why = "$($inEv.why)"; paths = @($picked | ForEach-Object { $_.branch }); reason = $Gate; repo = $repo.Name }
+          [Console]::Error.WriteLine("land: NOT pushed - the gate's verdict (exit $gx) is not about the tree this land pushes ($(Short $gateTree 12)): $($inEv.why). Nothing is quarantined; land again.")
+          $o.failExit = 6; return
+        }
         if ($gx) {
           # Classify the in-queue failure exactly as the pre-gate does (Get-GateFailureKind): this is the
           # SECOND place a gate verdict decides a topic's fate, so it needs the same red-vs-infra read. A
@@ -5120,7 +5249,7 @@ function Invoke-LandSet([object[]]$set) {
           [Console]::Error.WriteLine("land: gate failed ($gx) for $names - '$Gate' exited non-zero; nothing pushed")
           $o.failExit = 6; return
         }
-        Set-GreenTree $repo.Name $gateTree $Gate $script:GateSec 'land'
+        Set-GreenTree $repo.Name $gateTree $Gate $script:GateSec 'land' $inEv.how
         # EVERY gate that ran leaves a row with its DURATION (2026-12-16). Before this, only a FAILED gate
         # was journalled (`land-gate-failed`), so "how long does this repo's gate cost" had to be dug out
         # of 1 MB build logs - and the owner learned that a land took ~2 h from ANOTHER agent's report
@@ -5457,10 +5586,38 @@ function Stop-HeartbeatJob($Job, $Stop) {
   if ("$($Job.State)" -notin 'Completed', 'Failed', 'Stopped') { Stop-Job $Job -ErrorAction SilentlyContinue }
   Remove-Job $Job -Force -ErrorAction SilentlyContinue
 }
+# A land never pushes past the repo's hooks (2026-12-25, coordinator ba444d3f). EB3's wave-2 land helper leaked HUSKY=0
+# into `agentq land`; husky 9 then exits 0 before running any hook (.husky/_/h: `[ "${HUSKY-}" = "0" ] && exit 0`), so
+# the push to main skipped the very pre-push gates that check the exact tree. The switches are removed from THIS
+# process's environment before anything runs (the caller's shell keeps its own) and the removal is journalled:
+# husky's HUSKY=0 and HUSKY_SKIP_HOOKS, SKIP_HOOKS, lefthook's LEFTHOOK=0, and a core.hooksPath injected through
+# GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT/KEY_n/VALUE_n. Returns the names removed.
+function Clear-LandHookBypass([string]$repoName) {
+  $gone = @()
+  if ("$env:HUSKY" -eq '0') { Remove-Item Env:\HUSKY -ErrorAction SilentlyContinue; $gone += 'HUSKY=0' }
+  foreach ($n in 'HUSKY_SKIP_HOOKS', 'SKIP_HOOKS') { if ([Environment]::GetEnvironmentVariable($n)) { Remove-Item "Env:\$n" -ErrorAction SilentlyContinue; $gone += $n } }
+  if ("$env:LEFTHOOK" -match '^(0|false|no|off)$') { Remove-Item Env:\LEFTHOOK -ErrorAction SilentlyContinue; $gone += 'LEFTHOOK=0' }
+  if ("$env:GIT_CONFIG_PARAMETERS" -match '(?i)core\.hookspath') { Remove-Item Env:\GIT_CONFIG_PARAMETERS -ErrorAction SilentlyContinue; $gone += 'GIT_CONFIG_PARAMETERS (core.hooksPath)' }
+  $cnt = 0
+  if ([int]::TryParse("$env:GIT_CONFIG_COUNT", [ref]$cnt) -and $cnt -gt 0) {
+    $hp = @(0..($cnt - 1) | Where-Object { "$([Environment]::GetEnvironmentVariable("GIT_CONFIG_KEY_$_"))" -match '(?i)^core\.hookspath$' })
+    if ($hp.Count) {
+      foreach ($k in 0..($cnt - 1)) { Remove-Item "Env:\GIT_CONFIG_KEY_$k", "Env:\GIT_CONFIG_VALUE_$k" -ErrorAction SilentlyContinue }
+      Remove-Item Env:\GIT_CONFIG_COUNT -ErrorAction SilentlyContinue
+      $gone += 'GIT_CONFIG_COUNT/KEY/VALUE (core.hooksPath)'
+    }
+  }
+  if ($gone.Count) {
+    Write-Journal @{ event = 'land-env-scrubbed'; resource = "land:$repoName"; vars = @($gone); reason = 'a land pushes through the repo''s real hooks; these switches would have skipped them'; repo = $repoName }
+  }
+  $gone
+}
 function Invoke-Land {
   $repo = Get-RepoInfo $RepoArg
   Assert-ExpectedRepo $repo
   if (-not $repo -or -not $Branch -or -not $Onto) { throw 'agentq land -Branch <topic> -Onto <dev|main> [-Gate "<cmd>"] -Purpose "why"' }
+  $scrubbed = @(Clear-LandHookBypass $repo.Name)
+  if ($scrubbed.Count) { Write-Output "land: removed $($scrubbed -join ', ') from this land's environment - its push runs the repo's real hooks (a land never skips them)" }
   Assert-SharedCloneWriteAllowed $repo 'land'
   $why = if ($Purpose) { $Purpose } else { "land $Branch -> $Onto" }
   $main = Get-MainTop $repo
@@ -5797,10 +5954,17 @@ function Invoke-Land {
   try {
     $script:WaitAborted = $false
     $script:WaitAbort = { Test-Path -LiteralPath $myResult }.GetNewClosure()
+    # A GetNewClosure() block is bound to a dynamic module linked to the GLOBAL scope. agentq's functions live in
+    # agentq.ps1's script scope, which that module sees only when agentq runs as its own process (`pwsh -File`).
+    # Run with `& agentq.ps1` inside a session, the closure could not resolve them: 2026-12-25 16:29Z 577ce447's
+    # land died with "Test-LandSlotAdmitGate is not recognized" the moment it was admitted, and the wedge-reap
+    # hook failed silently on every poll. So each closure CAPTURES the function itself (`${function:...}`) and
+    # calls it through the variable - the function stays bound to agentq's scope, `$script:` included.
     # While land:<repo> is held this waiter polls Wait-All, which runs the per-poll hook below: it reaps a
     # WEDGED holder (gate green, no land event, heartbeat stale) so the cap-1 lock is not stuck forever
     # (2026-11-23). Cleared on BOTH the absorbed-in-a-batch return and the finally.
-    $script:WaitPoll = { Invoke-LandWedgeReap $repo }.GetNewClosure()
+    $wedgeReap = ${function:Invoke-LandWedgeReap}
+    $script:WaitPoll = { & $wedgeReap $repo }.GetNewClosure()
     # B4 ext (b): at capacity 1 the lock is not GRANTED while another live land process still holds the `land`
     # slot - the waiter keeps its place in the queue instead of holding land:<repo> while it waits for the slot.
     $slotGate = $null
@@ -5808,7 +5972,8 @@ function Invoke-Land {
       # The closure only CALLS a script function: inside a GetNewClosure() block `$script:` is the closure's own
       # module scope, so the script-scope notes must be written by a function (Test-LandSlotAdmitGate).
       $gateRepo = $repo.Name
-      $slotGate = { Test-LandSlotAdmitGate $gateRepo }.GetNewClosure()
+      $admitGate = ${function:Test-LandSlotAdmitGate}
+      $slotGate = { & $admitGate $gateRepo }.GetNewClosure()
     }
     try { Wait-Turn $t (Get-LandWaitMin) $slotGate } finally { $script:WaitPoll = $null; $script:AdmitGateWhy = $null }
     $script:WaitAbort = $null
