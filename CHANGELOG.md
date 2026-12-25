@@ -109,6 +109,17 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     - `commit fast`: "agent-1 reached its push" was a 15 s bound that agent-1's pwsh start alone outlasted, and the
       pushers had 90 s. Both now wait for the event or the process's exit; 600 s bounds only a hang.
     - `land noop guard` B: the land had landed and pushed, then died at exit (the heartbeat fix above).
+  - Release full run #8 (e037a440) ran 3932 s, still at 100 % CPU: 154/156, and every fix above held. The two reds
+    were verdicts that misread the run:
+    - `runbuild cloud aware` h3 read `WEDGED-HARD deferred` (run-build DECLINING a kill on a tree that still burned
+      CPU) as a kill, on a run that ended 0. The kill check now reads only the kill line. A hard verdict is also
+      judged by run-build's own console order: after `WEDGED cleared`, a correct run-build reaches a hard verdict only
+      after a NEW marker. A deferral or kill right after a clear is the missed reset itself, whatever the CPU. The
+      no-reset mutant now fails on exactly that line. h2's two "cannot judge" outcomes are unmet preconditions too
+      (re-run, 3 attempts).
+    - `cloud place` 6: the build:machine holder slept 20 s behind two process starts, and outlasted case 6's own 1 min
+      queue bound (rc 3). The holder now holds until the test releases it: once the machine is provably full for
+      case 5, and released only once case 6's local run is provably queued.
 
 - **A pooled run no longer idles behind each serial-only suite (2026-12-24, ADR 0019 D2).** Under `-Parallel`,
   every serial-only suite drained the whole pool where it sat in the table: up to n-1 idle workers waiting for the

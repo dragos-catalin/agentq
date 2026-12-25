@@ -239,9 +239,11 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
     [pscustomobject]@{
       Seen = ($seen -or $wedgeLine)
       ClearedAfterSeen = ($clearedAfter -or ($wedgeLine -and $clearLine))
-      # WEDGED-HARD = run-build terminated its own child tree and finished 124. Read from the LOG, not
-      # from the marker: the marker is removed by the normal post-loop cleanup, so a poll cannot see it.
-      HardSeen = ($raw -match 'WEDGED-HARD')
+      # WEDGED-HARD = run-build terminated its own child tree and finished 124: its KILL line only. Read from the LOG,
+      # not from the marker: the marker is removed by the normal post-loop cleanup, so a poll cannot see it.
+      # `WEDGED-HARD deferred` is run-build DECLINING the kill (the tree still burned CPU) and is not a kill: release
+      # full run #8 read one as a kill on an h3 run that ended 0.
+      HardSeen = ($raw -match '=== WEDGED-HARD: silent AND idle')
       ExitCode = ([regex]::Match($raw, '=== exit (\d+) after')).Groups[1].Value
       TimedOut = $timedOut
       Locked = $locked; Tail = $tail
@@ -286,8 +288,10 @@ function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [doub
   $disc = if ($discs.Count) { ($discs | Measure-Object -Maximum).Maximum / 1000.0 } else { 0.0 }
   $allow = 5.0 + 2 * $win + $disc
   $from = $s.AddSeconds($allow); $to = $e
-  if (($to - $from).TotalSeconds -lt 5) { return @{ ok = $false; why = "cannot judge: run-build's allowance ($([math]::Round($allow, 1)) s) leaves under 5 s of a $([math]::Round($burnSec, 1)) s burn" } }
-  if ($pollEnd -lt $to) { return @{ ok = $false; why = "cannot judge: the marker poll ended at $($pollEnd.ToString('o')), before the burn did ($($to.ToString('o')))" } }
+  # Both "cannot judge" outcomes are unmet preconditions (run-build's own discovery took most of the burn under load,
+  # or this test's poll ended first): not judged, re-run, and FAIL after 3 attempts like the others.
+  if (($to - $from).TotalSeconds -lt 5) { return @{ ok = $false; inconclusive = $true; why = "cannot judge: run-build's allowance ($([math]::Round($allow, 1)) s) leaves under 5 s of a $([math]::Round($burnSec, 1)) s burn" } }
+  if ($pollEnd -lt $to) { return @{ ok = $false; inconclusive = $true; why = "cannot judge: the marker poll ended at $($pollEnd.ToString('o')), before the burn did ($($to.ToString('o')))" } }
   $on = $false
   foreach ($ev in @($timeline)) { if ($ev.at -le $from) { $on = [bool]$ev.on } }
   # A marker (or a WEDGED line) at M is a verdict on run-build only if the burner itself BURNED in the seconds before M
@@ -308,7 +312,9 @@ function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [doub
   @{ ok = $true; why = "burn $([math]::Round($burnSec, 1)) s at $([math]::Round([double]$bt.cpu, 1)) s CPU, judged from +$([math]::Round($allow, 1)) s; $($lines.Count) WEDGED line(s) in the start/exit gaps" }
 }
 
-# h3's CAUSAL verdict (2026-12-25). A clean run is judged by the caller. A KILL is judged by run-build's own timestamped
+# h3's CAUSAL verdict (2026-12-25). First run-build's own console order (below): a hard verdict after a clear with no
+# new marker is a missed reset, on any run. A run with no KILL then passes (a `WEDGED-HARD deferred` line is run-build
+# declining a kill on a tree that still burned CPU, as designed). A KILL is judged by run-build's own timestamped
 # marker: a correct run-build that wrote its last `=== WEDGED` line at W had seen no output since W - 3 s and kills no
 # earlier than W + 9 s, re-reading the output first. So child output (its own clock: 'start' right before `started`,
 # r1 / r2 / tick right after each line) inside (W - 2 s, W + 8 s) with a kill anyway = run-build missed output it must
@@ -316,7 +322,18 @@ function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [doub
 # box): silent by run-build's rule, not judged. A wrapper that forgets the hard-clock reset kills at W + 9 with r1
 # printed at W + 5: FAIL.
 function Get-ResumeVerdict($r, [string]$file, [string]$raw) {
-  if (-not $r.HardSeen) { return @{ ok = $true; why = "no kill (exit $($r.ExitCode))" } }
+  # run-build's OWN account first, in its console order (no clock): output clears the marker AND its hard clock, so a
+  # hard verdict - a kill, or a deferred one - can only follow a NEW marker. A hard verdict after 'WEDGED cleared' with
+  # no marker in between is the missed reset itself, whatever the CPU and whatever the box (the no-reset mutant's
+  # signature: it prints the clear but keeps the clock; with a tree that burned >= 0.5 s it DEFERS instead of killing).
+  $last = ''
+  foreach ($ln in @($raw -split "`r?`n")) {
+    $e = if ($ln -match 'WEDGED: build output silent') { 'marker' } elseif ($ln -match 'build output resumed \(WEDGED cleared\)') { 'clear' }
+      elseif ($ln -match 'WEDGED-HARD deferred: the tree is still burning') { 'deferred' } elseif ($ln -match 'WEDGED-HARD: no output and no CPU') { 'kill' } else { '' }
+    if ($e -in 'deferred', 'kill' -and $last -eq 'clear') { return @{ ok = $false; why = "run-build reached its hard deadline ($e) after output had cleared its marker, with no new marker: the hard clock was not reset" } }
+    if ($e -in 'marker', 'clear') { $last = $e }
+  }
+  if (-not $r.HardSeen) { return @{ ok = $true; why = "no kill (exit $($r.ExitCode))$(if ($raw -match 'WEDGED-HARD deferred') { '; run-build deferred a hard verdict on a tree that still burned CPU, as designed' })" } }
   $inv = [Globalization.CultureInfo]::InvariantCulture; $rt = [Globalization.DateTimeStyles]::RoundtripKind
   $ev = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue | ForEach-Object { $p = "$_" -split ' ', 2; if ($p.Count -eq 2) { try { [pscustomobject]@{ e = $p[0]; t = [DateTime]::Parse($p[1], $inv, $rt).ToUniversalTime() } } catch { } } })
   if (-not @($ev | Where-Object { $_.e -eq 'start' }).Count) { return @{ ok = $false; inconclusive = $true; why = "killed before the child's first line (exit $($r.ExitCode)): its start outlasted the 3 s + 9 s window" } }
@@ -494,7 +511,7 @@ try {
   }
   if ($h3v['inconclusive']) { $h3v = @{ ok = $false; why = "precondition never held in 3 attempts - $($h3Notes -join '; ')" } }
   Check '4 hard wedge: a resume resets the hard clock (no kill, exit 0)' `
-    ($r.Locked -and $r.Seen -and $r.ClearedAfterSeen -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) ("$($h3v.why)`n" + $($r | Out-String))
+    ($r.Locked -and $r.Seen -and $r.ClearedAfterSeen -and $h3v.ok -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) ("$($h3v.why)`n" + $($r | Out-String))
   if ($h3Notes.Count) { Write-Host "   h3: $($h3v.why) (after $($h3Notes.Count) unjudged attempt(s))" }
   }   # end -Only h (section 4)
 } finally {
