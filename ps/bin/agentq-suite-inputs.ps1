@@ -119,6 +119,8 @@ $script:AqSuiteInputMap = [ordered]@{
     'land batch faults'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/fake-gate.ps1', 'ps/tests/test-land-batch-faults.ps1')
     # P1 (ADR 0023): the engine's credit rules, the fake gate's attest evidence, and landExactTree from the config
     'land gate attest'        = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/bin/agentq-config.json', 'ps/tests/fake-gate.ps1', 'ps/tests/test-land-gate-attest.ps1')
+    # release-slot-at-land-queue (ADR 0017 addendum): drives the engine with its own config (AGENTQ_CONFIG)
+    'land release slot'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-release-slot.ps1')
     # B1/B2 (2026-12-24, ADR 0017): lease liveness follows the holder session; a dirty broken slot is quarantined.
     'lease session liveness'  = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-lease-session-liveness.ps1')
     # P1 (2026-12-25, ADR 0017 addendum): liveness across an app restart (the app's session events, the restart
@@ -196,6 +198,8 @@ $script:AqSuiteInputMap = [ordered]@{
         'stop hook'               = @('ps/hooks/**', 'ps/tests/test-no-permission-stop.ps1')
         'hook stop'               = @('ps/hooks/**', 'ps/tests/test-hook-stop.ps1')
         'hook post'               = @('ps/hooks/**', 'ps/tests/test-hook-post.ps1')
+        # ADR 0020 addendum: compiles ps/hooks/resident/hookc4.c and runs resident-server.ps1 plus a classic guard
+        'hookc infra'             = @('ps/hooks/**', 'ps/tests/test-hookc-infra.ps1')
         'post edit verify'        = @('ps/hooks/**', 'ps/tests/test-post-edit-verify.ps1')
         'guard ask closing'       = @('ps/hooks/**', 'ps/tests/test-guard-ask-closing.ps1')
         'research latch'          = @('ps/hooks/**')
