@@ -388,6 +388,9 @@ $suites = [ordered]@{
   # 2026-12-25: a land holder's in-lock gate is admitted before every pre-gate on verify:<repo> - starvation promotion
   # and fair share both used to put it behind them (coordinator ba444d3f; land:codai held 54 min on its own gate).
   'verify in-lock first' = @('-File', (Join-Path $PSScriptRoot 'test-verify-inlock-first.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25 (ADR 0021, option (a)): cloud land gates get their own verify:<repo> pool, sized by the live devcloud
+  # fleet (-ListLive + 1); local gates keep the sticky capacity. Before: every codai land gate shared capacity 1.
+  'verify cloud pool' = @('-File', (Join-Path $PSScriptRoot 'test-verify-cloud-pool.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-26 (D5, ADR 0014): the slot-side twin of the queue's fair share - REUSE BEFORE RENTING a clean
   # same-role slot of this session, plus a per-session cap while another live session holds a slot. The
   # symptom it fixes: ONE VS Code window is ONE session, so every terminal and subagent shared one id and
