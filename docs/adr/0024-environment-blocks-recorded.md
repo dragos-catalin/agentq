@@ -102,6 +102,22 @@ What was missing on the agentq side is twofold:
 - This is the agentq twin of codai's gitleaks resolver (codai 1a0ae0bccac4, scripts/hooks/resolve-gitleaks.mjs).
   Nothing traverses the untrusted link; the mitigation stays in force.
 
+### 4. The doctor says "not judged here" instead of "broken" when it cannot read a package
+
+- `empty-package-store` tested each `node_modules\.pnpm\<entry>\node_modules\<name>\package.json` with `File.Exists`.
+  That swallows every error, so:
+  - a package behind a link this process may not traverse (448) read "missing";
+  - a store the process could not even list read as "no store", and was silently skipped.
+- Every MISS is now read once more (`Directory.GetFiles`, which throws). A 448 makes the entry NOT JUDGED, and a store
+  that cannot be listed is named too. Both go into one `warn` row with the count and the slots, plus a summary suffix,
+  and are never counted as broken. A real miss (file not found) stays a FAIL. Only misses pay the second read.
+- Measured on the live fleet the same day (54,943 entries in 41 slots): 32 findings were REAL broken entries, 1 entry
+  and 1 whole store (gta-nexus/task-2) could not be read.
+  - A real broken entry is a package directory without package.json: file not found, not 448. For example,
+    codai/task-1 bcrypt@6.0.0 holds only a nested node_modules, while codai/task-2's copy is intact.
+  - Correction for the record: after the P1 install these FAILs were reported as 448 false positives. That was wrong
+    for all but one.
+
 ## Alternatives considered
 
 - **Filter the deferral lines by timestamp.** Rejected: hook and agentq clocks are the same machine's, but a commit
@@ -155,3 +171,7 @@ What was missing on the agentq side is twofold:
 - `devbox tools` (ps/tests/test-devbox-tools.ps1): git-publish and git-wip-snapshot run in a restricted process whose
   PATH has the 448-blocked WinGet link first. 24/31 before this change (all 7 failures at the rg call), 34/34 after
   (the 31, plus 3 resolver checks: skip a copy that cannot run; nothing runs -> throws; not installed -> throws).
+- `agentq doctor` case 3b: an intact package behind a real junction, next to a really broken entry. In a restricted
+  process the junction is untraversable, so the 448 is real, not simulated. The intact package is never broken, the
+  hollow one still fails, and one warning counts the unread entry. In an unrestricted process the junction is read
+  and there is no warning. 3 checks red before this change (in this host's restricted process); 108/108 after.
