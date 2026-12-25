@@ -610,6 +610,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- **A pre-commit step deferred to the land gate is journalled with the sha it rode in (2026-12-25, F2-agentq,
+  coordinator ba444d3f, ADR 0024).** Agent processes on the fleet's Windows host cannot load prettier or start pnpm
+  (os error 448, Windows RedirectionGuard on a restricted token), so HUSKY=0 - which skips every step - became the
+  routine way to commit. Since codai 1a0ae0bccac4 the repo's pre-commit DEFERS such a step instead, but only one the
+  land gate re-runs on the exact tree (prettier, the platform gates, turbo lint/typecheck/test). It appends one JSON
+  line per deferral to `git rev-parse --git-path agentq-hook-deferrals.jsonl`.
+  - `agentq commit` notes that file's length just before `git commit`. After a successful commit it reads only the
+    lines written since and journals `commit-hook-deferred {sha, tree, steps, files, indexTrees, treeMatch}`, and
+    prints `agentq: commit <sha> - the pre-commit DEFERRED <steps> to the land gate`.
+  - A refused commit journals nothing, and its deferral line is never attributed to a later commit.
+  - The record is durable and attached to the sha. It replaces the hand-written `agentq note` of the one-off
+    HUSKY=0 commits.
+  - New suite `commit hook deferred` (D1-D5). D1 and D5 fail on the engine before this change: no event is written.
+
 - **A queued land gives back a clean task slot whose topic is on origin (2026-12-25, coordinator ba444d3f, ADR 0017
   addendum release-slot-at-land-queue).** A land queues for minutes to hours, and its source slot stayed leased for
   the whole wait. But the pre-gate runs before the ticket, and the in-lock gate and the merge run in the `land` slot.

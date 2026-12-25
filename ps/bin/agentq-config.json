@@ -213,6 +213,7 @@
       "agentq slot share",
       "land pregate stale ref",
       "land gate attest",
+      "commit hook deferred",
       "autosync wip snapshot",
       "gate input selection",
       "agentq timings",

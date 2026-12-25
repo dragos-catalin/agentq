@@ -291,6 +291,9 @@ $suites = [ordered]@{
   # 2026-12-25 (P1, ADR 0023): a gate verdict is credited only to the tree its evidence attests (cloud attest +
   # slot integrity), the landExactTree path rule, the HUSKY=0 scrub, and GetNewClosure gates under `& agentq.ps1`.
   'land gate attest' = @('-File', (Join-Path $PSScriptRoot 'test-land-gate-attest.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25 (F2-agentq, ADR 0024): a pre-commit step deferred to the land gate (os error 448) is journalled with
+  # the sha it rode in (commit-hook-deferred); a refused attempt's deferral is never attributed to a later commit.
+  'commit hook deferred' = @('-File', (Join-Path $PSScriptRoot 'test-commit-hook-deferred.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-23: the waiter reaps a wedged land holder whose gate is green (land-autoreap) and puts its own
   # ticket back at the HEAD of the queue when its window expires instead of leaving (land-requeue).
   'land reap'      = @('-File', (Join-Path $PSScriptRoot 'test-land-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
