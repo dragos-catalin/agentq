@@ -38,6 +38,23 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     closure now captures its function (`${function:...}`).
   - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
 
+- **Cloud land gates get their own `verify:<repo>` pool, sized by the live devcloud fleet (2026-12-25, ADR 0021,
+  coordinator ba444d3f option (a)).** Every codai land gate, cloud or local, shared `verify:codai` capacity 1. Cloud
+  gates ran one at a time while devcloud members idled, pre-gates queued 11-14 deep, and the fleet lived on hand bursts
+  and a sticky capacity of 4 that also let local gates run four at once.
+  - With `landGateCloud.<repo>` configured (codai: `scripts/ops/cloud-land-gate.ps1`), a land gate whose cmd names the
+    wrapper competes in a **cloud pool** of capacity max(sticky, liveCount + 1).
+  - liveCount is the wrapper's own `-ListLive -Json`, run from the shared clone. It is cached 60 s and refreshed
+    outside the scheduler mutex. A count that is stale (over 15 min), failed or unparseable falls back to the sticky
+    capacity.
+  - Every other ticket keeps the sticky capacity, so local gates stay at 1.
+  - The machine-load-hold exemption for cloud gates (2026-12-17) never matched anything. It enumerated the `landGate`
+    hashtable's own properties; it now uses the same classifier.
+  - `status` prints `== CLOUD GATES ...` and `status -Json` carries `cloudGates`. The journal gets `cloud-live` on
+    every change or failure of the count.
+  - Suite `verify cloud pool`, judged by journal replay.
+  - Rollback: delete `landGateCloud.codai` from the live config.
+
 - **A land holder's in-lock gate is admitted first on `verify:<repo>` (2026-12-25, coordinator ba444d3f).** It is the
   only waiter whose wait blocks every land of the repo, yet it ranked like any pre-gate: land:codai was held 54 min
   while its gate sat behind pre-gates of other topics, and again at ~00:56Z at wait#7 behind six. Only hand

@@ -142,6 +142,10 @@
     "agentq": "pwsh -NoProfile -File ps/devcloud/gate.ps1 -LocalOnly",
     "watch-faces": "pwsh -NoProfile -File tools/land-gate.ps1"
   },
+  "landGateCloud": {
+    "_comment": "ADR 0021 (coordinator ba444d3f, 2026-12-25, option (a)): a repo whose land gate runs on devcloud members. A land gate/pre-gate whose cmd names `wrapper` is a CLOUD gate: exempt from the machine load hold, and verify:<repo> gives it its own pool, capacity = the wrapper's `-ListLive -Json` liveCount + extra (cached cacheSec, refreshed outside the scheduler; older than maxAgeMin or failed -> the sticky capacity). Every other ticket of the queue keeps the sticky capacity. Remove the repo's entry to go back to one pool.",
+    "codai": { "wrapper": "scripts/ops/cloud-land-gate.ps1", "listLive": "-ListLive -Json", "extra": 1, "cacheSec": 60, "maxAgeMin": 15, "timeoutSec": 90 }
+  },
   "landResolverPaths": {
     "_comment": "Surfaces a repo's land resolver/finalizer REGENERATES. A merge conflict on one of these is not a conflict: the land rewrites the file anyway, so the precheck must not refuse what the resolver can fix. Plain paths are exact; `*` inside one entry is a wildcard. The built-ins (CHANGELOG.md, package.json, changes/**) are always skipped and need no entry. Declared from each resolver's own surfaces list.",
     "frontiers-index": ["research/problems.jsonl", "research/atlas.html"]
