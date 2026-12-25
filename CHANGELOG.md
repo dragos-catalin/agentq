@@ -610,6 +610,28 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Added
 
+- **A queued land gives back a clean task slot whose topic is on origin (2026-12-25, coordinator ba444d3f, ADR 0017
+  addendum release-slot-at-land-queue).** A land queues for minutes to hours, and its source slot stayed leased for
+  the whole wait. But the pre-gate runs before the ticket, and the in-lock gate and the merge run in the `land` slot.
+  - New config `landReleaseSlot` (`true` or a per-repo map). Only a JSON `true` turns it on. It ships `{"codai":
+    true}`; every other repo stays off.
+  - When it is on, `agentq land` releases the caller's own TASK lease the moment its ticket is queued, only when
+    nothing can be lost:
+    - no `-KeepSlot`;
+    - the slot is on `refs/heads/<topic>`;
+    - HEAD == origin/<topic> after a one-ref fetch;
+    - the tree is clean, untracked files included.
+    - Pinned and scratch leases are never released.
+  - The release is the normal unlease path (backup, then the record), and it prints one line: the re-lease command
+    and the stacking hint.
+  - New `land -KeepSlot` keeps the slot for an agent that keeps building a stacked branch in it after `agentq land`.
+  - Journal: `land-slot-released` {slot, branch, sha, ticket}, or `land-slot-kept` {why} when a condition fails.
+  - A write the same session then tries in the released slot is still refused by B1 (exit 3). The refusal names the
+    release and `-KeepSlot`, and `slot-write-refused` carries `afterLandRelease`/`releasedMinAgo`, so the cost can be
+    counted.
+  - New suite `land release slot` (R1-R8; in run-all, the install map and gateSuites.agentq). It fails 11 of its 22
+    checks on the previous engine (53b91b4413); a mutant without the role check fails R7 and R8.
+
 - **Cloud lane spec v2: every result is bound to the exact work, and a local FS transport runs the real
   runner without GCP (2026-12-19).** `cloud/runner-agent.mjs` now refuses a spec version it does not know
   (exit 64, a result, nothing run), attests every checkout (`sha`, `deltaDigest` = sha256 of the delta

@@ -82,6 +82,8 @@ $map = [ordered]@{
   # given the matching entry, so 'install wiring' went red with "the install map is missing
   # test-land-noop-guard.ps1" - a red gate for every land until this pair existed.
   'tests\test-land-noop-guard.ps1' = 'bin\test-land-noop-guard.ps1'
+# 2026-12-25: release-slot-at-land-queue (landReleaseSlot, -KeepSlot). Paired with the run-all.ps1 entry.
+'tests\test-land-release-slot.ps1' = 'bin\test-land-release-slot.ps1'
   # 2026-12-15: the fleet profiler and its regression suite. The profiler was written but never added to
   # this map, so nothing ever deployed it; paired with the run-all.ps1 entry in the same slice because
   # 'install wiring' pins the two (the exact defect the comment above records for the land-noop guard).
