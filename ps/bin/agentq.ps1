@@ -1499,30 +1499,151 @@ function Test-AdmissionOverride([string]$res, [string]$purpose, $load) {
   $false
 }
 function Get-LoadWaitSec { if ($script:LoadHoldSince) { [int][math]::Round(((Now) - $script:LoadHoldSince).TotalSeconds) } else { 0 } }
-# A CLOUD gate must not wait on the machine-wide load hold (2026-12-17): the hold keeps THIS box
-# responsive while heavy LOCAL runs fork ~90 processes - and a gate that SUBMITS to a cloud workspace
-# forks nothing here, it uploads and polls. Measured 2026-12-17: pre-gates sat in `waiting -
-# gate:machine [gate] machine saturated` while their real work ran on ws-codai (212 s cloud vs 2117 s
-# local), so the hold was serialising work the local machine never did. Identified by PURPOSE (only a
-# land produces `land pregate`/`land gate`) AND a cmd line naming a configured landGate wrapper, so a
-# genuinely local gate keeps its hold. The config strings are cached per process; an unmatched ticket
-# simply keeps today's behaviour.
-$script:CloudGateStrs = $null
+# ---- cloud land gates (ADR 0021, coordinator ba444d3f 2026-12-25: option (a)) ---------------------------------
+# Config `landGateCloud.<repo>` = { wrapper, listLive, extra, cacheSec, maxAgeMin, timeoutSec } names the repo's
+# CLOUD gate wrapper. A ticket is a cloud gate when its purpose is `land gate`/`land pregate` (only a land produces
+# them) AND its cmd names that wrapper: its work runs on a devcloud member, not on this machine. Two consequences:
+#   - it is exempt from the machine-wide load hold (2026-12-17: pre-gates sat `machine saturated` while their real
+#     work ran on ws-codai, 212 s cloud vs 2117 s local);
+#   - verify:<repo> holds TWO pools. The cloud pool's capacity follows the live fleet: the wrapper's own count
+#     (`<shared clone>\<wrapper> -ListLive -Json`: RUNNING, heartbeat <= 900 s, no cloud-down marker, primary
+#     included) + `extra` (1: the gate past the fleet queues on the least-loaded member, so the autoscaler sees the
+#     demand). Every other ticket of the queue is LOCAL and keeps the sticky capacity (+ burst): local gates stay at 1.
+# The count is cached in <queue>\cloud-live.json for `cacheSec` and refreshed by a waiter BEFORE the scheduler mutex,
+# one refresher at a time. FAIL CLOSED: a count older than `maxAgeMin`, or a failed/unparseable -ListLive, gives the
+# cloud pool the sticky capacity - today's behaviour; a broken probe can never raise a cap.
+# Replaces the 2026-12-17 matcher, which enumerated the `landGate` HASHTABLE's own properties (Keys, Values,
+# SyncRoot) instead of its gate commands, so it never matched a ticket: the exemption was dead code.
+$script:CloudGateCfgs = $null
 $script:CloudGateExemptNoted = $false
+function Get-CloudGateConfigs {
+  if ($null -ne $script:CloudGateCfgs) { return $script:CloudGateCfgs }
+  $out = @{}
+  try {
+    $c = Get-Config
+    $m = if ($c.ContainsKey('landGateCloud')) { $c['landGateCloud'] } else { $null }
+    if ($m -is [Collections.IDictionary]) {
+      foreach ($k in @($m.Keys)) {
+        $v = $m[$k]
+        if (-not ($v -is [Collections.IDictionary]) -or -not "$($v['wrapper'])".Trim()) { continue }
+        $n = @{ extra = 1.0; cacheSec = 60.0; maxAgeMin = 15.0; timeoutSec = 90.0 }
+        foreach ($nk in @($n.Keys)) { if ($v.Contains($nk) -and "$($v[$nk])" -ne '') { $n[$nk] = [double]$v[$nk] } }
+        $out["$k"] = @{
+          repo = "$k"; wrapper = ("$($v['wrapper'])" -replace '\\', '/').Trim()
+          listLive = $(if ($v.Contains('listLive') -and "$($v['listLive'])".Trim()) { "$($v['listLive'])".Trim() } else { '-ListLive -Json' })
+          extra = [math]::Max(0, [int]$n.extra); cacheSec = [math]::Max(1, $n.cacheSec); maxAgeMin = [math]::Max(1, $n.maxAgeMin); timeoutSec = [math]::Max(5, [int]$n.timeoutSec)
+        }
+      }
+    }
+  } catch { }
+  $script:CloudGateCfgs = $out
+  $out
+}
+function Test-CloudGateFor($t, $cfg) {
+  if (-not $cfg) { return $false }
+  if ("$(P $t 'purpose' '')" -notmatch '^land (pre)?gate\b') { return $false }
+  ("$(P $t 'cmd' '')" -replace '\\', '/').Contains($cfg.wrapper)
+}
 function Test-CloudGateWrapper($t) {
-  $purpose = "$(P $t 'purpose' '')"
-  if ($purpose -notmatch '^land (pre)?gate') { return $false }
-  if ($null -eq $script:CloudGateStrs) {
-    $strs = @()
-    try {
-      $c = Get-Config
-      if ($c.ContainsKey('landGate') -and $c['landGate']) { foreach ($p in $c['landGate'].PSObject.Properties) { if ("$($p.Value)".Length -gt 10) { $strs += "$($p.Value)" } } }
-    } catch {}
-    $script:CloudGateStrs = $strs
-  }
-  $cmd = "$(P $t 'cmd' '')"
-  foreach ($s in $script:CloudGateStrs) { if ($cmd.Contains($s)) { return $true } }
+  foreach ($cfg in @((Get-CloudGateConfigs).Values)) { if (Test-CloudGateFor $t $cfg) { return $true } }
   $false
+}
+function Get-CloudLiveFile([string]$repoName) { Join-Path (QPath "verify:$repoName") 'cloud-live.json' }
+function Read-CloudLive([string]$repoName) {
+  $f = Get-CloudLiveFile $repoName
+  if (-not (Test-Path -LiteralPath $f)) { return $null }
+  try { Get-Content -LiteralPath $f -Raw | ConvertFrom-Json -DateKind String } catch { $null }
+}
+function Get-CloudLiveAgeSec($rec) { if (-not $rec -or -not "$(P $rec 'at' '')") { return $null }; try { ((Now) - (ParseUtc $rec.at)).TotalSeconds } catch { $null } }
+# Refresh the cached live count when it is older than cacheSec. Never under the scheduler mutex (Wait-All calls it
+# before taking it); a waiter that cannot take the refresher's mutex at once keeps the cached value.
+function Update-CloudLive([string]$repoName) {
+  if ($script:ReadOnly) { return }
+  $cfg = (Get-CloudGateConfigs)[$repoName]
+  if (-not $cfg) { return }
+  $age = Get-CloudLiveAgeSec (Read-CloudLive $repoName)
+  if ($null -ne $age -and $age -ge 0 -and $age -lt $cfg.cacheSec) { return }
+  $m = [Threading.Mutex]::new($false, "Global\agentq-cloudlive-$(Safe $repoName)$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
+  $got = $false
+  try { $got = $m.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true }
+  if (-not $got) { $m.Dispose(); return }
+  try {
+    $prev = Read-CloudLive $repoName
+    $age = Get-CloudLiveAgeSec $prev
+    if ($null -ne $age -and $age -ge 0 -and $age -lt $cfg.cacheSec) { return }
+    $rec = [ordered]@{ repo = $repoName; at = (Iso (Now)); ok = $false; liveCount = $null; members = @(); ms = 0; error = '' }
+    $clone = $null
+    if (Get-Command Get-RepoMainFor -ErrorAction SilentlyContinue) { $clone = Get-RepoMainFor $repoName }
+    $wrapperPath = if ($clone) { Join-Path $clone ($cfg.wrapper -replace '/', '\') } else { $null }
+    if (-not $wrapperPath -or -not (Test-Path -LiteralPath $wrapperPath)) { $rec.error = "no shared clone or wrapper for $repoName ($wrapperPath)" }
+    else {
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      $psi = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+      foreach ($a in @('-NoProfile', '-NonInteractive', '-File', $wrapperPath) + @($cfg.listLive -split '\s+' | Where-Object { $_ })) { $psi.ArgumentList.Add($a) }
+      $psi.WorkingDirectory = $clone; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+      $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+      try {
+        $p = [Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit([int]($cfg.timeoutSec * 1000))) { try { $p.Kill($true) } catch { }; $rec.error = "-ListLive timed out after $($cfg.timeoutSec) s" }
+        else {
+          $raw = "$($outTask.Result)"
+          $j = $null; try { $j = ($raw.Trim() -split "`r?`n" | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+          if ($p.ExitCode -ne 0) { $rec.error = "-ListLive exited $($p.ExitCode)" }
+          elseif (-not $j -or $null -eq (P $j 'liveCount' $null)) { $rec.error = '-ListLive printed no liveCount' }
+          else { $rec.ok = $true; $rec.liveCount = [math]::Max(0, [int]$j.liveCount); $rec.members = @(@(P $j 'members' @()) | ForEach-Object { "$(P $_ 'ws' '')" } | Where-Object { $_ }) }
+        }
+      } catch { $rec.error = "-ListLive could not run: $($_.Exception.Message)" }
+      $rec.ms = [int]$sw.ElapsedMilliseconds
+    }
+    if (-not $rec.ok -and $prev -and (P $prev 'ok' $false)) { $rec.lastGood = [ordered]@{ at = "$($prev.at)"; liveCount = $prev.liveCount } }
+    elseif (-not $rec.ok -and $prev -and (P $prev 'lastGood' $null)) { $rec.lastGood = $prev.lastGood }
+    $f = Get-CloudLiveFile $repoName
+    New-Item -ItemType Directory -Force (Split-Path -Parent $f) | Out-Null
+    [IO.File]::WriteAllText("$f.$PID.tmp", ($rec | ConvertTo-Json -Depth 4 -Compress), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move("$f.$PID.tmp", $f, $true)
+    $prevCount = if ($prev -and (P $prev 'ok' $false)) { "$($prev.liveCount)" } else { '' }
+    $nowCount = if ($rec.ok) { "$($rec.liveCount)" } else { '' }
+    if ($prevCount -ne $nowCount -or [bool](P $prev 'ok' $false) -ne $rec.ok) {
+      Write-Journal @{ event = 'cloud-live'; resource = "verify:$repoName"; repo = $repoName; liveCount = $rec.liveCount; prev = $prevCount; ok = $rec.ok; members = @($rec.members); reason = $(if ($rec.ok) { "cloud gate pool: $($rec.liveCount) live + $($cfg.extra)" } else { "$($rec.error); the cloud pool falls back to the sticky capacity" }) }
+    }
+  } finally { try { $m.ReleaseMutex() } catch { }; $m.Dispose() }
+}
+# The cloud pool's capacity from the cache (never refreshes): live + extra, or $null when there is no fresh count.
+function Get-CloudGateCap([string]$repoName) {
+  $cfg = (Get-CloudGateConfigs)[$repoName]
+  if (-not $cfg) { return $null }
+  $rec = Read-CloudLive $repoName
+  if (-not $rec -or -not (P $rec 'ok' $false)) { return $null }
+  $age = Get-CloudLiveAgeSec $rec
+  if ($null -eq $age -or $age -lt -60 -or $age -gt ($cfg.maxAgeMin * 60)) { return $null }
+  [int]$rec.liveCount + [int]$cfg.extra
+}
+# The pool a verify:<repo> ticket belongs to, or $null for a queue with one pool: its live tickets and its capacity.
+function Get-VerifyPool($t, [object[]]$live, [int]$cap) {
+  if ("$($t.resource)" -notlike 'verify:*') { return $null }
+  $repoName = "$($t.resource)".Substring(7)
+  $cfg = (Get-CloudGateConfigs)[$repoName]
+  if (-not $cfg) { return $null }
+  $isCloud = Test-CloudGateFor $t $cfg
+  $pool = @($live | Where-Object { (Test-CloudGateFor $_ $cfg) -eq $isCloud })
+  $pcap = $cap
+  if ($isCloud) { $cc = Get-CloudGateCap $repoName; if ($null -ne $cc) { $pcap = [math]::Max($cap, $cc) } }
+  @{ cloud = $isCloud; live = $pool; cap = $pcap; repo = $repoName }
+}
+# One row per configured repo for `status` (text and -Json), from the cache only: status never runs -ListLive.
+function Get-CloudGatePoolRows {
+  foreach ($cg in @((Get-CloudGateConfigs).Values | Sort-Object { $_.repo })) {
+    $rec = Read-CloudLive $cg.repo
+    $cc = Get-CloudGateCap $cg.repo
+    $lc = Get-Capacity "verify:$($cg.repo)"
+    $age = Get-CloudLiveAgeSec $rec
+    $src = if ($null -ne $cc) { "live $($rec.liveCount) + $($cg.extra), -ListLive $([int]$age) s ago" }
+      elseif ($rec -and -not (P $rec 'ok' $false)) { "NO fresh count: $(P $rec 'error' ''); the cloud pool falls back to the local capacity" }
+      elseif ($rec) { "the count is older than $($cg.maxAgeMin) min; the cloud pool falls back to the local capacity" }
+      else { 'no count yet (the first cloud gate waiter reads it); the cloud pool falls back to the local capacity' }
+    [ordered]@{ resource = "verify:$($cg.repo)"; cloudCap = $(if ($null -ne $cc) { [math]::Max($lc, $cc) } else { $lc }); localCap = $lc; liveCount = $(if ($rec) { $rec.liveCount } else { $null }); members = @(if ($rec) { @(P $rec 'members' @()) }); ageSec = $(if ($null -ne $age) { [int]$age } else { $null }); fresh = ($null -ne $cc); source = $src; wrapper = $cg.wrapper }
+  }
 }
 
 # ---- agent limit by owner presence and schedule (ADR 0009 stage 0, OQ-005) ----------------------
@@ -1571,6 +1692,10 @@ function Test-Admissible($t, [scriptblock]$gate) {
   $live = @(Get-Live $t.resource)
   if (-not ($live | Where-Object id -eq $t.id)) { throw "agentq: ticket $($t.id) vanished from $($t.resource) (broken by another agent? see agentq log)" }
   $cap = Get-Capacity $t.resource
+  # ADR 0021: a verify:<repo> queue with `landGateCloud.<repo>` holds a cloud pool and a local pool; a ticket competes
+  # only inside its own pool, at that pool's capacity.
+  $vp = Get-VerifyPool $t $live $cap
+  if ($vp) { $live = @($vp.live); $cap = [int]$vp.cap }
   # A holder whose process tree has been idle (idle-yield, DC-012) does not occupy a machine slot.
   $held = @($live | Where-Object { (Test-Held $_ $live $cap) -and -not ($t.resource -eq 'build:machine' -and (P $_ 'yielded' $false)) })
   $heldIds = @($live | Where-Object { Test-Held $_ $live $cap } | ForEach-Object { $_.id })
@@ -1801,6 +1926,12 @@ function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
     # OQ-004: refresh the load sample (at most every admission.everySec, one sampler at a time) BEFORE
     # the scheduler mutex, so a slow process start on a saturated machine never holds the scheduler.
     if (@($tickets | Where-Object { $_.resource -eq 'build:machine' }).Count) { $null = Get-AdmissionLoad }
+    # ADR 0021: a cloud gate's pool capacity reads the cached live count; refresh it here, outside the mutex.
+    foreach ($t in $tickets) {
+      if ("$($t.resource)" -notlike 'verify:*') { continue }
+      $cgc = (Get-CloudGateConfigs)["$($t.resource)".Substring(7)]
+      if ($cgc -and (Test-CloudGateFor $t $cgc)) { try { Update-CloudLive $cgc.repo } catch { } }
+    }
     $m = [Threading.Mutex]::new($false, "Global\agentq-sched$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
     $granted = $false; $res = @{}
     try {
@@ -2524,6 +2655,11 @@ function Invoke-Run {
     Remove-Item Env:\AGENTQ_GATE_FOR, Env:\AGENTQ_GATE_CLASS -ErrorAction SilentlyContinue
     if ($NoWait) {
       if ($resList -contains 'build:machine' -or $resList -contains 'gate:machine') { $null = Get-AdmissionLoad }
+      foreach ($t in $tickets) {
+        if ("$($t.resource)" -notlike 'verify:*') { continue }
+        $cgc = (Get-CloudGateConfigs)["$($t.resource)".Substring(7)]
+        if ($cgc -and (Test-CloudGateFor $t $cgc)) { try { Update-CloudLive $cgc.repo } catch { } }
+      }
       $busy = @($tickets | Where-Object { -not (Test-Admissible $_ $gates[$_.id]).ok })
       if ($busy) {
         $h = @(Get-Live $busy[0].resource)[0]
@@ -3042,6 +3178,7 @@ function Show-Status {
     $o.breakableTickets = @($staleRows | Where-Object { -not (Test-HolderPidAlive $_) } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; command = "agentq break -Resource $($_.resource) -Id $($_.id) -Reason 'stale, reclaiming'" } })
     $o.staleAliveTickets = @($staleRows | Where-Object { Test-HolderPidAlive $_ } | ForEach-Object { [ordered]@{ resource = $_.resource; id = $_.id; purpose = $_.purpose; ageMin = $_.ageMin; pid = $_.pid } })
     $o.reapableLeases = @($v2.leases | Where-Object { $_.stale -or (([double]$_.idleMin -ge [double](P (Get-Config) 'leaseIdleMin' 45)) -and (Test-LeaseMine $_)) } | ForEach-Object { [ordered]@{ repo = $_.repo; slot = $_.slot; leaseId = $_.leaseId; idleMin = $_.idleMin; ownerAlive = [bool]$_.alive; holderAlive = [bool](P $_ 'holderAlive' $false); command = "agentq unlease -Repo `"$(P $_ 'path' '')`" -LeaseId $($_.leaseId) -Reason 'idle, reclaiming'" } })
+    $o.cloudGates = @(Get-CloudGatePoolRows)
     $o | ConvertTo-Json -Depth 5; return
   }
   if ($marks) {
@@ -3054,6 +3191,7 @@ function Show-Status {
     $verdict = if ($ld.saturated) { 'SATURATED: no new task slot and no second gate/heavy/batch build until it recovers' } elseif ($ld.n -lt 3) { 'OPEN (fewer than 3 fresh samples)' } else { 'OPEN' }
     Write-Output ("== LOAD start probe {0} ms ({1} s ago, by {2}); median of last {3}: {4} ms; limit {5} ms -> admission {6}" -f $ld.last, $ld.ageSec, $(if ($ld.src) { $ld.src } else { '?' }), $ld.n, $(if ($null -ne $ld.median) { $ld.median } else { '-' }), $ld.thresholdMs, $verdict)
   }
+  foreach ($cgr in @(Get-CloudGatePoolRows)) { Write-Output ("== CLOUD GATES {0}: cloud pool cap {1} ({2}); local pool cap {3}" -f $cgr.resource, $cgr.cloudCap, $cgr.source, $cgr.localCap) }
   $nightTxt = if ($agl.nightWindow) { "; night $($agl.nightWindow): $(if ($agl.night) { 'now' } else { 'not now' })" } else { '' }
   Write-Output ("== AGENTS limit {0} of {1} task slots ({2}{3}); {4} leased" -f $agl.limit, $agl.base, $agl.why, $(if ($agl.state -eq 'off') { '' } else { $nightTxt }), $leasedTasks)
   # D5 (ADR 0014): my session's slot share, so an agent that only reads `status` sees why its next lease
