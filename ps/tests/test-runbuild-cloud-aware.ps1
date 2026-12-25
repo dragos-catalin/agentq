@@ -86,7 +86,17 @@ $s = [DateTime]::UtcNow
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'burn-start.json'), (@{ start = $s.ToString('o') } | ConvertTo-Json -Compress))
 $t = $s.AddSeconds(30)
 $x = 0.0
-while ([DateTime]::UtcNow -lt $t) { $x = [Math]::Sqrt($x + 1.0) }
+# The burner's OWN CPU trace, every ~250 ms (its clock, its CPU): h2 asks it whether it really burned in the seconds
+# before a marker. A process this box starves (run-build runs the child BelowNormal; the box reads ~90 % busy at
+# times) is idle by run-build's rule, and a marker then is the rule working, not a missed burn.
+$me = [Diagnostics.Process]::GetCurrentProcess()
+$tr = Join-Path $PSScriptRoot 'burn-trace.txt'
+$next = $s
+while (($now = [DateTime]::UtcNow) -lt $t) {
+  $x = [Math]::Sqrt($x + 1.0)
+  # appended as it goes, so the trace survives a kill
+  if ($now -ge $next) { $me.Refresh(); [IO.File]::AppendAllText($tr, "$($now.ToString('o')) $([Math]::Round($me.TotalProcessorTime.TotalSeconds, 3).ToString([Globalization.CultureInfo]::InvariantCulture))`n"); $next = $now.AddMilliseconds(250) }
+}
 $cpu = [Diagnostics.Process]::GetCurrentProcess().TotalProcessorTime.TotalSeconds
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'burn-times.json'), (@{ start = $s.ToString('o'); end = [DateTime]::UtcNow.ToString('o'); cpu = $cpu } | ConvertTo-Json -Compress))
 exit 0
@@ -97,11 +107,24 @@ exit 0
 # 5 s silent (marker again), a line, then ticks so the run can finish instead of wedging a third time.
 $resumeShort = Join-Path $tmp 'resumeshort.ps1'
 [IO.File]::WriteAllText($resumeShort, @'
-Start-Sleep -Seconds 8
+# The child's OWN timeline, one line per event, appended at once so a kill cannot lose it (resume-times.txt): h3 asks it
+# whether a kill came while the child was still inside a designed silence (premature: a run-build verdict) or after the
+# child itself overran one (starved by this box: idle and silent by run-build's own rule). It prints `started` first so
+# run-build's silence clock starts at the child's real start, not at a process start that takes 10-40 s here at times,
+# and it sleeps in 0.5 s steps with a heartbeat mark (no output, no CPU to speak of) so its last mark dates its death.
+$tl = Join-Path $PSScriptRoot 'resume-times.txt'
+function Mark([string]$e) { [IO.File]::AppendAllText($tl, "$e $([DateTime]::UtcNow.ToString('o'))`n") }
+function Quiet([double]$sec) { $until = [DateTime]::UtcNow.AddSeconds($sec); while ([DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500; Mark 'hb' } }
+Mark 'start'
+Write-Output 'started'
+Quiet 8
 Write-Output 'r1'
-Start-Sleep -Seconds 5
+Mark 'r1'
+Quiet 5
 Write-Output 'r2'
-for ($i = 0; $i -lt 6; $i++) { Write-Output ('tick ' + $i); Start-Sleep -Milliseconds 400 }
+Mark 'r2'
+for ($i = 0; $i -lt 6; $i++) { Write-Output ('tick ' + $i); Mark 'tick'; Start-Sleep -Milliseconds 400 }
+Mark 'end'
 '@)
 
 # ---- -Plan (print and exit: no ticket, no lock, no build) ------------------------------------------
@@ -224,7 +247,22 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
 # discovery this very run logged. After that, the marker must not be ON at any moment of the burn, and run-build must
 # write no WEDGED line inside it. Outside the burn - the child's start and its exit - the tree IS idle and silent, so
 # a marker there is run-build's own rule working; it is counted in the verdict text, not judged.
-function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [double]$wedgeMin) {
+# The burner's own CPU trace (burn-trace.txt, "<utc> <cpu seconds>" every ~250 ms, appended while it burns).
+function Read-BurnTrace([string]$dir) {
+  $f = Join-Path $dir 'burn-trace.txt'
+  if (-not (Test-Path -LiteralPath $f)) { return @() }
+  $inv = [Globalization.CultureInfo]::InvariantCulture; $rt = [Globalization.DateTimeStyles]::RoundtripKind
+  @(Get-Content -LiteralPath $f | ForEach-Object { $p = "$_" -split ' '; if ($p.Count -eq 2) { try { [pscustomobject]@{ t = [DateTime]::Parse($p[0], $inv, $rt).ToUniversalTime(); c = [double]::Parse($p[1], $inv) } } catch { } } })
+}
+# The burner's CPU rate in cores over the $lookSec before $m, by its own trace; $null when the trace cannot say.
+function Get-BurnRate($trace, [datetime]$m, [double]$lookSec) {
+  $a = $m.AddSeconds(-$lookSec)
+  $pa = @($trace | Where-Object { $_.t -le $a }) | Select-Object -Last 1
+  $pb = @($trace | Where-Object { $_.t -le $m }) | Select-Object -Last 1
+  if (-not $pa -or -not $pb -or $pb.t -le $pa.t) { return $null }
+  ($pb.c - $pa.c) / ($pb.t - $pa.t).TotalSeconds
+}
+function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [double]$wedgeMin, $trace = @()) {
   $rt = [Globalization.DateTimeStyles]::RoundtripKind
   $inv = [Globalization.CultureInfo]::InvariantCulture
   if (-not $bt) { return @{ ok = $false; why = 'the burner left no burn-times.json: it never reached the end of its burn' } }
@@ -242,13 +280,42 @@ function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [doub
   if ($pollEnd -lt $to) { return @{ ok = $false; why = "cannot judge: the marker poll ended at $($pollEnd.ToString('o')), before the burn did ($($to.ToString('o')))" } }
   $on = $false
   foreach ($ev in @($timeline)) { if ($ev.at -le $from) { $on = [bool]$ev.on } }
-  if ($on) { return @{ ok = $false; why = "the marker was still ON $([math]::Round($allow, 1)) s into the burn ($($from.ToString('o')))" } }
+  # A marker (or a WEDGED line) at M is a verdict on run-build only if the burner itself BURNED in the seconds before M
+  # (its own trace): marker = run-build saw < 25 % of a core for 3 s, so 3.5 s at >= 50 % of a core means it missed a
+  # burn. Below that the burner was starved - idle by run-build's rule - and this attempt cannot judge (re-run).
+  $judge = {
+    param([datetime]$m, [string]$what)
+    $rate = Get-BurnRate $trace $m 3.5
+    if ($null -ne $rate -and $rate -ge 0.5) { return @{ ok = $false; why = "$what, while the burner itself burned $([math]::Round($rate, 2)) of a core over the 3.5 s before" } }
+    @{ ok = $false; inconclusive = $true; why = "$what, but the burner itself got $(if ($null -ne $rate) { [math]::Round($rate, 2) } else { '?' }) of a core over the 3.5 s before: starved, idle by run-build's rule" }
+  }
+  if ($on) { return (& $judge $from "the marker was still ON $([math]::Round($allow, 1)) s into the burn ($($from.ToString('o')))") }
   $flipOn = @($timeline | Where-Object { $_.on -and $_.at -gt $from -and $_.at -lt $to })
-  if ($flipOn.Count) { return @{ ok = $false; why = "the marker came ON at $($flipOn[0].at.ToString('o')), inside the burn" } }
+  if ($flipOn.Count) { return (& $judge $flipOn[0].at "the marker came ON at $($flipOn[0].at.ToString('o')), inside the burn") }
   $lines = @([regex]::Matches($raw, '=== WEDGED: [^\r\n]*\(pid \d+\) (\S+)') | ForEach-Object { try { [DateTime]::Parse($_.Groups[1].Value, $inv, $rt).ToUniversalTime() } catch { $null } } | Where-Object { $_ })
   $inside = @($lines | Where-Object { $_ -gt $from -and $_ -lt $to })
-  if ($inside.Count) { return @{ ok = $false; why = "run-build wrote a WEDGED line at $($inside[0].ToString('o')), inside the burn" } }
+  if ($inside.Count) { return (& $judge $inside[0] "run-build wrote a WEDGED line at $($inside[0].ToString('o')), inside the burn") }
   @{ ok = $true; why = "burn $([math]::Round($burnSec, 1)) s at $([math]::Round([double]$bt.cpu, 1)) s CPU, judged from +$([math]::Round($allow, 1)) s; $($lines.Count) WEDGED line(s) in the start/exit gaps" }
+}
+
+# h3's CAUSAL verdict (2026-12-25). A clean run is judged by the caller. A KILL is judged by run-build's own timestamped
+# marker: a correct run-build that wrote its last `=== WEDGED` line at W had seen no output since W - 3 s and kills no
+# earlier than W + 9 s, re-reading the output first. So child output (its own clock: 'start' right before `started`,
+# r1 / r2 / tick right after each line) inside (W - 2 s, W + 8 s) with a kill anyway = run-build missed output it must
+# see: FAIL. No child output in that window although one was due = the child overran its own silence (starved by the
+# box): silent by run-build's rule, not judged. A wrapper that forgets the hard-clock reset kills at W + 9 with r1
+# printed at W + 5: FAIL.
+function Get-ResumeVerdict($r, [string]$file, [string]$raw) {
+  if (-not $r.HardSeen) { return @{ ok = $true; why = "no kill (exit $($r.ExitCode))" } }
+  $inv = [Globalization.CultureInfo]::InvariantCulture; $rt = [Globalization.DateTimeStyles]::RoundtripKind
+  $ev = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue | ForEach-Object { $p = "$_" -split ' ', 2; if ($p.Count -eq 2) { try { [pscustomobject]@{ e = $p[0]; t = [DateTime]::Parse($p[1], $inv, $rt).ToUniversalTime() } } catch { } } })
+  if (-not @($ev | Where-Object { $_.e -eq 'start' }).Count) { return @{ ok = $false; inconclusive = $true; why = "killed before the child's first line (exit $($r.ExitCode)): its start outlasted the 3 s + 9 s window" } }
+  $ws = @([regex]::Matches($raw, '=== WEDGED: [^\r\n]*\(pid \d+\) (\S+)') | ForEach-Object { try { [DateTime]::Parse($_.Groups[1].Value, $inv, $rt).ToUniversalTime() } catch { $null } } | Where-Object { $_ })
+  if (-not $ws.Count) { return @{ ok = $false; why = 'killed with no WEDGED marker line before it: the hard kill must follow a marker' } }
+  $w = $ws[-1]
+  $missed = @($ev | Where-Object { $_.e -in 'start', 'r1', 'r2', 'tick' -and $_.t -gt $w.AddSeconds(-2) -and $_.t -lt $w.AddSeconds(8) })
+  if ($missed.Count) { return @{ ok = $false; why = "killed although the child printed '$($missed[0].e)' at $($missed[0].t.ToString('o')), inside the last marker's window ($($w.ToString('o')) -2 s..+8 s): run-build missed output it must see" } }
+  @{ ok = $false; inconclusive = $true; why = "no child output from 2 s before to 8 s after the last marker ($($w.ToString('o'))): the child overran its own silence (starved), silent by run-build's rule" }
 }
 
 try {
@@ -360,27 +427,38 @@ try {
   # h2: a child that BURNS CPU while silent is a slow build, not a wedge: never killed, never marked while
   # it burns, exits 0 on its own. This is the half that pins "idle", not merely "quiet", and it is what
   # keeps the kill from firing on a legitimate long build.
-  # PRECONDITION, judged causally (2026-12-25, release full run #3 red): the burn must have BEGUN. Its pwsh start is
-  # silent and idle, and on this box it sometimes outlasts the 3 s marker + 9 s hard window, so run-build killed the
-  # tree before the burner ran a line (exit 124, no burn-times.json) - the rule working, on a tree that was not burning
-  # yet. The burner now writes burn-start.json as its first statement:
-  #   - killed and no start marker: the precondition never held; not judged, re-run (3 attempts, then FAIL saying so);
-  #   - killed after the start marker: a BURNING child was killed - FAIL at once, never re-run;
-  #   - otherwise Get-BurnVerdict judges, unchanged. No bound moves: WedgeMin 3 s and the 9 s hard window stay.
-  $h2Notes = @(); $h2Started = $false
+  # PRECONDITIONS, judged causally (2026-12-25: release full runs #3 and #4 red here under pooled load, the box ~90 %
+  # busy). run-build runs the child BelowNormal, and its rule is CPU per 1 s window (>= 25 % of a core = working), a
+  # marker after 3 s with none, a kill 9 s later if the tree burned < 0.5 s. So:
+  #   - the burn must have BEGUN: the burner writes burn-start.json first. Killed before it = its start outlasted the
+  #     3 s + 9 s window (a process start takes 10-40 s here at times) - not judged;
+  #   - it must have BURNED when run-build judged it: the burner appends its own CPU every ~250 ms (burn-trace.txt). A
+  #     marker or a WEDGED line at M counts against run-build only if the burner had >= 50 % of a core over the 3.5 s
+  #     before M, a kill only if it had that over the 9.5 s before its last trace point. Below that it was starved -
+  #     idle by run-build's own rule - not judged.
+  # An unjudged attempt is re-run (3 attempts, then FAIL saying the precondition never held). No bound moves: the 3 s
+  # marker, the 9 s hard window and the 25 % / 0.5 s thresholds are run-build's own. A CPU-blind run-build still
+  # fails: its marker comes while the burner burns at ~1 core.
+  $h2Notes = @(); $bv = $null
   for ($h2Try = 1; $h2Try -le 3; $h2Try++) {
-    Remove-Item -LiteralPath (Join-Path $tmp 'burn-times.json'), (Join-Path $tmp 'burn-start.json') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $tmp 'burn-times.json'), (Join-Path $tmp 'burn-start.json'), (Join-Path $tmp 'burn-trace.txt') -Force -ErrorAction SilentlyContinue
     $r = Test-Wedge 'h2' ("pwsh -NoProfile -File $burn") $hardH2
     $h2Started = Test-Path -LiteralPath (Join-Path $tmp 'burn-start.json')
-    if ($h2Started -or -not $r.HardSeen) { break }
-    $h2Notes += "attempt ${h2Try}: killed before the burner's first line (exit $($r.ExitCode)) - its start outlasted the 3 s + 9 s window; not judged"
+    $bt = $null
+    try { $bt = Get-Content -LiteralPath (Join-Path $tmp 'burn-times.json') -Raw -ErrorAction Stop | ConvertFrom-Json -DateKind String } catch { $bt = $null }
+    $trace = @(Read-BurnTrace $tmp)
+    $bv = if (-not $h2Started -and $r.HardSeen) { @{ ok = $false; inconclusive = $true; why = "killed before the burner's first line (exit $($r.ExitCode)): its start outlasted the 3 s + 9 s window" } }
+      elseif ($h2Started -and -not $bt) {
+        $kr = if ($trace.Count) { Get-BurnRate $trace $trace[-1].t 9.5 } else { $null }
+        if ($null -ne $kr -and $kr -ge 0.5) { @{ ok = $false; why = "the burner was killed mid-burn (exit $($r.ExitCode)) while it burned $([math]::Round($kr, 2)) of a core over the 9.5 s before: run-build killed a burning child" } }
+        else { @{ ok = $false; inconclusive = $true; why = "killed mid-burn (exit $($r.ExitCode)), but the burner itself got $(if ($null -ne $kr) { [math]::Round($kr, 2) } else { '?' }) of a core over the 9.5 s before: starved, idle by run-build's rule" } }
+      }
+      else { Get-BurnVerdict $bt $script:LastWedgeTimeline $script:LastWedgeRaw $script:LastWedgePollEnd ([double]$hardH2.WedgeMin) $trace }
+    if (-not $bv['inconclusive']) { break }
+    $h2Notes += "attempt $h2Try not judged: $($bv.why)"
     Write-Host "   h2: $($h2Notes[-1])"
   }
-  $bt = $null
-  try { $bt = Get-Content -LiteralPath (Join-Path $tmp 'burn-times.json') -Raw -ErrorAction Stop | ConvertFrom-Json -DateKind String } catch { $bt = $null }
-  $bv = if (-not $h2Started -and $r.HardSeen) { @{ ok = $false; why = "precondition never held: in 3 attempts run-build killed the tree before the burner began (each start outlasted the 3 s + 9 s window) - $($h2Notes -join '; ')" } }
-    elseif ($h2Started -and -not $bt) { @{ ok = $false; why = "the burner STARTED and was killed mid-burn (exit $($r.ExitCode)): run-build killed a child that was burning CPU" } }
-    else { Get-BurnVerdict $bt $script:LastWedgeTimeline $script:LastWedgeRaw $script:LastWedgePollEnd ([double]$hardH2.WedgeMin) }
+  if ($bv['inconclusive']) { $bv = @{ ok = $false; why = "precondition never held in 3 attempts - $($h2Notes -join '; ')" } }
   Check '4 hard wedge: a burning (silent but busy) child is never killed, and never marked while it burns' `
     ($r.Locked -and $bv.ok -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) ("$($bv.why)`n" + $($r | Out-String))
   Write-Host "   h2: $($bv.why)$(if ($h2Notes.Count) { " (after $($h2Notes.Count) unjudged attempt(s))" })"
@@ -388,9 +466,24 @@ try {
   # h3: the hard clock starts at the MARKER, so the same output that clears the marker resets it. Two
   # silence phases of ~5 s inside a 9 s window: a correct wrapper never reaches the kill, while one that
   # forgets to reset wedgedAt kills at ~12 s, before this child finishes (~16 s).
-  $r = Test-Wedge 'h3' ("pwsh -NoProfile -File $resumeShort") $hard
+  # Judged causally like h2 (2026-12-25, release full run #4 red under pooled load): a kill counts against run-build
+  # only if it came while the child was still inside a DESIGNED silence (its own clock, +2 s slack): the 8 s before r1,
+  # the 5 s before r2, the 0.4 s between ticks. A kill after the child overran a silence (starved past it), or before
+  # its first line, is not judged and is re-run (3 attempts). A wrapper that forgets the reset kills ~4 s into the
+  # 5 s silence before r2 - inside the design - and still fails.
+  $h3Notes = @(); $h3v = $null
+  for ($h3Try = 1; $h3Try -le 3; $h3Try++) {
+    Remove-Item -LiteralPath (Join-Path $tmp 'resume-times.txt') -Force -ErrorAction SilentlyContinue
+    $r = Test-Wedge 'h3' ("pwsh -NoProfile -File $resumeShort") $hard
+    $h3v = Get-ResumeVerdict $r (Join-Path $tmp 'resume-times.txt') $script:LastWedgeRaw
+    if (-not $h3v['inconclusive']) { break }
+    $h3Notes += "attempt $h3Try not judged: $($h3v.why)"
+    Write-Host "   h3: $($h3Notes[-1])"
+  }
+  if ($h3v['inconclusive']) { $h3v = @{ ok = $false; why = "precondition never held in 3 attempts - $($h3Notes -join '; ')" } }
   Check '4 hard wedge: a resume resets the hard clock (no kill, exit 0)' `
-    ($r.Locked -and $r.Seen -and $r.ClearedAfterSeen -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) $($r | Out-String)
+    ($r.Locked -and $r.Seen -and $r.ClearedAfterSeen -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) ("$($h3v.why)`n" + $($r | Out-String))
+  if ($h3Notes.Count) { Write-Host "   h3: $($h3v.why) (after $($h3Notes.Count) unjudged attempt(s))" }
   }   # end -Only h (section 4)
 } finally {
   $env:USERPROFILE = $oldUp
