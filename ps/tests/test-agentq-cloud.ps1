@@ -111,24 +111,65 @@ $m = (& pwsh -NoProfile -File $Aq metrics -Hours 1) -join "`n"
 Check 'metrics show cloud row' ($m -match 'cloud:wsrepo') ''
 Check 'metrics show resume p50' ($m -match 'resumes=1 resumeP50=9.5s') ($m -split "`n" | Select-Object -Last 1)
 
-# 9. circuit breaker: tool exit 4 (nothing submitted) -> the command runs locally, rc 0.
+# 9. circuit breaker: tool exit 4 (nothing submitted) -> the command runs locally, rc 0 - for the DEFAULT placement
+# (cloudDefaultWhere: cloud). An EXPLICIT -Where cloud never runs locally (9d, coordinator ba444d3f 2026-12-25).
+$cfgDef = Join-Path $tmp 'cfg-default-cloud-9.json'
+@{ machineCap = 1; quickBurst = 0; agingMin = 0; idleYieldMin = 0; minFreeCommitGB = 0; cloudWorkspaces = @{ repo = 'wsrepo' }; cloudAutoMinSec = 240; cloudDefaultWhere = 'cloud' } | ConvertTo-Json | Set-Content $cfgDef
+$env:AGENTQ_CONFIG = $cfgDef
 $env:STUB_EXIT = '4'
 $n = (Calls).Count
-$rc = Run $repo @('-Where', 'cloud') $localCmd
+$rc = Run $repo @() $localCmd
 Check 'exit 4 falls back to local' ($rc -eq 0 -and (Calls).Count -eq $n + 1) "rc=$rc"
 Check 'fallback journaled' (@(Journal | Where-Object { $_.event -eq 'placement' -and $_.resource -eq 'cloud-fallback' }).Count -eq 1) ''
 # 9b. AGENTQ_CLOUD_STRICT=1 keeps the failure visible.
 $env:AGENTQ_CLOUD_STRICT = '1'
-$rc = Run $repo @('-Where', 'cloud') $localCmd
+$rc = Run $repo @() $localCmd
 Remove-Item Env:AGENTQ_CLOUD_STRICT
 Check 'strict mode propagates exit 4' ($rc -eq 4) "rc=$rc"
+# 9d. An EXPLICIT -Where cloud fails closed whatever cloudStrict says (b0b362b5, 2026-12-25: a cloud script that ran
+# locally committed `pre` inside its slot). The command must not run here: a marker it would write stays absent.
+$env:AGENTQ_CONFIG = $cfgFile
+$mark9 = Join-Path $tmp 'ran-locally-9d.txt'
+# the marker path travels in the environment: a command line naming a drive path is kept local by design (case 12)
+$env:AQ_MARK9 = $mark9
+$markCmd = 'pwsh -NoProfile -Command Set-Content -LiteralPath $env:AQ_MARK9 -Value x'
+$n = (Calls).Count
+$rc = Run $repo @('-Where', 'cloud') $markCmd
+Check 'explicit -Where cloud: exit 4 is NOT run locally (rc 4, nothing ran here)' ($rc -eq 4 -and (Calls).Count -eq $n + 1 -and -not (Test-Path -LiteralPath $mark9)) "rc=$rc ranLocally=$(Test-Path -LiteralPath $mark9)"
+foreach ($code in '64', '65') {
+  $env:STUB_EXIT = $code
+  $rc = Run $repo @('-Where', 'cloud') $markCmd
+  Check "explicit -Where cloud: exit $code is NOT run locally either" ($rc -eq [int]$code -and -not (Test-Path -LiteralPath $mark9)) "rc=$rc ranLocally=$(Test-Path -LiteralPath $mark9)"
+}
+$env:STUB_EXIT = '4'
+$env:AGENTQ_WHERE = 'cloud'
+$rc = Run $repo @() $markCmd
+Remove-Item Env:AGENTQ_WHERE
+Check 'AGENTQ_WHERE=cloud is explicit too' ($rc -eq 4 -and -not (Test-Path -LiteralPath $mark9)) "rc=$rc"
+Check 'the refused fallback is journaled' (@(Journal | Where-Object { $_.event -eq 'cloud-failclosed' -and $_.explicit -eq $true }).Count -ge 1) ''
+# the explicit 64 above is remembered like any 64 (the cache is about the command); case 12 counts its own entry
+Remove-Item (Join-Path $env:AGENTQ_HOME 'cloud-refused') -Recurse -Force -ErrorAction SilentlyContinue
+# 9e. cloudStrict with a reason (the 2026-12-25 billing outage): the refusal prints the configured reason.
+$cfgStrict = Join-Path $tmp 'cfg-strict-reason.json'
+@{ machineCap = 1; quickBurst = 0; agingMin = 0; idleYieldMin = 0; minFreeCommitGB = 0; cloudWorkspaces = @{ repo = 'wsrepo' }; cloudDefaultWhere = 'cloud'; cloudStrict = $true; cloudStrictReason = 'GCP billing account closed - no cloud runs; do not run locally' } | ConvertTo-Json | Set-Content $cfgStrict
+$env:AGENTQ_CONFIG = $cfgStrict
+$a9 = @('-NoProfile', '-File', $Aq, 'run', '-Resource', 'build', '-Purpose', 'cloudtest', '-MinFreeGB', '0', '-TimeoutMin', '1', '-Repo', $repo, '--') + ($markCmd -split ' ')
+$o9 = (& pwsh @a9 2>&1 | ForEach-Object { "$_" }) -join "`n"; $rc = $LASTEXITCODE
+Check 'cloudStrict prints its configured reason on the refused fallback' ($rc -eq 4 -and $o9 -match 'GCP billing account closed - no cloud runs; do not run locally' -and -not (Test-Path -LiteralPath $mark9)) "rc=$rc :: $o9"
+$env:AGENTQ_CONFIG = $cfgFile
 Remove-Item Env:STUB_EXIT
-# 9c. an unexpired cloud-down record places locally without calling the tool; an expired one is ignored.
+# 9c. an unexpired cloud-down record places the DEFAULT placement locally without calling the tool; an expired one is
+# ignored. An EXPLICIT -Where cloud on a down workspace fails at once (exit 4): no tool call, no local run, and no
+# bounce between cloud and local while the record lasts.
 $dd = Join-Path $env:AGENTQ_HOME 'cloud-down'; New-Item -ItemType Directory -Force $dd | Out-Null
 @{ ws = 'wsrepo'; since = [DateTime]::UtcNow.ToString('o'); until = [DateTime]::UtcNow.AddMinutes(10).ToString('o'); reason = 'test' } | ConvertTo-Json | Set-Content (Join-Path $dd 'wsrepo.json')
 $n = (Calls).Count
-$rc = Run $repo @('-Where', 'cloud') $localCmd
+$env:AGENTQ_CONFIG = $cfgDef
+$rc = Run $repo @() $localCmd
+$env:AGENTQ_CONFIG = $cfgFile
 Check 'cloud-down skips the tool' ($rc -eq 0 -and (Calls).Count -eq $n) "rc=$rc calls=$((Calls).Count)"
+$rc = Run $repo @('-Where', 'cloud') $markCmd
+Check 'explicit -Where cloud on a down workspace: exit 4 at once, no tool call, nothing run here' ($rc -eq 4 -and (Calls).Count -eq $n -and -not (Test-Path -LiteralPath $mark9)) "rc=$rc calls=$((Calls).Count) ranLocally=$(Test-Path -LiteralPath $mark9)"
 @{ ws = 'wsrepo'; since = [DateTime]::UtcNow.AddMinutes(-30).ToString('o'); until = [DateTime]::UtcNow.AddMinutes(-1).ToString('o'); reason = 'old' } | ConvertTo-Json | Set-Content (Join-Path $dd 'wsrepo.json')
 $rc = Run $repo @('-Where', 'cloud') $localCmd
 Check 'expired cloud-down is ignored' ((Calls).Count -eq $n + 1 -and -not (Test-Path (Join-Path $dd 'wsrepo.json'))) "calls=$((Calls).Count)"
@@ -374,7 +415,7 @@ $rc = Run $repo @() 'pwsh -NoProfile -Command exit 0 # https://example.com/x'
 Check 'a refused (64) command is not re-uploaded by the default' ($rc -eq 0 -and (Calls).Count -eq $n + 1) "rc=$rc calls=$((Calls).Count)"
 Check 'the refusal is recorded under cloud-refused' (@(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'cloud-refused') -Filter '*.json' -ErrorAction SilentlyContinue).Count -eq 1) ''
 $rc = Run $repo @('-Where', 'cloud') 'pwsh -NoProfile -Command exit 0 # https://example.com/x'
-Check 'explicit -Where cloud ignores the refusal cache' ($rc -eq 0 -and (Calls).Count -eq $n + 2) "rc=$rc calls=$((Calls).Count)"
+Check 'explicit -Where cloud ignores the refusal cache (and its 64 is not run locally)' ($rc -eq 64 -and (Calls).Count -eq $n + 2) "rc=$rc calls=$((Calls).Count)"
 $rc = Run $repo @('-Where', 'cloud') 'pwsh -NoProfile -Command exit 0 # C:\x\deploy.ps1'
 Check 'explicit -Where cloud still sends a Windows-path command' ((Calls).Count -eq $n + 3) "rc=$rc calls=$((Calls).Count)"
 $refN = @(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'cloud-refused') -Filter '*.json').Count
@@ -384,5 +425,5 @@ Check 'a real remote failure is not cached and still propagates' ($rc -eq 7 -and
 Remove-Item Env:STUB_EXIT
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-Remove-Item Env:AGENTQ_CONFIG, Env:AGENTQ_SESSION, Env:AGENTQ_CLOUD_TOOL -ErrorAction SilentlyContinue
+Remove-Item Env:AGENTQ_CONFIG, Env:AGENTQ_SESSION, Env:AGENTQ_CLOUD_TOOL, Env:AQ_MARK9 -ErrorAction SilentlyContinue
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }
