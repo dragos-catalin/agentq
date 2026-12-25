@@ -5774,7 +5774,17 @@ function Invoke-Land {
   # B4: this land's ticket, for the gate link (Invoke-GateRun) and the ticket-lost checkpoints.
   $script:LandTicketId = $t.id; $script:LandTicket = $t
   $cwdN = Norm-Dir (Get-Location).Path
-    $srcLease = Read-Leases $repo.Name | Where-Object { $_.role -in 'task', 'pinned' -and $cwdN.StartsWith((Norm-Dir "$(P $_ 'path')")) } | Select-Object -First 1
+  # The SOURCE slot is the caller's own lease, never just the slot the cwd happens to be in (2026-12-25): at 00:28:39Z
+  # d2fe24a2 started a land from codai/task-10 after 9c2f8fb3 had taken that slot, and this land then carried
+  # 9c2f8fb3's claims and lease time as its own. A foreign cwd lease is said and journaled, and the caller's own lease
+  # is looked up instead. Its checked-out branch is still protected from the post-land reap below: a live checkout.
+  $cwdLease = Read-Leases $repo.Name | Where-Object { $_.role -in 'task', 'pinned' -and $cwdN.StartsWith((Norm-Dir "$(P $_ 'path')")) } | Select-Object -First 1
+  $srcLease = $null
+  if ($cwdLease -and (Test-LeaseOurs $cwdLease)) { $srcLease = $cwdLease }
+  elseif ($cwdLease) {
+    Write-Journal @{ event = 'land-src-foreign'; resource = $res; ticket = $t.id; slot = "$(P $cwdLease 'slot' '')"; holder = "$(P $cwdLease 'session' '')"; reason = "this land runs from a slot another session holds; its claims and lease time are not this land's"; repo = $repo.Name }
+    [Console]::Error.WriteLine("land: note - the current directory is $($repo.Name)/$(P $cwdLease 'slot' ''), held by $(P $cwdLease 'session' ''); this land does not take that lease as its source slot")
+  }
   if (-not $srcLease) { $srcLease = Read-Leases $repo.Name | Where-Object { (Test-LeaseOurs $_) -and $_.role -in 'task', 'pinned' } | Sort-Object { "$(P $_ 'created' '')" } | Select-Object -First 1 }
   $script:LandSrcSlot = if ($srcLease) { "$(P $srcLease 'path')" } else { $null }
   $tc = if ($srcLease) { @(P $srcLease 'claims' @()) } else { @() }

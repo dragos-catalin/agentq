@@ -6,6 +6,29 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A land holder's in-lock gate is admitted first on `verify:<repo>` (2026-12-25, coordinator ba444d3f).** It is the
+  only waiter whose wait blocks every land of the repo, yet it ranked like any pre-gate: land:codai was held 54 min
+  while its gate sat behind pre-gates of other topics, and again at ~00:56Z at wait#7 behind six. Only hand
+  `agentq bump`s moved it. Two causes:
+  - starvation promotion lifts every long waiter to `critical`, and on a class tie the OLDER ticket wins, so a
+    pre-gate did;
+  - with capacity 2 or more, fair share left the holder's gate unranked because its session already held a slot.
+  - `Sort-InLockFirst` now pins a ticket with `gateFor` ahead of the rest after the priority sort and again after
+    the fair-share round robin. The in-lock gate is exempt from the per-session share, both the refusal and the
+    filter. `agentq status` ranks the queue the same way. With no in-lock gate waiting, the order is unchanged.
+  - `New-Ticket` publishes the gate's ticket WITH `gateFor`. The class wrapper writes its fields only after a git
+    call, which takes seconds on a loaded box, and the gate ranked as a pre-gate for that whole window.
+  - Suite `verify in-lock first` judges the journal's `acquired` order (S1 cap 1 promotion, S2 cap 2 fair share).
+    On the previous engine: `s1 holder -> land pregate b -> land pregate c -> land gate a`.
+
+- **A land takes its source slot from the caller's own lease, never from the slot its cwd is in (2026-12-25).** At
+  00:28:39Z d2fe24a2 started a land from codai/task-10 after 9c2f8fb3 had taken that slot, and the land ticket
+  carried 9c2f8fb3's claims and lease time as its own.
+  - A foreign cwd lease is reported on stderr and journaled (`land-src-foreign`: slot, holder), and the caller's own
+    task or pinned lease is used instead.
+  - The branch checked out in the cwd is still protected from the post-land reap.
+  - Suite `claims` case 6.
+
 - **A land that has landed no longer dies at exit (2026-12-25, PowerShell 7.6 issue #28299).**
   - B4's land heartbeat ends by itself once its ticket is gone, and the land's teardown stopped it with `Stop-Job`,
     which stops a ThreadJob on a new thread.
