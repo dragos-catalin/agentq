@@ -26,8 +26,8 @@ $J = Join-Path $env:AGENTQ_HOME 'journal.jsonl'
 function Journal { @(Get-Content $J -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json }) }
 $mq = Join-Path $env:AGENTQ_HOME 'queues\build_machine'
 function Start-Run([string]$dir, [string]$purpose, [string]$lane, [string]$body, [int]$prio = 0) {
-  # -TimeoutMin is the QUEUE wait (Wait-All), a tolerance: it must outlast the 180 s precondition waits below, or a
-  # correct waiter gives up while the fixture is still waiting for its sibling to queue.
+  # -TimeoutMin is the QUEUE wait (Wait-All), a tolerance: a waiter queued behind case 1's holder waits until its sibling
+  # has started and queued too, and a pwsh start on this box takes 10-40 s at times.
   $a = @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', $purpose, '-Lane', $lane, '-Priority', "$prio", '-MinFreeGB', '0', '-TimeoutMin', '8', '--', 'pwsh', '-NoProfile', '-Command', $body)
   Start-Process pwsh -ArgumentList $a -WorkingDirectory $dir -PassThru -WindowStyle Hidden
 }
@@ -36,18 +36,25 @@ function Start-Run([string]$dir, [string]$purpose, [string]$lane, [string]$body,
 # pwsh processes) a single pwsh startup alone can exceed 30 s. The bound is a tolerance, not an assertion of
 # speed - a caller that DOES assert speed still passes an explicit -sec.
 function Wait-For([scriptblock]$cond, [int]$sec = 90) { $t = 0; while ($t -lt ($sec * 4) -and -not (& $cond)) { Start-Sleep -Milliseconds 250; $t++ }; & $cond }
-# Wait until a ticket for $Purpose exists in the machine queue AND is NOT held (i.e. it is genuinely
-# WAITING). A plain "the ticket exists" wait is a race: the ticket can appear after the holder has
-# already released, and the scheduler then admits the wrong waiter (measured 2026-11-29). Returns
-# $true/$false, so a caller can still fail visibly if a waiter never queues.
-function Wait-ForWaiting([string]$Purpose, [int]$Sec = 60) {
-  [bool](Wait-For {
-    @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue |
-      ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } |
-      Where-Object { $_.purpose -eq $Purpose -and -not $_.held }).Count -ge 1
-  } $Sec)
-}
+# A waiter counts once its ticket exists in the machine queue AND is NOT held (genuinely WAITING). A plain "the ticket
+# exists" wait is a race: the ticket can appear after the holder has already released, and the scheduler then admits
+# the wrong waiter (measured 2026-11-29).
 $order = Join-Path $tmp 'order.log'
+# CAUSAL waits for case 1 (2026-12-25): until the condition holds OR the run's process has exited - after that nothing
+# can change - so the wait ends on an EVENT, not on a clock. `$HangSec` only bounds a HUNG process; a waiter that never
+# gets the machine is ended by its own queue timeout (-TimeoutMin 8). Release full run #2 (fdae5f4d) had the holder not
+# held after a 180 s tolerance, at the very start of the run, while a lone run on the same box was granted in 3.7 s:
+# a clock cannot tell slow from stuck, so the detail now says what each process did and what the queue held.
+function Get-MachineTickets { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { try { Get-Content $_.FullName -Raw | ConvertFrom-Json } catch { $null } } | Where-Object { $_ }) }
+function Wait-ForOrExit([scriptblock]$cond, $proc, [int]$HangSec = 600) {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while (-not (& $cond)) {
+    if ($proc.HasExited -or $sw.Elapsed.TotalSeconds -ge $HangSec) { return [bool](& $cond) }
+    Start-Sleep -Milliseconds 250
+  }
+  $true
+}
+function Get-ProcNote($p, [string]$name) { "$name " + $(if ($p.HasExited) { "exited code=$($p.ExitCode)" } else { 'running' }) }
 
 # 1. priority beats FIFO: with machineCap 1 held, a later quick/high waiter starts before an earlier batch waiter.
 # The holder releases ONLY when this test says so (sentinel file), after BOTH waiters are confirmed
@@ -56,17 +63,20 @@ $order = Join-Path $tmp 'order.log'
 # (measured 2026-11-29: suite red inside the land gate with fail=1 while it passed standalone).
 $release = Join-Path $tmp 'release'
 $h = Start-Run $repo 'holder' 'gate' "while (-not (Test-Path '$release')) { Start-Sleep -Milliseconds 250 }"
-$okHold = Wait-For { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -ge 1 } 180
+$hsw = [Diagnostics.Stopwatch]::StartNew()
+$okHold = Wait-ForOrExit { @(Get-MachineTickets | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -ge 1 } $h
+$holdSec = [int]$hsw.Elapsed.TotalSeconds
 $b = Start-Run $repo2 'batchy' 'batch' "Add-Content '$order' batch"
-$okB = Wait-ForWaiting 'batchy' 180
+$okB = Wait-ForOrExit { @(Get-MachineTickets | Where-Object { $_.purpose -eq 'batchy' -and -not $_.held }).Count -ge 1 } $b
 $g = Start-Run $repo2 'urgent' 'heavy' "Add-Content '$order' heavy" 40
-$okG = Wait-ForWaiting 'urgent' 180
+$okG = Wait-ForOrExit { @(Get-MachineTickets | Where-Object { $_.purpose -eq 'urgent' -and -not $_.held }).Count -ge 1 } $g
 # The order verdict below means something only if BOTH waiters were waiting when the holder let go. The three waits
 # used to be `| Out-Null`, so a waiter that had not queued yet - a pwsh start on this box takes 10-40 s at times - let
 # the release go ahead, the batch waiter took the machine alone and the heavy one then ran BESIDE it (DC-011 soft slot):
 # 'batch,heavy', undiagnosable (2026-12-25 full run, serial phase, both processes exit 0). The precondition is now its
-# own check, and its wait is a tolerance (Wait-For), never a verdict.
-Check 'priority fixture: the holder holds and both waiters are queued before the release' ($okHold -and $okB -and $okG) "holder=$okHold batchy=$okB urgent=$okG"
+# own check, and it waits on events (Wait-ForOrExit), never on a verdict clock.
+$pre = "holder=$okHold (held after ${holdSec}s) batchy=$okB urgent=$okG; $((Get-ProcNote $h 'holder'), (Get-ProcNote $b 'batchy'), (Get-ProcNote $g 'urgent') -join ', '); machine queue: $((Get-MachineTickets | ForEach-Object { "$($_.purpose):held=$($_.held)" }) -join ' ')"
+Check 'priority fixture: the holder holds and both waiters are queued before the release' ($okHold -and $okB -and $okG) $pre
 New-Item -ItemType File -Path $release -Force | Out-Null
 $h, $b, $g | ForEach-Object { $_.WaitForExit(90000) | Out-Null }
 $o = @(Get-Content $order -ErrorAction SilentlyContinue)
