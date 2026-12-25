@@ -72,7 +72,9 @@ EXIT  remote exit code; 3 = timed out waiting after submit; 4 = workspace unavai
   submitted (agentq falls back to local and skips this workspace until cloud-down/<ws>.json
   expires); 2 = usage. From the runner: 64 = it could not execute the work (e.g. an unsupported spec
   version); 65 = it refused a checkout that was not the submitted sha/delta/tree. 65 is also this
-  client's own exit for a result.json that is not this submission's (see ATTRIBUTION).
+  client's own exit for a result.json that is not this submission's (see ATTRIBUTION). 66 = this client's
+  exit for a result.json that says 0 while the log never got the runner's own `[devcloud] exit 0`
+  trailer, re-read 3 x 2 s (the final upload was lost): incomplete evidence, re-run - never a pass.
 #>
 $Ws = 'codai'; $Purpose = $null; $Lane = 'gate'; $TimeoutMin = 60; $RepoArg = $null; $NoPatch = $false
 $Status = $false; $Suspend = $false; $Json = $false; $Project = $null; $Zone = $null; $CtlProject = 'dragos-devcloud'; $NoInstall = $false
@@ -319,6 +321,40 @@ function Test-CloudResultAttribution {
     return [pscustomobject]@{ ok = $true; attribution = 'unattributed'; why = "${what}: accepted on the job id alone" }
   }
   [pscustomobject]@{ ok = $true; attribution = 'verified'; why = '' }
+}
+# F1 (2026-12-25, coordinator ba444d3f): an exit is the runner's word, the EVIDENCE is the log. Run
+# 20261225-101415-437f97 (EB1, ws-codai-b2) returned result.exit 0 while the log the bucket kept stopped INSIDE the
+# build-perf step: the runner's log uploads are unserialized and an older, shorter one can land last (25 of 1711 exit-0
+# runs in the 7 days to that date, one of which passed a land's pre-gate). The runner ends every log with its own line
+# `[devcloud] exit <n>` and appends nothing after it (cloud/runner-agent.mjs: append, flush, publish), so the log's
+# LAST non-empty line must be that trailer, and it must say result.exit. Pure.
+function Test-CloudEvidenceComplete([string]$Log, [int]$Exit) {
+  if (-not $Log) { return [pscustomobject]@{ ok = $false; why = 'the log is empty' } }
+  $trailerRe = '^\[devcloud\] exit (\d+)(?:[ \t]+\([^)\r\n]*\))?[ \t]*$'
+  $lines = @($Log -split "`r?`n" | Where-Object { "$_".Trim() })
+  $m = if ($lines.Count) { [regex]::Match("$($lines[-1])", $trailerRe) } else { $null }
+  if (-not $m -or -not $m.Success) {
+    if ([regex]::IsMatch($Log, '(?m)^\[devcloud\] exit \d+')) { return [pscustomobject]@{ ok = $false; why = "the log does not END with the runner's '[devcloud] exit' trailer (an earlier one is not the runner's last word) - the final log upload did not land" } }
+    return [pscustomobject]@{ ok = $false; why = "no '[devcloud] exit' trailer in the log ($($Log.Length) chars) - the runner's final log upload did not land" }
+  }
+  $n = [int]$m.Groups[1].Value
+  if ($n -ne $Exit) { return [pscustomobject]@{ ok = $false; why = "the log's last trailer says exit $n but result.json says exit $Exit" } }
+  [pscustomobject]@{ ok = $true; why = "'[devcloud] exit $n' ends the log" }
+}
+# The bounded wait for a late final upload: re-read the log up to -Tries times, -DelaySec apart, until it is complete.
+# -Reread returns the log text (a failure or $null is just "not yet"). Returns ok, why, the newest log and the re-reads.
+function Wait-CloudEvidenceComplete([string]$Log, [int]$Exit, [scriptblock]$Reread, [int]$Tries = 3, [double]$DelaySec = 2) {
+  $c = Test-CloudEvidenceComplete -Log $Log -Exit $Exit
+  $n = 0
+  while (-not $c.ok -and $n -lt $Tries) {
+    if ($DelaySec -gt 0) { Start-Sleep -Milliseconds ([int]($DelaySec * 1000)) }
+    $n++
+    $fresh = $null
+    try { $fresh = & $Reread } catch { $fresh = $null }
+    if ($fresh -and "$fresh".Length -ge "$Log".Length) { $Log = "$fresh" }
+    $c = Test-CloudEvidenceComplete -Log $Log -Exit $Exit
+  }
+  [pscustomobject]@{ ok = $c.ok; why = $c.why; log = $Log; rereads = $n }
 }
 function Write-Journal([hashtable]$e) {
   # `ts` MUST be ISO-8601 UTC: ONE non-ISO value poisons every reader (2026-11-29). This writer stamps
@@ -1291,6 +1327,21 @@ try {
     Write-Journal @{ event = 'cloud-stale-result'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; sha = $head; deltaDigest = $deltaDigest
       resultId = (& $rf 'id'); resultSha = (& $rf 'sha'); resultDeltaDigest = (& $rf 'deltaDigest'); resultExit = (& $rf 'exit'); runnerReason = $runnerReason; reason = $att.why }
   } elseif ($att.attribution -eq 'unattributed') { Out-Line "[agentq-cloud] $($att.why)" }
+  # F1: a claimed PASS must be proven by the log (Test-CloudEvidenceComplete). The final upload may still be in flight,
+  # so the log is re-read (3 x 2 s) before the run is called incomplete: exit 66 - re-run, not the command's verdict -
+  # never the 0 that result.json reported. Only an exit 0 is judged: a non-zero exit is not a pass either way.
+  $evidenceWhy = ''
+  if ($att.ok -and $exitCode -eq 0) {
+    $done = Wait-CloudEvidenceComplete -Log $logTxt -Exit 0 -Reread { Read-Gcs "$Bucket/jobs/$id/log" }
+    if ($done.log -and $done.log.Length -gt "$logTxt".Length) { [Console]::Out.Write($done.log.Substring("$logTxt".Length)) }
+    $logTxt = $done.log
+    if (-not $done.ok) {
+      $evidenceWhy = $done.why
+      $exitCode = 66
+      Out-Line "[agentq-cloud] EVIDENCE INCOMPLETE for ${id}: result.json says exit 0, but $($done.why) (re-read $($done.rereads)x) - exit 66: re-run, this is not the command's verdict"
+      Write-Journal @{ event = 'cloud-evidence-incomplete'; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; sha = $head; resultExit = 0; logChars = "$logTxt".Length; rereads = $done.rereads; reason = $done.why }
+    }
+  }
   $ev = if ($exitCode -eq 0) { 'cloud-done' } else { 'cloud-fail' }
   $j = @{ event = $ev; resource = "cloud:$Ws"; repo = $repoName; purpose = $Purpose; lane = $Lane; kind = 'cloud'; id = $id; command = $cmd
     exit = $exitCode; waitSec = $waitSec; submitSec = $submitSec; holdSec = [double]$result.durSec; durSec = [math]::Round(($end - $t0).TotalSeconds, 1)
@@ -1300,6 +1351,7 @@ try {
   # A failing run must NAME WHY (see Get-CloudFailReason): this path used to write no reason at all, which
   # is where 1007 of the 1062 empty `cloud-fail` rows came from.
   if ($ev -eq 'cloud-fail') { $j.reason = Get-CloudFailReason -Exit $exitCode -Phases $result.phases -Refusal $(if (-not $att.ok) { "the result was not this submission's: $($att.why)" } elseif ($runnerReason) { "the runner refused the job: $runnerReason" } else { '' }) }
+  if ($evidenceWhy) { $j.reason = "evidence incomplete: result.json said exit 0 but $evidenceWhy - re-run, not the command's verdict" }
   Write-Journal $j
   $ph = $result.PSObject.Properties['phases']; $ph = if ($ph) { $ph.Value } else { $null }
   $P = { param($n) if ($ph -and $ph.PSObject.Properties[$n]) { $ph.$n } else { '-' } }
