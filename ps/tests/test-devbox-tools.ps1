@@ -28,21 +28,21 @@ try {
   [IO.File]::WriteAllText((Join-Path $r 'node_modules\x\i.js'), "junk`n")
   $headBefore = (git -C $r rev-parse HEAD).Trim(); $statusBefore = @(git -C $r status --porcelain) -join '|'
   $o = & pwsh -NoProfile -File (Join-Path $Bin 'git-publish.ps1') -Path $r -Branch 'wip/snap-test' -WtRoot (Join-Path $tmp 'nowt') 2>&1 | Out-String
-  $snap = git -C (Join-Path $tmp 'pub.git') rev-parse --verify -q 'refs/heads/wip/snap-test'
+  $snap = git --git-dir (Join-Path $tmp 'pub.git') rev-parse --verify -q 'refs/heads/wip/snap-test'
   Check 'publish: snapshot branch pushed' ([bool]$snap) $o
-  $files = if ($snap) { @(git -C (Join-Path $tmp 'pub.git') ls-tree -r --name-only $snap) } else { @() }
-  Check 'publish: snapshot has the uncommitted files' (($files -contains 'new.txt') -and ((git -C (Join-Path $tmp 'pub.git') show "${snap}:a.txt") -eq 'changed'))
+  $files = if ($snap) { @(git --git-dir (Join-Path $tmp 'pub.git') ls-tree -r --name-only $snap) } else { @() }
+  Check 'publish: snapshot has the uncommitted files' (($files -contains 'new.txt') -and ((git --git-dir (Join-Path $tmp 'pub.git') show "${snap}:a.txt") -eq 'changed'))
   Check 'publish: node_modules never committed' (-not ($files | Where-Object { $_ -like 'node_modules/*' }))
   Check 'publish: HEAD untouched' ((git -C $r rev-parse HEAD).Trim() -eq $headBefore)
   Check 'publish: .gitignore baseline + secrets un-ignore last' ((Get-Content (Join-Path $r '.gitignore') | Select-Object -Last 1) -eq '!secrets/**/*.enc')
   $o2 = & pwsh -NoProfile -File (Join-Path $Bin 'git-publish.ps1') -Path $r -Branch 'wip/snap-test' -WtRoot (Join-Path $tmp 'nowt') 2>&1 | Out-String
-  $snap2 = git -C (Join-Path $tmp 'pub.git') rev-parse --verify -q 'refs/heads/wip/snap-test'
-  Check 'publish: rerun fast-forwards (snapshot 1 is an ancestor)' ($snap2 -and ((git -C (Join-Path $tmp 'pub.git') merge-base --is-ancestor $snap $snap2) -or $LASTEXITCODE -eq 0)) $o2
+  $snap2 = git --git-dir (Join-Path $tmp 'pub.git') rev-parse --verify -q 'refs/heads/wip/snap-test'
+  Check 'publish: rerun fast-forwards (snapshot 1 is an ancestor)' ($snap2 -and ((git --git-dir (Join-Path $tmp 'pub.git') merge-base --is-ancestor $snap $snap2) -or $LASTEXITCODE -eq 0)) $o2
   # secrets without an age key: refused, never committed in clear
   $r2 = NewRepo 'pubsec'
   [IO.File]::WriteAllText((Join-Path $r2 '.env'), "DEMO=1`n")   # detected by file name, content irrelevant
   $o3 = & pwsh -NoProfile -File (Join-Path $Bin 'git-publish.ps1') -Path $r2 -AgeKeyFile (Join-Path $tmp 'nokey.txt') -WtRoot (Join-Path $tmp 'nowt') 2>&1 | Out-String
-  Check 'publish: .env without age key is refused' (($o3 -match 'no age key') -and -not (git -C (Join-Path $tmp 'pubsec.git') for-each-ref --format='%(refname)' 'refs/heads/wip')) $o3
+  Check 'publish: .env without age key is refused' (($o3 -match 'no age key') -and -not (git --git-dir (Join-Path $tmp 'pubsec.git') for-each-ref --format='%(refname)' 'refs/heads/wip')) $o3
   # active shared clone refused
   New-Item -ItemType Directory -Force (Join-Path $tmp 'wt2\pub') | Out-Null
   $o4 = & pwsh -NoProfile -File (Join-Path $Bin 'git-publish.ps1') -Path $r -WtRoot (Join-Path $tmp 'wt2') 2>&1 | Out-String
@@ -53,10 +53,10 @@ try {
   [IO.File]::WriteAllText((Join-Path $w 'a.txt'), "wip`n")
   $idxBefore = (Get-FileHash (Join-Path $w '.git\index')).Hash
   $o = & pwsh -NoProfile -File (Join-Path $Bin 'git-wip-snapshot.ps1') -Repo $w -HostName 'testhost' -AgeKeyFile (Join-Path $tmp 'nokey.txt') 2>&1 | Out-String
-  $ref = git -C (Join-Path $tmp 'wip.git') rev-parse --verify -q 'refs/wip/testhost/main/latest'
+  $ref = git --git-dir (Join-Path $tmp 'wip.git') rev-parse --verify -q 'refs/wip/testhost/main/latest'
   Check 'wip: ref pushed to private (non-GitHub) origin' ([bool]$ref) $o
   Check 'wip: index untouched' ((Get-FileHash (Join-Path $w '.git\index')).Hash -eq $idxBefore)
-  Check 'wip: worktree change captured' ($ref -and (git -C (Join-Path $tmp 'wip.git') show "${ref}:a.txt") -eq 'wip')
+  Check 'wip: worktree change captured' ($ref -and (git --git-dir (Join-Path $tmp 'wip.git') show "${ref}:a.txt") -eq 'wip')
   $o = & pwsh -NoProfile -File (Join-Path $Bin 'git-wip-snapshot.ps1') -Repo $w -HostName 'testhost' -AgeKeyFile (Join-Path $tmp 'nokey.txt') 2>&1 | Out-String
   Check 'wip: unchanged tree not pushed again' ($o -match 'unchanged') $o
 

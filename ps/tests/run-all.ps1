@@ -345,8 +345,35 @@ $suites = [ordered]@{
   #  - slot takeover chat: a take-over is announced per CHAT, not per session, so a sibling chat of the
   #    same session can no longer reset a slot over another chat's unsaved work in silence.
   'takeover chat'   = @('-File', (Join-Path $PSScriptRoot 'test-slot-takeover-chat.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
-  #  - lease fresh work: an unleased task slot with fresh unsaved work is handed out last.
+  #  - lease fresh work: an unleased task slot with fresh unsaved work is never handed out (B2: quarantined).
   'lease fresh work' = @('-File', (Join-Path $PSScriptRoot 'test-lease-fresh-work.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'), '-Guard', (Join-Path $hooks 'guard-tooluse.ps1'))
+  # 2026-12-24 (ADR 0017, the agentq reliability fixes B1-B6): each suite is red on the engine before its fix.
+  #  - lease session liveness (B1): a dead owner PID is not a dead holder - a lease follows its holder SESSION.
+  #  - slot quarantine (B2): a dirty slot whose lease ended under its holder is never handed to a new lease.
+  #  - land topic ref (B3): land resolves local vs origin/<topic> by ancestry, refuses a divergence (exit 5) and an
+  #    empty land of a published topic.
+  #  - land share lock (B4): the land slot is exempt from the share, the lock is not taken while a live land holds
+  #    the slot, and the slot wait inside the lock is bounded and heart-beaten.
+  #  - land holder reap (B4 extension, B4c): a holder whose gate or push is running is never reaped as STALLED or
+  #    FUTILE, and a reaped holder stops before the push.
+  #  - land batch faults (B5, B6): an environment push failure is exit 12 (never a conflict), a restricted holder
+  #    absorbs no toolchain topic, and a stale-base member alone is refused while the batch lands.
+  'lease session liveness' = @('-File', (Join-Path $PSScriptRoot 'test-lease-session-liveness.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'slot quarantine' = @('-File', (Join-Path $PSScriptRoot 'test-agentq-slot-quarantine.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land topic ref'  = @('-File', (Join-Path $PSScriptRoot 'test-land-topic-ref.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land share lock' = @('-File', (Join-Path $PSScriptRoot 'test-land-share-lock.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land holder reap' = @('-File', (Join-Path $PSScriptRoot 'test-land-holder-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  'land batch faults' = @('-File', (Join-Path $PSScriptRoot 'test-land-batch-faults.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25 (ADR 0017 addendum, P1): a lease survives an app restart - the app's own session events and a
+  # restart grace keep an app session's lease alive after its owner pid died - and a chat id can no longer move an
+  # app session's slot to another session (the 23:03:08Z D7 hand-back, reproduced).
+  'restart liveness' = @('-File', (Join-Path $PSScriptRoot 'test-lease-restart-liveness.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-24 (ADR 0018, P0): worktree.ps1 prune/migrate/relocate/remove never touch a Copilot app session's
+  # worktree (a path under copilot-worktrees / CopilotCodingHome), and the hourly prune task runs its destructive
+  # steps only with worktreePruneTask: true (otherwise a -WhatIf dry run) while its housekeeping always runs.
+  'worktree app guard' = @('-File', (Join-Path $PSScriptRoot 'test-worktree-app-guard.ps1'), '-Bin', $bin)
+  # 2026-12-24 (ADR 0019): the gate cache - a land pays one gate verdict for its suite inputs, not three.
+  'gate cache'      = @('-File', (Join-Path $PSScriptRoot 'test-gate-cache.ps1'), '-Bin', $bin)
   #  - args comma: `pwsh -File agentq.ps1 -Repo a,b` binds ONE comma-containing string, so a filter built
   #    from it matches nothing and reads as "no such work"; the single-value parameters now refuse it.
   'args comma'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-args-comma.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
@@ -639,6 +666,9 @@ function Complete-Suite($Job) {
 }
 # one result line per suite (+ FAIL lines, + the tail of the log when a suite died without a FAIL line)
 function Report-Suite([string]$Name, [int]$Code, [bool]$TimedOut, [int]$Sec, [string[]]$Lines, [string]$LogPath, [string]$T0 = '', [string]$T1 = '') {
+  # ADR 0019 D2: remember how long each suite took, so the next pooled run can start the longest first. Saved
+  # as each suite finishes, so an interrupted run still informs the next one.
+  if ($null -ne $script:SuiteSecs -and $Name) { $script:SuiteSecs[$Name] = $Sec; Save-SuiteSecs }
   # A process that never INITIALISED is not a verdict about the code (see the RETRY block at the end of the
   # run): 0xC0000142 STATUS_DLL_INIT_FAILED / 0xC0000140 is what the box returns when it cannot create the
   # process at all. Remember the name so the suite can be re-run serially after the pool drains.
@@ -732,6 +762,39 @@ $total = [Diagnostics.Stopwatch]::StartNew()
 # (2026-11-20: a 35-min full run was edited while it ran; without this the record would have claimed
 # "green" for code the suites never saw).
 $hashAtStart = Get-SourceHash
+# ADR 0019: a FULL green run is also a gate verdict for its content (ps/bin/agentq-gate-cache.ps1), so the
+# land gates of the same content - pre-gate, a second round, the in-queue gate - become a lookup.
+# Condition (b) (coordinator ba444d3f, 2026-12-25): only a FULL run records - every suite, or the repo's
+# whole gate list (-RepoSuites, which is what `gate.ps1 -LocalOnly` runs when it cannot prove a narrowing).
+# -Only, -Skip and AGENTQ_TEST_SKIP make a narrowed run, and a narrowed run never records. Fingerprinted
+# HERE, before any suite runs, and re-checked at the end exactly like the green record.
+$gateCache = $null
+$gcFullRun = (-not $onlyNames.Count) -and (-not $skipWhy.Count)
+$gcGateList = [bool]$RepoSuites -and (-not $skipWhy.Count)
+if ($env:AGENTQ_GATE_NO_CACHE -eq '1') { }
+elseif (-not ($gcFullRun -or $gcGateList)) { Write-Host 'gate cache: this run records no gate verdict - narrowed (-Only, -Skip or AGENTQ_TEST_SKIP); only a full run or the full gate list records' }
+else {
+  $gcModule = Join-Path $bin 'agentq-gate-cache.ps1'
+  if (Test-Path -LiteralPath $gcModule) {
+    try {
+      . $gcModule
+      $gcCfgPath = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $bin 'agentq-config.json' }
+      $gcCfg = Get-Content -LiteralPath $gcCfgPath -Raw | ConvertFrom-Json -AsHashtable
+      # the repo NAME (the leaf of the git common dir's parent), as -RepoSuites resolves it: a slot names its repo
+      $gcTop = Split-Path -Parent $root
+      $gcKey = ''
+      $gcCommon = "$(& git -C $gcTop rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
+      if ($LASTEXITCODE -eq 0 -and $gcCommon -and (Test-Path -LiteralPath $gcCommon)) { $gcKey = Split-Path (Split-Path ($gcCommon -replace '/', '\') -Parent) -Leaf }
+      $gcScope = if ($gcKey) { Get-AqGateCacheScope $gcCfg $gcKey } else { $null }
+      if ($gcScope) {
+        $gcFp = Get-AqGateFingerprint $gcTop $gcScope
+        $gcSource = if ($gcFullRun) { 'run-all full' } else { 'run-all -RepoSuites (full gate list)' }
+        if ($gcFp) { $gateCache = @{ key = $gcKey; top = $gcTop; scope = $gcScope; fp = $gcFp; ttl = (Get-AqGateCacheTtlHours $gcCfg); source = $gcSource } }
+        else { Write-Host "gate cache: this run records no gate verdict - uncommitted or untracked changes in $(Format-AqGateExclude $gcScope)" }
+      }
+    } catch { Write-Host "gate cache: unavailable ($($_.Exception.Message))"; $gateCache = $null }
+  }
+}
 # Suites that must own the machine: they install, reap terminals, interrupt a shell or rewrite git state.
 # Under -Parallel they are a barrier - the pool drains, they run alone, the pool resumes.
 # `agentq v3` joined 2026-12-01: it asserts QUEUE-ORDER and a "waiter holds nothing while the machine is
@@ -761,7 +824,17 @@ $hashAtStart = Get-SourceHash
 # own AGENTQ_HOME+CODAI_WT_ROOT (temp), so serialising it did not help; running it POOLED (its historical
 # mode, where it was green) avoids the barrier hang. If it goes red under load it fails FAST instead of
 # stalling the whole gate, which is the property a land gate needs.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout')
+# `land share lock` and `land holder reap` joined 2026-12-24 (ADR 0017): they measure a land's heartbeat, its bounded
+# slot wait and a reaper's verdict on real processes in seconds, so a churning pool reads as a stalled holder.
+# `jobs` joined 2026-12-25 for the same reason: it bounds wait-job in seconds on real child processes. Pooled, two runs
+# went red on four of its timing checks (the cloud-placement 3 s window, the bound + startup check, and auto-bind plus
+# the wake metric off one 2 s job), while it was 93/93 green alone (224 s). It is not in the land gate list, so this
+# costs a full run ~4 serial minutes and a land nothing.
+# `runbuild cloud aware` joined 2026-12-25: its h-section judges run-build's 3 s marker and 9 s hard window on real child
+# processes that run BelowNormal. Pooled, on a box reading ~90 % CPU busy, release full runs #3 and #4 went red there
+# (a burner and a resuming child were starved past those windows), while the section was green alone (98 s). Its
+# verdicts are now causal (the children's own CPU trace and print times); serial cuts the pool's own share of that load.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land share lock', 'land holder reap', 'jobs', 'runbuild cloud aware')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
@@ -812,6 +885,39 @@ function Drain-Pool {
     $script:running = @($script:running | Where-Object { $_ -ne $j })
     if (Finish-Suite $j) { $script:bad += $j.Name }
   }
+}
+# ADR 0019 D2 (2026-12-24): under -Parallel the ORDER is the schedule. A serial-only suite drained the WHOLE pool
+# where it sat in the table - up to n-1 idle workers waiting for the slowest running suite, ~13 times in a full
+# run - and a long suite that happened to start last set the finish time. Now the serial-only suites run FIRST
+# (alone and one after another, in table order - exactly as before, only earlier), and the pool starts
+# LONGEST-first by the durations the last pooled run recorded (unknown ones first: they may be long). Which
+# suites run, their isolation, their verdicts and the BARRIER lines are unchanged; only WHEN each one starts
+# moves. -Parallel 1 keeps the table order.
+$script:SuiteSecs = @{}
+$suiteSecFile = Join-Path $(if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }) 'suite-seconds.json'
+# Merged into the file (other suites' durations stay), written atomically; a failed write only costs order.
+function Save-SuiteSecs {
+  try {
+    $secMerged = @{}
+    if (Test-Path -LiteralPath $suiteSecFile) {
+      try { $secOld = Get-Content -LiteralPath $suiteSecFile -Raw | ConvertFrom-Json -AsHashtable; if ($secOld -is [Collections.IDictionary]) { foreach ($sk in $secOld.Keys) { $secMerged[$sk] = $secOld[$sk] } } } catch { }
+    }
+    foreach ($sk in $script:SuiteSecs.Keys) { $secMerged[$sk] = $script:SuiteSecs[$sk] }
+    New-Item -ItemType Directory -Force (Split-Path -Parent $suiteSecFile) | Out-Null
+    $secTmp = "$suiteSecFile.$PID.tmp"
+    [IO.File]::WriteAllText($secTmp, ($secMerged | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $secTmp -Destination $suiteSecFile -Force
+  } catch { }
+}
+if ($usePool) {
+  $prevSecs = $null
+  try { if (Test-Path -LiteralPath $suiteSecFile) { $prevSecs = Get-Content -LiteralPath $suiteSecFile -Raw | ConvertFrom-Json -AsHashtable } } catch { $prevSecs = $null }
+  if (-not ($prevSecs -is [Collections.IDictionary])) { $prevSecs = @{} }
+  $barrierFirst = @($selected | Where-Object { $serialOnly -contains $_ })
+  $poolRest = @($selected | Where-Object { $serialOnly -notcontains $_ })
+  $poolUnknown = @($poolRest | Where-Object { -not $prevSecs.Contains($_) })
+  $poolKnown = @($poolRest | Where-Object { $prevSecs.Contains($_) } | Sort-Object { $(try { [double]$prevSecs[$_] } catch { 0.0 }) } -Descending)
+  $selected = @($barrierFirst) + @($poolUnknown) + @($poolKnown)
 }
 foreach ($k in $selected) {
   $a = $suites[$k]
@@ -911,5 +1017,19 @@ if (-not $onlyNames.Count -and -not $skipWhy.Count -and -not $skipped) {
     Write-Host "green record: $greenFile"
     }
   } catch { Write-Host "green record: not written ($($_.Exception.Message))" }
+}
+# The gate-cache record (condition b): every selected suite ran (nothing skipped, not even a missing file)
+# and passed - a red run exited above - on the content fingerprinted before the first suite started.
+if ($gateCache) {
+  if ($skipped) { Write-Host "gate cache: NOT recorded - $skipped suite(s) were skipped, so this is not a full run" }
+  else {
+    try {
+      $gcNow = Get-AqGateFingerprint $gateCache.top $gateCache.scope
+      if (-not $gcNow -or $gcNow.key -ne $gateCache.fp.key) { Write-Host 'gate cache: NOT recorded - the content changed while the suites ran' }
+      elseif (Write-AqGateGreen $gateCache.key $gateCache.fp @($selected) $gateCache.source ([int][math]::Round($total.Elapsed.TotalSeconds)) $gateCache.ttl) {
+        Write-Host "gate cache: recorded and journaled - this content passed all $ran suites ($(Format-AqGateFingerprint $gateCache.fp)); a land gate of it is a lookup"
+      } else { Write-Host 'gate cache: NOT recorded - the journal could not take the gate-cache-record line (a record must be on the journal)' }
+    } catch { Write-Host "gate cache: not recorded ($($_.Exception.Message))" }
+  }
 }
 Write-Host 'ALL SUITES PASS'; exit 0

@@ -70,8 +70,19 @@ $sleeper | Stop-Process -Force -ErrorAction SilentlyContinue
 #     only bounds out at -MaxSec (exit 3).
 $lb1 = Join-Path $tmp 'flat-burn.log'
 Set-Content -LiteralPath $lb1 -Value 'starting; silent while the child works'
-$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'while($true){1+1}' -WindowStyle Hidden -PassThru
-Start-Sleep -Milliseconds 400
+# `$null =`: the burner must burn CPU, not print. `while($true){1+1}` wrote `2` to its console on every turn, so
+# it ran at the console's pace - measured 2026-12-25 with ~270 consoles on the box: ~0.02 core (0.5 s CPU in
+# 23 s), below the 0.25-core bar, and wait-job rightly called that tree idle (the `jobs` red of the 23:28Z full
+# run, red alone too). Silent, the same loop takes 0.66-0.96 core: a tree that really burns, as the check says.
+$burnStart = Join-Path $tmp 'flat-burn.started'
+# The burner marks its own start as its FIRST statement, and the check begins only once that marker exists: a
+# precondition, waited for and checked, never a bound. The case used to sleep 400 ms and judge a tree whose pwsh had
+# not reached its loop yet - idle and silent, so wait-job rightly said STALLED (release full run #6, serial: the tree
+# held only the burner's conhost, 0.1 s CPU; a pwsh start takes 10-40 s at times on this box).
+$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "[IO.File]::WriteAllText('$burnStart', '1'); while(`$true){`$null = 1+1}" -WindowStyle Hidden -PassThru
+$bsw = [Diagnostics.Stopwatch]::StartNew()
+while (-not (Test-Path -LiteralPath $burnStart) -and -not $burn.HasExited -and $bsw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
+Check 'precondition: the burner reached its loop before the check' (Test-Path -LiteralPath $burnStart) "burner pid $($burn.Id) exited=$($burn.HasExited) after $([math]::Round($bsw.Elapsed.TotalSeconds, 1)) s"
 $r = Run-Wait @('-Log', $lb1, '-Done', 'DONE', '-Pid', "$($burn.Id)", '-EveryS', '0.2', '-StallSec', '1.5', '-MaxSec', '6')
 Check 'flat log + CPU-burning tree is NOT STALLED (no exit 2)' ($r.code -ne 2) "code=$($r.code) $($r.out)"
 Check 'a silent-but-working tree prints the one-line "quiet but working" notice' ($r.out -match 'quiet but working') $r.out
@@ -450,19 +461,26 @@ Remove-Item Env:RUN_BUILD_NO_AGENTQ
 Check 'run-build child with a prompt finishes (stdin = empty file)' ($rbCode -eq 0 -and $rbOut -match 'built' -and $rbOut -match 'after-prompt') "code=$rbCode $rbOut"
 
 # --- WEDGED: run-build writes <ticket>.wedged, agentq status shows WEDGED ----------------------------
+# CAUSAL (2026-12-24): the silent child was `ping -n 30` - a 29 s window. Under a loaded pool (-Parallel 8, 99 %
+# CPU) the chain's start-up, run-build's first process sweep (5-12 s under load, subtracted from the silence by
+# design) and the 3 s verdict used most of it, each `agentq status` poll cost seconds, and the run ended before
+# a poll saw the marker (the full run's last status read 'QUEUES: idle'). The child now stays silent far longer
+# than the poll deadline, the poll stops as soon as the verdict is seen (or the holder is gone), and the test
+# kills the tree itself. The assertion is unchanged; only the race against a fixed timer is gone.
 $rbs = Join-Path $tmp 'rb-wedge.ps1'
-Set-Content -LiteralPath $rbs -Value "& '$rb' -Command 'echo start & ping -n 30 127.0.0.1 >nul' -Root '$repo' -WedgeMin 0.05"
+Set-Content -LiteralPath $rbs -Value "& '$rb' -Command 'echo start & ping -n 601 127.0.0.1 >nul' -Root '$repo' -WedgeMin 0.05"
 $h = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $aq, 'run', '-Resource', 'build', '-Purpose', 'wedge-test', '-MinFreeGB', '0', '-Repo', $repo, '--', 'pwsh', '-NoProfile', '-File', $rbs) -WorkingDirectory $repo -WindowStyle Hidden -PassThru
 $seen = $false; $st = ''
-for ($k = 0; $k -lt 80 -and -not $seen; $k++) {
+$wedgeDeadline = (Get-Date).AddSeconds(300)
+while (-not $seen -and (Get-Date) -lt $wedgeDeadline -and -not $h.HasExited) {
   Start-Sleep -Milliseconds 500
   $st = (& pwsh -NoProfile -File $aq status -Repo $repo) -join "`n"
   $seen = $st -match 'WEDGED\(\d+m\)'
 }
-Check 'agentq status shows WEDGED for a holder whose build log went silent' $seen $st
+Check 'agentq status shows WEDGED for a holder whose build log went silent' $seen "holderExited=$($h.HasExited) :: $st"
 $wf = @(Get-ChildItem (Join-Path $env:AGENTQ_HOME 'queues') -Recurse -Filter '*.wedged' -File -ErrorAction SilentlyContinue)
 Check 'wedged sidecar names the build log' ($wf.Count -ge 1 -and ((Get-Content $wf[0].FullName -Raw) -match 'build-logs'))
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match [regex]::Escape($rbs) -or $_.CommandLine -match 'ping -n 30 127' } | ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match [regex]::Escape($rbs) -or $_.CommandLine -match 'ping -n 601 127\.0\.0\.1' } | ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>&1 | Out-Null }
 $h | Stop-Process -Force -ErrorAction SilentlyContinue
 $h.WaitForExit(10000) | Out-Null
 Start-Sleep 1

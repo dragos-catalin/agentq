@@ -59,19 +59,40 @@ $rc = Run $other @('-Where', 'auto') $localCmd
 Check 'auto without workspace stays local' ($rc -eq 0 -and (Calls).Count -eq $n) "rc=$rc"
 
 # 5. auto: build:machine full (cap 1 held by a sleeper in the other repo) -> cloud.
-$h = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $Aq, 'run', '-Resource', 'build', '-Purpose', 'holder', '-MinFreeGB', '0', '-Repo', $other, '--', 'pwsh', '-NoProfile', '-Command', 'Start-Sleep -Seconds 20') -PassThru -WindowStyle Hidden
+# The holder holds until THIS test releases it (case 6), never on a clock: release full run #8 (pooled, the box at
+# 100 % CPU) had the old 20 s sleeper - behind two process starts of 10-40 s each here at times - still holding when
+# case 6's local run hit its own 1 min queue bound (rc 3). Both cases wait for events now: the machine provably full
+# before case 5, case 6's local run provably queued before the holder is released; 600 s only bounds a hung process.
+$relH = Join-Path $tmp 'release-holder'
+$h = Start-Process pwsh -ArgumentList @('-NoProfile', '-File', $Aq, 'run', '-Resource', 'build', '-Purpose', 'holder', '-MinFreeGB', '0', '-Repo', $other, '--', 'pwsh', '-NoProfile', '-Command', "`$d = (Get-Date).AddMinutes(10); while (-not (Test-Path '$relH') -and (Get-Date) -lt `$d) { Start-Sleep -Milliseconds 250 }") -PassThru -WindowStyle Hidden
 $mq = Join-Path $env:AGENTQ_HOME 'queues\build_machine'
-$t = 0; while ($t -lt 80 -and -not @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.held }).Count) { Start-Sleep -Milliseconds 250; $t++ }
+function MachineTickets { @(Get-ChildItem $mq -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { try { Get-Content $_.FullName -Raw | ConvertFrom-Json } catch { $null } } | Where-Object { $_ }) }
+$swH = [Diagnostics.Stopwatch]::StartNew()
+while (-not @(MachineTickets | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -and -not $h.HasExited -and $swH.Elapsed.TotalSeconds -lt 600) { Start-Sleep -Milliseconds 250 }
+Check 'precondition: the machine is full (the holder holds build:machine)' (@(MachineTickets | Where-Object { $_.purpose -eq 'holder' -and $_.held }).Count -ge 1) "holder exited=$($h.HasExited) after $([int]$swH.Elapsed.TotalSeconds) s"
 $rc = Run $repo @('-Where', 'auto') 'pnpm typecheck'
 Check 'auto with full machine goes cloud' ($rc -eq 0 -and (Calls).Count -eq $n + 1) "rc=$rc calls=$((Calls).Count)"
 Check 'auto reason names the full machine' (@(Journal | Where-Object { $_.event -eq 'placement' -and "$($_.reason)" -match 'build:machine full' }).Count -ge 1) ''
 
-# 6. AGENTQ_WHERE=local opts out even while the machine is full (runs/queues locally -> no stub call).
+# 6. AGENTQ_WHERE=local opts out even while the machine is full (runs/queues locally -> no stub call). A watcher thread
+# releases the holder only once this run is provably QUEUED locally, so the run then gets the machine and runs. The
+# watcher waits on $stopRel, so it always ends by itself and is never stopped asynchronously (PowerShell 7.6 #28299).
 $env:AGENTQ_WHERE = 'local'
 $n = (Calls).Count
+$stopRel = [Threading.ManualResetEventSlim]::new($false)
+$relJob = Start-ThreadJob -ArgumentList $mq, $relH, $stopRel -ScriptBlock {
+  param($q, $rel, $stop)
+  while (-not $stop.Wait(250)) {
+    $w = @(Get-ChildItem $q -Filter '*.json' -ErrorAction SilentlyContinue | ForEach-Object { try { Get-Content $_.FullName -Raw | ConvertFrom-Json } catch { $null } } | Where-Object { $_ -and $_.purpose -eq 'cloudtest' -and -not $_.held })
+    if ($w.Count) { [IO.File]::WriteAllText($rel, '1'); return 'holder released once the local run was queued' }
+  }
+  'the local run was never seen queued'
+}
 $rc = Run $repo @() $localCmd
+$stopRel.Set(); $relWhy = "$(Receive-Job $relJob -Wait -AutoRemoveJob)"
 Remove-Item Env:AGENTQ_WHERE
-Check 'AGENTQ_WHERE=local opts out' ($rc -eq 0 -and (Calls).Count -eq $n) "rc=$rc"
+Check 'AGENTQ_WHERE=local opts out' ($rc -eq 0 -and (Calls).Count -eq $n) "rc=$rc ($relWhy)"
+[IO.File]::WriteAllText($relH, '1')
 Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue
 
 # 7. auto: a non-build kind (e2e) stays local even with history; long typecheck history -> cloud.

@@ -41,13 +41,21 @@ function Start-Live {
   return $p
 }
 function Get-DeadPid {
+  # The pid AND the start time it had. A real lease always records `procStart`, and a fixture that does not cannot
+  # survive pid reuse: on a box with ~1,100 processes and heavy churn Windows hands an exited pid to a new process
+  # within seconds, and with `procStart = $null` agentq-reclaim then sees a LIVE pid it cannot date and correctly
+  # fails closed ("owner pid state unprovable") - measured 2026-12-25, case d red in a pooled run while its apply
+  # phase, seconds later, released the same lease as "owner pid gone". With the start time recorded a reused pid
+  # reads as `recycled`, which is the right verdict for a dead owner.
   for ($i = 0; $i -lt 6; $i++) {
     $p = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'exit 0' -PassThru -WindowStyle Hidden
-    $id = $p.Id; $p.WaitForExit()
+    $id = $p.Id; $st = $null
+    try { $st = $p.StartTime.ToUniversalTime().ToString('o') } catch { $st = $null }
+    $p.WaitForExit()
     Start-Sleep -Milliseconds 120
-    if (-not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { return $id }
+    if ($st -and -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { return [pscustomobject]@{ Id = $id; Start = $st } }
   }
-  return 0
+  return [pscustomobject]@{ Id = 0; Start = $null }
 }
 
 # One standalone repo (leaf name == slot name -> the repo name agentq resolves), one lease file under
@@ -104,19 +112,28 @@ try {
   [void](Write-Lease 'relidle' @{ leaseId = 'lc1'; repo = 'relidle'; slot = 'relidle'; role = 'task'; path = $slotC; branch = ''; purpose = 'alive+clean+pushed+idle'; session = 'sib'; pid = $liveC.Id; procStart = $liveC.StartTime.ToUniversalTime().ToString('o'); created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @() })
 
   $deadD = Get-DeadPid; $slotD = New-SlotRepo 'reldead' 'dirty'   # dirty -> the release must produce a real backup ref
-  [void](Write-Lease 'reldead' @{ leaseId = 'ld1'; repo = 'reldead'; slot = 'reldead'; role = 'task'; path = $slotD; branch = ''; purpose = 'dead pid'; session = 'sib'; pid = $deadD; procStart = $null; created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @() })
+  [void](Write-Lease 'reldead' @{ leaseId = 'ld1'; repo = 'reldead'; slot = 'reldead'; role = 'task'; path = $slotD; branch = ''; purpose = 'dead pid'; session = 'sib'; pid = $deadD.Id; procStart = $deadD.Start; created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @() })
 
   $liveE = Start-Live; $slotE = New-SlotRepo 'relrecycled' 'clean-pushed'
   [void](Write-Lease 'relrecycled' @{ leaseId = 'le1'; repo = 'relrecycled'; slot = 'relrecycled'; role = 'task'; path = $slotE; branch = ''; purpose = 'recycled pid'; session = 'sib'; pid = $liveE.Id; procStart = [DateTime]::UtcNow.AddHours(-1).ToString('o'); created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @() })
 
   $deadF = Get-DeadPid; $slotF = New-SlotRepo 'keeppregate' 'clean-pushed'
-  [void](Write-Lease 'keeppregate' @{ leaseId = 'lf1'; repo = 'keeppregate'; slot = 'keeppregate'; role = 'task'; path = $slotF; branch = ''; purpose = 'future pre-gate'; session = 'sib'; pid = $deadF; procStart = $null; created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @(); pregatePid = 999998; pregateUntil = [DateTime]::UtcNow.AddHours(1).ToString('o') })
+  [void](Write-Lease 'keeppregate' @{ leaseId = 'lf1'; repo = 'keeppregate'; slot = 'keeppregate'; role = 'task'; path = $slotF; branch = ''; purpose = 'future pre-gate'; session = 'sib'; pid = $deadF.Id; procStart = $deadF.Start; created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @(); pregatePid = 999998; pregateUntil = [DateTime]::UtcNow.AddHours(1).ToString('o') })
 
   $gdir = Join-Path $env:AGENTQ_HOME 'leases\garbage'; New-Item -ItemType Directory -Force $gdir | Out-Null
   [IO.File]::WriteAllText((Join-Path $gdir 'garbage.json'), '{ this is not json')
 
+  # B1 (2026-12-24, ADR 0017): a dead owner PID whose holder SESSION made an agentq call a moment ago is a live
+  # holder (the pid is the agent host; tool calls run in fresh processes) - agentq's own verdict keeps it.
+  $deadL = Get-DeadPid; $slotL = New-SlotRepo 'keepsession' 'dirty'
+  [void](Write-Lease 'keepsession' @{ leaseId = 'll1'; repo = 'keepsession'; slot = 'keepsession'; role = 'task'; path = $slotL; branch = ''; purpose = 'dead pid, live session'; session = 'sibalive'; pid = $deadL.Id; procStart = $deadL.Start; created = [DateTime]::UtcNow.AddHours(-48).ToString('o'); host = 'X'; claims = @() })
+  $beatDir = Join-Path $env:AGENTQ_HOME 'sessions'; New-Item -ItemType Directory -Force $beatDir | Out-Null
+  [IO.File]::WriteAllText((Join-Path $beatDir 'sibalive.beat'), 'sibalive')
+
   # sanity: every slot's git view is as intended
-  Check 'setup: dead pid is really gone' ($deadD -gt 0 -and -not (Get-Process -Id $deadD -ErrorAction SilentlyContinue)) "deadD=$deadD"
+  $dp = Get-Process -Id $deadD.Id -ErrorAction SilentlyContinue
+  $deadGone = $deadD.Id -gt 0 -and $deadD.Start -and (-not $dp -or [math]::Abs(($dp.StartTime.ToUniversalTime() - [DateTime]::Parse($deadD.Start, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()).TotalSeconds) -gt 5)
+  Check 'setup: dead pid is really gone (or reused by another process)' $deadGone "deadD=$($deadD.Id) start=$($deadD.Start)"
   Check 'setup: keepdirty is dirty' (@(& git -C $slotA status --porcelain).Count -gt 0)
 
   # ---- (h) the DEFAULT is report-only: nothing is released --------------------------------------------
@@ -134,6 +151,7 @@ try {
   Check 'b alive+clean+unpushed => kept (unpushed)' ($null -ne $w['keepunpushed'] -and -not $w['keepunpushed'].safe -and $w['keepunpushed'].reason -match 'unpushed') $w['keepunpushed'].reason
   Check 'f future pregateUntil => kept (pre-gate)' ($null -ne $w['keeppregate'] -and -not $w['keeppregate'].safe -and $w['keeppregate'].reason -match 'pre-gate') $w['keeppregate'].reason
   Check 'g unreadable JSON => kept and reported' ($null -ne $w['garbage'] -and -not $w['garbage'].safe -and $w['garbage'].reason -match 'unreadable') $w['garbage'].reason
+  Check "l dead pid but a live holder session => kept (agentq's own verdict)" ($null -ne $w['keepsession'] -and -not $w['keepsession'].safe -and $w['keepsession'].reason -match "alive by agentq's own verdict") $w['keepsession'].reason
 
   # ---- predicate: releasable cases --------------------------------------------------------------------
   Check 'c alive+clean+pushed+idle => would-release' ($null -ne $w['relidle'] -and $w['relidle'].safe -and $w['relidle'].verdict -eq 'would-release') $w['relidle'].reason
@@ -176,6 +194,7 @@ try {
   Check 'b still kept after apply' (Test-Path (LeasePath 'keepunpushed'))
   Check 'f still kept after apply' (Test-Path (LeasePath 'keeppregate'))
   Check 'g still kept after apply' (Test-Path (LeasePath 'garbage'))
+  Check 'l still kept after apply (a live session is never reclaimed)' (Test-Path (LeasePath 'keepsession'))
   Check 'c lease record removed' (-not (Test-Path (LeasePath 'relidle')))
   Check 'd lease record removed' (-not (Test-Path (LeasePath 'reldead')))
   Check 'e lease record removed' (-not (Test-Path (LeasePath 'relrecycled')))

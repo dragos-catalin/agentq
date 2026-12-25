@@ -104,7 +104,10 @@ function Start-Land([string]$branch, [string]$session) {
   $script:procs += $p
   @{ p = $p; out = $outF; branch = $branch }
 }
-function Wait-Queued([int]$n) { for ($i = 0; $i -lt 120; $i++) { if (@(Events 'queued').Count -ge $n) { return $true }; Start-Sleep -Milliseconds 500 }; $false }
+# A land's OWN ticket for land:<repo>, by session. Counting every `queued` row (the old Wait-Queued) also counted the
+# blocker's other tickets, so "w2 queued" could read true before w2's pwsh had even started; under load w2 then
+# queued after w1 took the lock, the waiters landed singly, and case 7 failed on timing (2026-12-24 land gate).
+function Wait-QueuedBy([string]$session, [int]$sec = 180) { for ($i = 0; $i -lt $sec * 2; $i++) { if (@(Events 'queued' | Where-Object { $_.session -eq $session -and $_.resource -eq "land:$repoName" }).Count -ge 1) { return $true }; Start-Sleep -Milliseconds 500 }; $false }
 function Finish($l) { if (-not $l.p.WaitForExit(600000)) { try { $l.p.Kill($true) } catch {} ; return -1 }; $l.p.ExitCode }
 Push-Location $repo
 try {
@@ -251,12 +254,12 @@ try {
   $n7 = @(Runs).Count; $e7 = @(Events 'post-land').Count; $l7 = @(Events 'land').Count
   Set-Content $env:FAKE_GATE_HOLD 'x'
   Topic 'blocker' 'blk.txt'
-  $q0 = @(Events 'queued').Count
   $b = Start-Land 'blocker' 's-blk'
-  [void](Wait-Queued ($q0 + 1))
+  [void](Wait-QueuedBy 's-blk')
   for ($i = 0; $i -lt 120 -and -not (Select-String -LiteralPath $env:FAKE_GATE_LOG -Pattern 'blocker' -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
-  Topic 'w1' 'w1.txt'; $l1 = Start-Land 'w1' 's-w1'; [void](Wait-Queued ($q0 + 2))
-  Topic 'w2' 'w2.txt'; $l2 = Start-Land 'w2' 's-w2'; [void](Wait-Queued ($q0 + 3))
+  Topic 'w1' 'w1.txt'; $l1 = Start-Land 'w1' 's-w1'; $q1 = Wait-QueuedBy 's-w1'
+  Topic 'w2' 'w2.txt'; $l2 = Start-Land 'w2' 's-w2'; $q2 = Wait-QueuedBy 's-w2'
+  Check '7 both waiters hold a land ticket before the blocker''s gate is released' ($q1 -and $q2) "w1=$q1 w2=$q2"
   Start-Sleep -Seconds 2
   Remove-Item $env:FAKE_GATE_HOLD -Force
   $rb = Finish $b; $r1c = Finish $l1; $r2c = Finish $l2

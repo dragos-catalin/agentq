@@ -83,6 +83,10 @@ try {
   Set-Owner 'task-1' $false
   $slotPath = (Get-Content (LFile 'task-1') -Raw | ConvertFrom-Json).path
   'dirty' | Set-Content (Join-Path $slotPath 'dirty.txt')
+  # The file is as old as the rest of the slot's clocks: "nothing has touched the slot for 3 h" (below). A file
+  # written seconds ago in an unleased slot is someone's LIVE work and is quarantined for it (B2, ADR 0017), which
+  # would keep the next section's lease off task-1.
+  [IO.File]::SetLastWriteTimeUtc((Join-Path $slotPath 'dirty.txt'), [DateTime]::UtcNow.AddMinutes(-180))
   Set-Times 'task-1' 180 180 0   # .hb + git 3 h old, .work NOW -> the slot is being worked in
   $l = L 'task-1'
   Check 'work: .work now, .hb/git 3 h old -> NOT stale' ($l -and -not $l.stale) ($l | ConvertTo-Json -Compress)

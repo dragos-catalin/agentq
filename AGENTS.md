@@ -16,14 +16,28 @@ land, cloud execution, bounded background jobs, SLO accounting. One clone, many 
 
 ## Tests and the green record
 
-- `pwsh -NoProfile -File ps/tests/run-all.ps1` runs every suite serially; exit 0 only if all pass. The list is
-  the `$suites` table at the top of that file; a suite whose file is missing is a SKIP, not a failure (ADR 0009).
+- `pwsh -NoProfile -File ps/tests/run-all.ps1 -Parallel 8` runs every suite, 8 at a time. Exit 0 only if all pass.
+  The list is the `$suites` table at the top of that file. A suite whose file is missing is a SKIP, not a failure
+  (ADR 0009).
+  - Under `-Parallel` the serial-only suites (`$serialOnly`) run FIRST, alone and one after another. The pool
+    then starts longest-first, by `~/.codai/coord/suite-seconds.json` (ADR 0019 D2).
+  - Serial (`-Parallel 1`, the default) took 1 h 43 min to 2 h 49 min on 2026-12-24 under 10+ peer agents.
+  - The 2026-11 advice to run serially came from a run of 4 that stalled at 36 of 48 suites. Since then the
+    load-sensitive checks have been made causal, and a suite that needs the whole machine is serial-only.
 - `-Only a,b`, `-Skip a,b` (ONE comma-separated value), `-List`, `-LogDir <dir>`, `-TimeoutMin n`, `-Parallel n`.
-  `-Parallel` only on a quiet machine: 4 parallel suites reached 36 of 48 in 142 min under peer load and had to
-  be killed, while serial takes 45-95 min.
 - A full pass writes `.copilot-tmp/last-green.json` ONLY if the hash of `ps/**` is identical at the start AND the
   end of the run. So FREEZE `ps/**` while one runs: a single edit invalidates the record and the whole run.
   That freeze is what makes the next install cost 2 s instead of 95 min.
+- **The gate cache (ADR 0019).** A FULL green pass on a clean tree also records a GATE VERDICT, keyed by the whole
+  repo at HEAD: every tracked file's blob id minus `gateCacheExclude.agentq` (only `.agentq/**`, the tracker mirror),
+  plus that exclusion list and the pwsh/node versions. A dirty or untracked file outside the exclusions means no
+  record and no lookup.
+  - The land's pre-gate, its second round when main moved, and its in-queue gate then pass from that record in
+    seconds ("PASS from the gate cache").
+  - So: commit, full run, land. Only `run-all.ps1` records, and only for every suite or the repo's whole gate list
+    (`-RepoSuites`): `-Only`, `-Skip` and `AGENTQ_TEST_SKIP` never record. `gate.ps1` only reads.
+  - Every record and every hit is a journal line (`gate-cache-record`, `gate-cache-hit`), written before it takes
+    effect. `AGENTQ_GATE_NO_CACHE=1` forces a real gate run.
 - `-LastGreen` prints the recorded run, both hashes and MATCH/MISMATCH - check it before trusting an install.
 - Never relax an assertion to make a suite pass. Two suites were red on 2026-11-21 only because they asserted
   wall-clock seconds on a machine running 20+ peer agents (40.4 s and 9.5 s of pwsh startup): the fix was to make

@@ -6,6 +6,253 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A land that has landed no longer dies at exit (2026-12-25, PowerShell 7.6 issue #28299).**
+  - B4's land heartbeat ends by itself once its ticket is gone, and the land's teardown stopped it with `Stop-Job`,
+    which stops a ThreadJob on a new thread.
+  - When that stop meets a pipeline being disposed (the beat's own inner pipelines, or the beat ending at that
+    moment), PowerShell 7.6.11 throws `ObjectDisposedException` on that thread, unhandled. The whole process then
+    dies AFTER the land's work: release full run #7 (box at 100 % CPU) had a land that had landed and pushed exit
+    0xE0434352, which a caller reads as a failed land.
+  - The beat now waits on a stop event instead of sleeping (no cmdlet, no inner pipeline). `Stop-HeartbeatJob` sets
+    the event, waits for the job to complete by itself, and stops it the old way only if it has not ended in 10 s.
+    B4's rule is unchanged: a beat still stops within 20 s of its ticket being gone (suite `land holder reap` C1).
+  - Suite `land holder reap` T1: the engine's own beat and teardown leave the job Completed, never Stopped, and no
+    land heartbeat is torn down with a raw `Stop-Job`. It fails on the release engine before this fix.
+  - `agentq run`'s heartbeat has the same teardown and is unchanged by this release; it is on the post-install list.
+
+- **A land pays one gate verdict per content, not three (2026-12-24/25, ADR 0019).** The B1-B6 land ran its gate
+  three times for one verdict: the pre-gate (52 min), a second round because origin/main had moved (42 min), then
+  the in-queue gate (50 min). main had moved only in `.agentq/state.json`, the tracker mirror that commits every
+  ~15 min and that no suite reads. The land engine's in-queue narrowing (`AGENTQ_GATE_BASE_TREE`, 2026-12-16) was
+  never read by anything.
+  - Only a FULL green `run-all.ps1` records a verdict. "Full" means every suite, or the repo's whole gate list with
+    `-RepoSuites`; `-Only`, `-Skip` and `AGENTQ_TEST_SKIP` narrow a run, and the tree must be unchanged from start to
+    end. A narrowed run says so and records nothing. `gate.ps1` only reads.
+  - The record is keyed by a fingerprint of the WHOLE repo at HEAD: every tracked file's blob id (`ls-tree -r
+    --full-tree`), minus the explicit exclusions in `gateCacheExclude.<repo>`, plus the exclusion list itself and
+    the pwsh and node versions. For agentq the only exclusion is `.agentq/**`, the tracker mirror. A dirty or
+    untracked file anywhere else means no fingerprint, so nothing is read or written.
+  - A later gate of the same content (`ps/devcloud/gate.ps1`, pre-gate or in-queue) passes from the record
+    without running a suite.
+  - Every record and every hit is a journal line (`gate-cache-record`, `gate-cache-hit`: fingerprint, HEAD,
+    source), written BEFORE it takes effect. A record the journal cannot take is not written, and a hit that
+    cannot be journaled is not used.
+  - `gate.ps1 -DryRun` reports that the cache WOULD pass, without journaling. A record lives `gateCacheTtlHours`
+    (24). `AGENTQ_GATE_NO_CACHE=1` forces a run. Removing `gateCacheExclude.agentq` turns the cache off.
+  - Only agentq's own gate uses it; every other repo's gate is unchanged. It takes effect with the first topic that
+    carries it, because a land runs the topic's own gate.
+  - Suite `gate cache`: 43 checks, including the real `run-all.ps1` against a fixture repo. 19 fail on the
+    previous design, which keyed on `ps`/`tools` only and let the gate record its own narrowed verdict.
+
+- **run-build's watch sees output it was blind to, and finds the process tree in one snapshot (2026-12-25).** The
+  wedge watch found a build's process tree with a `.Parent` sweep over every process, and `Process.Parent` looks the
+  parent up by enumerating every process again. That is O(N^2): on this 1,100-process box one discovery took 0.26 s at
+  best and 3-26 s under churn, and the watch could not read output meanwhile. A WEDGED marker was written after the
+  child had printed again, and the hard kill could act on a tree whose output had resumed. `runbuild cloud aware` was
+  red even alone, with a different case each run.
+  - Discovery now takes ONE kernel snapshot (`CreateToolhelp32Snapshot`, declared through Reflection.Emit, so no
+    compiler runs at build start): ~0.2 s. A child must have started after its parent, the rule `.Parent` applies to
+    recycled pids. Any failure falls back to the sweep for the rest of the run, and says so once in the build log.
+    The log's `tree discovery took` line names the method.
+  - The output is re-read after every blind probe and before the WEDGED and WEDGED-HARD verdicts. Output that arrived
+    meanwhile clears the marker instead of feeding a kill.
+  - `runbuild cloud aware` h1 and h2 now judge what run-build DID, not the harness's wall clock (AGENTS.md: causal,
+    never a wider bound). On this box a hidden cmd -> pwsh start or exit intermittently takes 10-40 s, and both were
+    red alone with the right behaviour.
+    - h1 reads the hard verdict and run-build's own `=== exit 124` from its log; the wall clock only guards a hang.
+    - h2 keeps its 3 s `-WedgeMin`. The burner records its own burn window and CPU (it must burn at least 25 % of a
+      core). After run-build's own discovery allowance, the marker must never be on inside that window, and no
+      WEDGED line may be written there. A CPU-blind mutant of run-build fails it ("the marker was still ON 7 s into
+      the burn").
+    - h2 and h3 judge only what the child itself proves (release full runs #3 and #4, pooled, the box ~90 % CPU busy).
+      run-build runs its child BelowNormal, and a starved child is idle and silent by run-build's own rule.
+      - The burner writes `burn-start.json` first and appends its own CPU every ~250 ms. A marker or kill counts
+        against run-build only if the burner had at least 50 % of a core in the 3.5 s (marker) or 9.5 s (kill) before.
+      - h3's child prints `started` first and logs its own print times. A kill counts against run-build only if the
+        child printed inside run-build's own marker window, from 2 s before to 8 s after its last timestamped WEDGED
+        line.
+      - Any other attempt is not judged and is re-run, 3 attempts, then FAIL saying the precondition never held.
+      - No bound moves, and the CPU-blind and no-reset mutants still fail. The suite is serial-only.
+  - `agentq v3` case 1 checks its own precondition (the holder holds and both waiters are queued) and waits for each
+    run's event or exit, never a clock. Before, its waits were discarded, so a waiter that had not queued yet let the
+    release go ahead and the order verdict judged a race.
+  - `land reap` F (release full runs #2 and #5, pooled; green alone): the "stalled holder" was this test process, whose
+    process tree also holds the waiter that measures it. The verdict rests on ONE 12 s CPU sample (the probe runs at
+    most once a minute, the waiter gives up after 1 min). A fresh agentq process sleeping 12 s after its start-up
+    work burned 0.31, 0.16 and 1.72 s of CPU (threshold 0.5 s), so the holder was rightly kept. The holder is now
+    an idle `ping` outside the waiter's tree, and that it outlived the land is checked, not assumed. No bound moves.
+  - `build orphan lock` 3a (run #5 and the first pooled run): "reclaimed without the orphan wait" was `sec < 6` around
+    a whole pwsh start (10-40 s at times on this box). It now reads run-build's own account: the dead-pid reclaim
+    line names the planted pid, and the orphan branch, the only place the wait exists, never ran (no `ORPHANED`
+    line). A run-build that treats a dead holder as alive still fails it.
+  - `agentq reclaim`: the "dead pid" fixtures recorded no `procStart`, so a pid Windows reused within seconds read
+    as a live pid nobody could date, and the reclaim correctly refused to judge it ("unprovable"). They now record
+    the dead process's real start time, as every lease does, and a reused pid reads as `recycled`.
+  - `jobs`: the flat-burn fixture burned no CPU. `while($true){1+1}` prints every result and was console-bound at
+    ~0.02 core; `$null = 1+1` burns 0.66-0.96 core. The suite is serial-only now: pooled, two runs failed four of
+    its second-scale timing checks, and it was 93/93 green alone.
+  - `jobs` flat-burn (release full run #6, serial): the case slept 400 ms after starting its burner and judged a tree
+    whose pwsh had not reached its loop yet. The tree held only the burner's conhost (0.1 s CPU), so wait-job
+    rightly said STALLED. The burner now writes a start marker as its first statement, and the check begins only
+    once it exists; that precondition is checked, never assumed. No bound moves (stall 1.5 s, max 6 s).
+  - Release full run #7 (b020804a) ran 6421 s on a box at 100 % CPU (a WSL VM alone took ~6 cores). It showed four
+    more verdicts that judged the box, not the code. Each is now causal, and no bound moves:
+    - `runbuild cloud aware` h2/h3: run-build runs its child BelowNormal. At 100 % the burner got 4.2 s CPU in a
+      30.5 s burn, and h3's child overran its own silences. The burner and h3's child now take Normal priority for
+      themselves (run-build and its watch keep theirs). "Not a burn" is an unmet precondition like the others: it is
+      re-run, 3 attempts. Both mutants still fail.
+    - `fair share`: the holders released on a clock, so a waiter still starting (10-40 s) let one session compete
+      alone, and the share rightly did not apply. Its "no deadlock" was a 60 s wait that killed a slow `agentq run`.
+      Now the holders release on the test's word: the first once both waiters are queued, the second once the freed
+      slot is taken. "No deadlock" reads the runs' own exits (a deadlocked waiter ends itself with exit 3 after its
+      `-TimeoutMin 3`), and 600 s only bounds a hung process.
+    - `commit fast`: "agent-1 reached its push" was a 15 s bound that agent-1's pwsh start alone outlasted, and the
+      pushers had 90 s. Both now wait for the event or the process's exit; 600 s bounds only a hang.
+    - `land noop guard` B: the land had landed and pushed, then died at exit (the heartbeat fix above).
+  - Release full run #8 (e037a440) ran 3932 s, still at 100 % CPU: 154/156, and every fix above held. The two reds
+    were verdicts that misread the run:
+    - `runbuild cloud aware` h3 read `WEDGED-HARD deferred` (run-build DECLINING a kill on a tree that still burned
+      CPU) as a kill, on a run that ended 0. The kill check now reads only the kill line. A hard verdict is also
+      judged by run-build's own console order: after `WEDGED cleared`, a correct run-build reaches a hard verdict only
+      after a NEW marker. A deferral or kill right after a clear is the missed reset itself, whatever the CPU. The
+      no-reset mutant now fails on exactly that line. h2's two "cannot judge" outcomes are unmet preconditions too
+      (re-run, 3 attempts).
+    - `cloud place` 6: the build:machine holder slept 20 s behind two process starts, and outlasted case 6's own 1 min
+      queue bound (rc 3). The holder now holds until the test releases it: once the machine is provably full for
+      case 5, and released only once case 6's local run is provably queued.
+
+- **A pooled run no longer idles behind each serial-only suite (2026-12-24, ADR 0019 D2).** Under `-Parallel`,
+  every serial-only suite drained the whole pool where it sat in the table: up to n-1 idle workers waiting for the
+  slowest running suite, about 13 times in a full run. A long suite that started last also set the finish time.
+  - The serial-only suites now run first, alone and in table order, as before.
+  - The pool then starts longest-first, by the durations recorded in `~/.codai/coord/suite-seconds.json` (saved as
+    each suite finishes, so an interrupted run still informs the next one).
+  - Verdicts, isolation and the BARRIER lines are unchanged, and `-Parallel 1` keeps the table order.
+
+- **`worktree.ps1` never deletes a Copilot app session's worktree (2026-12-24, P0, ADR 0018).**
+  - 19:58Z the hourly `copilot-worktree-prune` task removed WS10's live checkout
+    `...\copilot-worktrees\codai\test-user-special-chainsaw` ("clean, pushed, idle") and its branch. Earlier runs
+    took WS3's checkout and six more, and each session lost its working directory mid-task.
+  - Why every disposability test passed: a session that works in leased slots leaves its own checkout clean, pushed
+    and idle, and its working directory is on no command line.
+  - Any worktree under `copilot-worktrees` or `CopilotCodingHome` is now app-managed. `prune`, `migrate`,
+    `relocate` and `remove` never delete, move or park it, `remove -Force` included.
+  - `git worktree prune` is skipped while an app worktree is missing on disk, and under `-WhatIf`.
+  - The task runs `prune` and `migrate` only with `worktreePruneTask: true`. The new key defaults to false, which
+    runs both as a logged `-WhatIf` dry run. `agentq sweep`, `jobs prune` and the store sync always run, each step
+    in its own process.
+  - Suite `worktree app guard`: 14 of its 22 checks were red before the change.
+
+- **A lease follows its holder's conversation, not the owner pid (2026-12-24, ADR 0017).** 03:10Z the scheduled
+  dead-lease reaper freed 13 of 15 leases after an app restart ("pid N does not exist"); every holder was working,
+  and WS2's `git reset --hard` in task-8 then discarded WS9's edits to 7 files. 07:11Z codai/task-10 was freed six
+  minutes after it was touched, because its lease came from a detached task. Every working agentq call of a harness
+  conversation now beats `sessions/<session>.beat`, and a lease whose session beats is not stale. A foreign `unlease`
+  of it is refused with exit 3, `-Force` or not, and so are `reap`, `-Reclaim`, the inline dead-owner takeover and
+  `agentq-reclaim -Apply`, which follows `status -All -Json` now. `-ForceLive -Reason` stays the deliberate key. The
+  holder is told before its record goes. `commit`, `publish` and `run` refuse a caller that does not hold
+  the slot. `who`/`status -Json` show `holderAlive` and `sessionIdleMin`. Suite `lease session liveness`.
+
+- **A lease survives an app restart; an app session's slot never goes to a chat (2026-12-25, ADR 0017 addendum).**
+  ~22:28Z the Copilot app restarted. Every app session kept its id but got a new process, so every app lease's owner
+  pid died at once. `since` listed almost every live slot as owner-gone/STALE and "BREAKABLE NOW", and the dead-owner
+  takeover could take any clean one. 00:04Z 9c2f8fb3's plain `lease` took d2fe24a2's codai/task-10 that way while
+  d2fe24a2 was working. 23:03:08Z the D7 chat hand-back gave WS6's live codai/task-3 to the owner's VS Code agent,
+  because every agentq call adopted the VS Code hook's chat id from the machine-wide `chats/.last.json`.
+  - The app's own record of a conversation now counts as its session clock: `<session-state>\<id>\events.jsonl`,
+    which the app writes on every turn, judged like the B1 beat against the lease's own threshold. `status` labels
+    such a lease `session`, and `who`/`status -Json` add `sessionVia` (`beat`, `events`, `restart grace`).
+  - For `leaseRestartGraceMin` (30) after the app host (`appHostProcessNames`: `copilotapphost`) starts, a lease
+    created before that start whose session the app still has is kept whatever its clocks say.
+  - A stable (GUID) session never adopts a chat hint, and its lease is never handed to a chat. Window keys
+    (`term-<pid>`) keep the hand-back after a window reload, as before.
+  - Suite `restart liveness`, incl. the 23:03:08Z hand-back (H1) and the 00:04Z reclaim (L1e). 10 of its first 16
+    checks fail on the engine before the change.
+
+- **A slot holding someone's live work is quarantined, never handed out (2026-12-24, ADR 0017).** 07:15-07:17Z three
+  leases died on codai/task-10 ("Your local changes ... translate.ts would be overwritten by checkout") while WS9
+  kept writing there, and WS7's lands stalled. Such a slot is now recorded in `leases/<repo>/<slot>.quarantine`.
+  That happens when a lease ends under its holder with work in the tree and the holder was forced out alive or the
+  tree was written within `slotFreshWorkMin`, when a lease fails on it, or when an unleased slot holds fresh work.
+  A stale holder's long-untouched tree is still taken over with a proven backup, as before. Allocation skips a
+  quarantined slot, a lease naming it is refused at once (exit 3), and its holder gets it back as it is. It lifts on
+  a clean tree, `recover -Apply`, `agentq quarantine -Lift -Reason`, or after `slotQuarantineMaxHours` (6) of
+  silence with a proven backup.
+  `status`, `who` and the new `agentq quarantine` verb show it. An empty slot directory is rebuilt instead of failing
+  every lease with "no valid HEAD": codai/scratch-1 failed 7 leases today. Suites `slot quarantine` and
+  `lease fresh work`.
+
+- **`agentq land` resolves the topic by ancestry and never reports an empty land as success (2026-12-24, ADR
+  0017).** After `agentq publish` pushed only to origin, a stale local branch made WS9's P7a/P7b lands silent no-ops.
+  The land now fetches `origin/<topic>` and lands the descendant. A real divergence is exit 5 with `-Ref` to choose
+  a tip, and so is an empty land of a published topic. Suite `land topic ref`.
+
+- **The land lock is never held for a slot the land cannot get (2026-12-24, ADR 0017).** 07:22-07:52Z one land held
+  `land:codai` for 30 min while it waited for the land slot, refused by the slot share. The share's machine budget
+  swung between 15 and 48 within the same minute. The land slot is exempt from the share now, and a waiter is not
+  granted the lock while a live land holds the slot. The in-lock wait is bounded (`landSlotWaitMin` 30 -> 2) and
+  heart-beaten, and the memory sample expires after 15 s. The stall reaper reads the journal by repo name and
+  measures from `acquired`. It never reaps a holder whose gate or push is running. FUTILE counts only the holder's
+  own failures. A reaped holder stops before its push. Suites `land share lock` and `land holder reap`.
+
+- **A push that failed in its own environment is exit 12, not a conflict (2026-12-24, ADR 0017).** WS8's batch push
+  failed in a RedirectionGuard-restricted process (os error 448), and its clean topic was reported as exit 5. Such
+  a failure is now `land-push-env`, exit 12: never bisected, never quarantined, absorbed members requeued. A holder
+  that cannot read the toolchain does not batch `landHookToolchainPaths` topics. agentq never bypasses the
+  mitigation. One stale-base member refuses only itself (exit 7), and the rest of the batch lands. Suite
+  `land batch faults`.
+
+- **Suite `worktree v2` was red on main from 2026-12-20; its last check now pins the current lease contract
+  (2026-12-24).** The check asserted that a lease REFUSES an unavailable origin: the `throw` of a3436582
+  (2026-12-05). 93f4f507 (2026-12-20) replaced that throw on purpose with a warning plus a `lease-fetch-failed` row
+  marked `nonFatal`. Its stated intent: "the FATAL part was the real defect ... a failure that WARNS and continues on
+  cached refs ... what must never happen again is a lease that cannot be taken because the network was slow". The
+  check now pins that contract: exit 0 on cached refs, the warning and the non-fatal row. Nothing is weakened: the
+  deploy check beside it still refuses. VERIFIED red on the unmodified engine before the change (ADR 0017).
+
+- **Suites read their bare fixture repos with `git --git-dir`, and `journal + land priority` uses its own worktree
+  root (2026-12-24).** The Copilot app exports `safe.bareRepository=explicit` (through `GIT_CONFIG_*`) to every
+  process it starts, the land gate's suites included. Under it `git -C <bare repo>` fails. Measured in such a shell:
+  `land noop guard` failed 2 checks and passed a third without reading anything. The same calls in `git-autosync`,
+  `land stale base` and `devbox tools` fail their positive checks and pass their negative ones vacuously.
+  `land noop guard`, `land stale base`, `git-autosync` and `devbox tools` now name their bare repos
+  with `--git-dir`. The assertions are unchanged, and the setting is left as it is. `journal + land priority` and
+  `fair share` run `agentq run` in the caller's checkout against a throwaway store. They now also use a throwaway
+  worktree root, so the writer check above does not judge a leased slot by a store where nobody holds it.
+
+- **Suite `hook pre` follows axiom 3's gate-profile schema (2026-12-24).** axiom 3.0.0, installed on this machine,
+  renamed the blocking gate mode from `deny` to `enforce`. It rejects the old name with ERR_INVALID_PROFILE, and the
+  gate turns that into a deny of every write: five checks were red, among them "a write the profile allows is
+  allowed". The two fixtures now pin the blocking mode under the name the installed gate accepts: `enforce` from
+  axiom 3, `deny` before it. The assertions are unchanged. No shipped code writes a gate mode.
+
+- **Suite `commit fast` measures the queue wait it claims to (2026-12-24).** Check 3 proves that `commit`'s index
+  phase does not queue behind another push's 8 s gate (ADR 0014 D1). It measured from the `queued` row to the
+  `commit` row, so it also counted the commit's own git work. Under peer load that was 3.6 s, over its 3.5 s bound,
+  with no gate wait in it. It now measures `queued` to `acquired`, the grant of the commit ticket, which is the
+  queue wait alone. The bound is unchanged, and the old single-ticket behaviour still fails it at 8 s or more.
+
+- **Suite `jobs` waits for the WEDGED verdict instead of racing a 29 s timer (2026-12-24).** The wedge check's
+  silent child was `ping -n 30`. Under a loaded pool (`-Parallel 8`, 99 % CPU) three things used up most of that
+  window, and every `agentq status` poll cost seconds:
+  - the chain's start-up;
+  - run-build's first process sweep (5-12 s under load, subtracted from the silence by design);
+  - the 3 s verdict.
+  Twice today the run ended before a poll saw the marker; the last status read "QUEUES: idle". The child now stays
+  silent far longer than a 300 s poll deadline. The poll stops once the verdict is seen or the holder is gone, and
+  the test kills the tree itself, matched by this suite's own ping. The assertion is unchanged.
+- **Suite `agentq v1` case 9 watches the beater's own heartbeat while it waits (2026-12-24).** It backdated the
+  first `.hb` in the `build:<repo>` queue, which need not be the beater's, and demanded a refresh within 5 s. One
+  `Wait-All` poll (heartbeat, admission-load probe, scheduler mutex, 1.5 s sleep) ran past 5 s under peer load: the
+  full run read age 7205 s, which is the 2 h backdate plus 5 s. The check now backdates the beater's own ticket twice.
+  Each time it must be touched again while the beater still waits: alive, with `build:machine` not granted. The
+  beater's `-TimeoutMin 1` bounds the wait. The property is unchanged, and it is checked twice instead of once.
+- **Suite `post-land hook` case 7 waits for each waiter's own land ticket (2026-12-24).** It counted every `queued`
+  row, the blocker's other tickets included, so "w2 queued" could be true while w2's pwsh was still starting. Under
+  load w2 then queued after w1 had taken the lock, and the waiters landed singly: three pushes instead of two. That
+  failed the B1-B6 land gate on timing alone. The wait now keys on the waiter's `(session, land:<repo>)` row. A new
+  precondition check names a waiter that never queued. The assertions are unchanged.
+
 - **The Stop hook's block reasons rendered the prompt fence tag as a backtick, a TAB and "ext", and a DONE
   after an answered askQuestions round was let through (2026-12-19).** Five reasons in `ps/hooks/lib/StopClassifier.psm1` wrote
   the fence inside a double-quoted string, where PowerShell reads a backtick and `` `t `` as a TAB. They are

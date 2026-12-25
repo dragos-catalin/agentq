@@ -152,7 +152,7 @@ try {
     # intent is kept, expressed against the API that is real: a harness-global input WIDENS to every suite
     # (no narrowing), and an installer is NOT a harness global (it narrows to the suites that declare it).
     $harnessGlobs = @(Get-AqGlobalInputGlobs)
-    $expectedHarness = @('ps/tests/run-all.ps1', 'ps/bin/agentq-config.json', 'ps/devcloud/pool-suites.ps1', 'ps/bin/agentq-suite-inputs.ps1', 'ps/devcloud/gate.ps1')
+    $expectedHarness = @('ps/tests/run-all.ps1', 'ps/bin/agentq-config.json', 'ps/devcloud/pool-suites.ps1', 'ps/bin/agentq-suite-inputs.ps1', 'ps/devcloud/gate.ps1', 'ps/bin/agentq-gate-cache.ps1')
     $missingHarness = @($expectedHarness | Where-Object { $harnessGlobs -notcontains $_ })
     Check 'global globs: the runner, suite table, pool half, this module and the caller are HARNESS' (@($missingHarness).Count -eq 0) "missing=$($missingHarness -join ',') have=$($harnessGlobs -join ',')"
     Check 'global globs: ps/install.ps1 is an installer, never a widening harness file' ($harnessGlobs -notcontains 'ps/install.ps1') "have=$($harnessGlobs -join ',')"

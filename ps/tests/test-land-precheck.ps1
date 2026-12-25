@@ -104,9 +104,14 @@ try {
   '{"taskSlotsPerRepo":2,"taskSlotsMachine":3,"leaseDeadIdleMin":1,"leaseMaxIdleMin":5,"minFreeCommitGB":0}' | Set-Content $cfg
   # 4. The PUSHED tip conflicts with origin/dev, but the LOCAL (rebased) tip is a CLEAN descendant of it -
   #    what a rebase in the slot produces. The precheck MUST judge the ref land merges (the local tip) and
-  #    land, not read origin/<branch> and refuse. Old behaviour: exit 5 "does not merge onto" on a branch
-  #    the user had already rebased (brivio 2026-11-21). The pre-gate and the merge already use
-  #    Resolve-LandRef (local-first); the precheck must agree with them.
+  #    never read origin/<branch> and refuse it as a CONFLICT (brivio 2026-11-21: exit 5 "does not merge onto"
+  #    on a branch the user had already rebased).
+  #    B3 (2026-12-24, ADR 0017): here the local tip REPLACED the pushed commit (a different patch), so the two
+  #    tips DIVERGED with unlanded work on both sides. Landing either silently is how a published topic was
+  #    dropped (WS9 P7a/P7b), so the land now refuses BEFORE queueing with exit 5 naming both tips - not a
+  #    conflict, and never the misleading "does not merge onto" - and `-Ref refs/heads/reb` lands the rebased
+  #    tip through the very same precheck. (A rebase that keeps the same patches is not refused at all:
+  #    test-land-topic-ref case 6.)
   git -C $repo pull -q --no-rebase origin dev 2>$null
   git -C $tw fetch -q origin
   git -C $tw checkout -q -B reb origin/dev
@@ -121,8 +126,12 @@ try {
   Check 'rebased: pushed tip conflicts' ($LASTEXITCODE -eq 1)
   $mb = (git -C $repo merge-base (git -C $repo rev-parse refs/heads/reb).Trim() origin/dev).Trim()
   Check 'rebased: local tip is a clean descendant' ($mb -eq $devTop)
+  $t0 = Tip
   $o = AQ land -Branch reb -Onto dev -Purpose 'rebased local tip'
-  Check 'rebased local tip: not refused, lands' ($code -eq 0 -and $o -match 'landed reb') $o
+  Check 'rebased local tip that replaced the pushed one: refused as DIVERGED (exit 5), not as a conflict' ($code -eq 5 -and $o -match 'DIVERGED' -and $o -notmatch 'does not merge onto' -and $o -match '-Ref refs/heads/reb') $o
+  Check 'diverged: nothing pushed' ((Tip) -eq $t0)
+  $o = AQ land -Branch reb -Onto dev -Ref 'refs/heads/reb' -Purpose 'rebased local tip, chosen explicitly'
+  Check 'rebased local tip with -Ref: not refused by the precheck, lands' ($code -eq 0 -and $o -match 'landed reb') $o
   git -C $repo fetch -q origin dev
   git -C $repo cat-file -e origin/dev:c.txt 2>$null
   Check 'reb content is on origin/dev' ($LASTEXITCODE -eq 0)

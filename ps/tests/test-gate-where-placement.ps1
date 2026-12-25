@@ -125,7 +125,9 @@ Check 'the declaration only counts while `until` is in the FUTURE (an expired on
 Check 'Invoke-GateRun DECLARES the gate in flight (journals land-gate-progress with an until)' ($raw -match "(?s)function Invoke-GateRun.*?'land-gate-progress'.*?until\s*=")
 Check 'the declaration names the TICKET resource (land:<repo>), which is what the reaper filters on' ($raw -match "resource\s*=\s*`"land:\`$repoName`"")
 $rxProg = $raw.IndexOf('if ($prog.Count) { $script:StallStreak')
-$rxDecl = $raw.IndexOf('if (Test-GateDeclaredActive $hnRepo $Res)')
+# B4 (2026-12-24): the call carries the HOLDER ($h) - the declaration is scoped to the holder's own gate/push
+# (a sibling's pre-gate must not shield a parked holder). Same order pinned, same three checks.
+$rxDecl = $raw.IndexOf('if (Test-GateDeclaredActive $hnRepo $Res $h)')
 $rxCpu = $raw.IndexOf('$cpu = Measure-TreeCpu')
 Check 'the reaper calls the predicate at all' ($rxDecl -ge 0) "decl=$rxDecl"
 Check 'ORDER: it is checked AFTER the progress check and BEFORE the CPU sample' ($rxProg -ge 0 -and $rxDecl -gt $rxProg -and $rxCpu -gt $rxDecl) "prog=$rxProg decl=$rxDecl cpu=$rxCpu"
