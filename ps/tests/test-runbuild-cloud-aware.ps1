@@ -81,6 +81,9 @@ for ($i = 0; $i -lt 10; $i++) { Write-Output ('tick ' + $i); Start-Sleep -Millis
 $burn = Join-Path $tmp 'burn.ps1'
 [IO.File]::WriteAllText($burn, @'
 $s = [DateTime]::UtcNow
+# FIRST statement: the burn has begun. A tree killed before this line existed was idle and silent (a process start on
+# this box takes 10-40 s at times), which run-build is right to kill; one killed after it was killed while BURNING.
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'burn-start.json'), (@{ start = $s.ToString('o') } | ConvertTo-Json -Compress))
 $t = $s.AddSeconds(30)
 $x = 0.0
 while ([DateTime]::UtcNow -lt $t) { $x = [Math]::Sqrt($x + 1.0) }
@@ -357,14 +360,30 @@ try {
   # h2: a child that BURNS CPU while silent is a slow build, not a wedge: never killed, never marked while
   # it burns, exits 0 on its own. This is the half that pins "idle", not merely "quiet", and it is what
   # keeps the kill from firing on a legitimate long build.
-  Remove-Item -LiteralPath (Join-Path $tmp 'burn-times.json') -Force -ErrorAction SilentlyContinue
-  $r = Test-Wedge 'h2' ("pwsh -NoProfile -File $burn") $hardH2
+  # PRECONDITION, judged causally (2026-12-25, release full run #3 red): the burn must have BEGUN. Its pwsh start is
+  # silent and idle, and on this box it sometimes outlasts the 3 s marker + 9 s hard window, so run-build killed the
+  # tree before the burner ran a line (exit 124, no burn-times.json) - the rule working, on a tree that was not burning
+  # yet. The burner now writes burn-start.json as its first statement:
+  #   - killed and no start marker: the precondition never held; not judged, re-run (3 attempts, then FAIL saying so);
+  #   - killed after the start marker: a BURNING child was killed - FAIL at once, never re-run;
+  #   - otherwise Get-BurnVerdict judges, unchanged. No bound moves: WedgeMin 3 s and the 9 s hard window stay.
+  $h2Notes = @(); $h2Started = $false
+  for ($h2Try = 1; $h2Try -le 3; $h2Try++) {
+    Remove-Item -LiteralPath (Join-Path $tmp 'burn-times.json'), (Join-Path $tmp 'burn-start.json') -Force -ErrorAction SilentlyContinue
+    $r = Test-Wedge 'h2' ("pwsh -NoProfile -File $burn") $hardH2
+    $h2Started = Test-Path -LiteralPath (Join-Path $tmp 'burn-start.json')
+    if ($h2Started -or -not $r.HardSeen) { break }
+    $h2Notes += "attempt ${h2Try}: killed before the burner's first line (exit $($r.ExitCode)) - its start outlasted the 3 s + 9 s window; not judged"
+    Write-Host "   h2: $($h2Notes[-1])"
+  }
   $bt = $null
   try { $bt = Get-Content -LiteralPath (Join-Path $tmp 'burn-times.json') -Raw -ErrorAction Stop | ConvertFrom-Json -DateKind String } catch { $bt = $null }
-  $bv = Get-BurnVerdict $bt $script:LastWedgeTimeline $script:LastWedgeRaw $script:LastWedgePollEnd ([double]$hardH2.WedgeMin)
+  $bv = if (-not $h2Started -and $r.HardSeen) { @{ ok = $false; why = "precondition never held: in 3 attempts run-build killed the tree before the burner began (each start outlasted the 3 s + 9 s window) - $($h2Notes -join '; ')" } }
+    elseif ($h2Started -and -not $bt) { @{ ok = $false; why = "the burner STARTED and was killed mid-burn (exit $($r.ExitCode)): run-build killed a child that was burning CPU" } }
+    else { Get-BurnVerdict $bt $script:LastWedgeTimeline $script:LastWedgeRaw $script:LastWedgePollEnd ([double]$hardH2.WedgeMin) }
   Check '4 hard wedge: a burning (silent but busy) child is never killed, and never marked while it burns' `
     ($r.Locked -and $bv.ok -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) ("$($bv.why)`n" + $($r | Out-String))
-  Write-Host "   h2: $($bv.why)"
+  Write-Host "   h2: $($bv.why)$(if ($h2Notes.Count) { " (after $($h2Notes.Count) unjudged attempt(s))" })"
 
   # h3: the hard clock starts at the MARKER, so the same output that clears the marker resets it. Two
   # silence phases of ~5 s inside a 9 s window: a correct wrapper never reaches the kill, while one that
