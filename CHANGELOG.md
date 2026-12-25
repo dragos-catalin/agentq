@@ -38,6 +38,19 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     closure now captures its function (`${function:...}`).
   - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
 
+- **A restricted land is no longer refused when the repo's hook accepts an exact-tree verdict (B5', 2026-12-25,
+  coordinator ba444d3f, ADR 0017 addendum).** B5, live since the 11:03Z install, refused five codai lands in three
+  minutes: every agent process here is restricted (os error 448), and codai's hook now accepts such a push on a
+  cloud gate:land PASS recorded for the EXACT pushed tree (codai 67b9d97d).
+  - Config `landPushVerdictCheck` { repo: command with `{tree}` } names the repo's check (codai: `node
+    scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`), run in the land slot, failing closed.
+  - With a check: no up-front refusal (`land-push-env-deferred`); a green tree with no verdict is gated again, not
+    skipped (`land-gate-green-no-verdict`); the push goes only on a verdict for the exact tree
+    (`land-push-env-verdict`), else exit 12 with nothing pushed and nobody blamed (`land-push-env-refused`,
+    `phase: push`). Without a check, B5 is unchanged.
+  - Suite `land batch faults` E5-E7; on the previous engine they fail 7 checks, and with the green-skip guard
+    removed E7 fails.
+
 - **The `git-autosync` suite no longer writes into the live journal (2026-12-25).**
   - git-autosync's agentq calls (the -Doctor stale-work `ask`, the move `note`, the -Report `note`) spawned the
     installed agentq, which reads only AGENTQ_HOME. The suite isolates autosync's own coord root through
