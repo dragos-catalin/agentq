@@ -59,13 +59,14 @@ function Topic([string]$name, [string]$file) {
 $qdir = Join-Path $env:AGENTQ_HOME 'queues\land_repo'
 function Clean-Queue { if (Test-Path $qdir) { Get-ChildItem $qdir -File -Filter '*.json*' -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } } }
 # A holder ticket that looks ALIVE (pid = this test process) but is not managed by any agentq run.
-function PlantHolder([string]$id, [string]$session, [switch]$Stale, [switch]$Green, [double]$CreatedMinAgo = 0) {
+function PlantHolder([string]$id, [string]$session, [switch]$Stale, [switch]$Green, [double]$CreatedMinAgo = 0, [System.Diagnostics.Process]$Holder = $null) {
   New-Item -ItemType Directory -Force $qdir | Out-Null
   [IO.File]::WriteAllText((Join-Path $qdir 'capacity'), '1')
   [IO.File]::WriteAllText((Join-Path $qdir 'seq'), '5')   # -> the waiter's own ticket gets seq 6, ranked AFTER the holder
-  $me = Get-Process -Id $PID
+  # The holder's process: this test process (alive, managed by no agentq run), or the one a case passes in.
+  $me = if ($Holder) { $Holder } else { Get-Process -Id $PID }
   $t = [ordered]@{
-    id = $id; seq = 1; resource = 'land:repo'; pid = $PID; procStart = $me.StartTime.ToUniversalTime().ToString('o')
+    id = $id; seq = 1; resource = 'land:repo'; pid = $me.Id; procStart = $me.StartTime.ToUniversalTime().ToString('o')
     session = $session; purpose = "holder $id"; cmd = 'land'; repo = 'repo'; host = [Environment]::MachineName
     created = (Get-Date).ToUniversalTime().AddMinutes(-$CreatedMinAgo).ToString('o'); v = 3; lane = 'gate'; prio = 0; bump = 0
     held = $true; ready = $true; claims = @(); leaseCreated = ''
@@ -164,21 +165,36 @@ try {
   #         window blocks on the next write while still holding the cap-1 lock. Both older branches miss it:
   #         the stale branch needs a stale heartbeat (refreshed by ANY agentq reader, so it never goes stale
   #         while the fleet is busy) and the futile branch needs land-gate-failed events (a land wedged
-  #         BEFORE its gate produces none). The holder here is alive (pid = this test process), 1 min old
-  #         with landStallMin 0.05, has NO journal event under its OWN session, and is idle.
+  #         BEFORE its gate produces none). The holder here is alive, 1 min old with landStallMin 0.05, has NO
+  #         journal event under its OWN session, and is idle.
+  #         The holder's process TREE must be idle by construction: this case judges the ENGINE reaping a parked
+  #         holder. The holder used to be this test process, whose tree also holds the waiter that takes the
+  #         reading (RunLand's `agentq land` child). The probe runs at most once a minute and the waiter gives up
+  #         after landWaitMin (1 min), so the verdict rests on ONE 12 s sample - and on a loaded box the waiter's
+  #         own start-up work fell inside it, the tree read busy, and the holder was rightly kept (red in release
+  #         full runs #2 and #5, pooled; green alone). A production holder's tree never contains its waiter. The
+  #         holder is now an idle native process (`ping`, as test-jobobject uses), outside the waiter's tree.
   Clean-Queue; Clear-Journal; Set-Cfg 0 25 1 0.05
-  $ff = PlantHolder -id 'stalled' -session 'holder-stalled' -CreatedMinAgo 1
-  $r = RunLand 's-w-f' 'w1'
-  $jf2 = @(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'stalled' })
-  Check 'F: a STALLED holder is reaped and the land proceeds (exit 0)' ($r.code -eq 0) "code=$($r.code) $($r.out)"
-  Check 'F: land-autoreap names the stalled ticket' ($jf2.Count -eq 1) ($jf2 | ConvertTo-Json -Compress)
-  # The reason must carry BOTH halves of the proof: the verdict ('stalled holder') and the evidence that
-  # nothing progressed ('no step event'), plus the CPU reading that distinguishes parked from working.
-  # These strings are the ones Get-StalledHolderReason actually emits - an assertion on wording the
-  # implementation does not produce is a stale test, and it turned this suite red at 467 s (caught only
-  # when the INSTALL ran it: the pre-push gate list does not include `land reap`).
-  Check 'F: the reason says stalled, with the evidence' ($jf2.Count -eq 1 -and "$($jf2[0].reason)" -match 'stalled holder' -and "$($jf2[0].reason)" -match 'no step event' -and "$($jf2[0].reason)" -match 'idle for') ($jf2 | ConvertTo-Json -Compress)
-  Check 'F: the stalled holder ticket is gone' (-not (Test-Path $ff))
+  $idleHolder = Start-Process ping -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden -PassThru
+  try {
+    $ff = PlantHolder -id 'stalled' -session 'holder-stalled' -CreatedMinAgo 1 -Holder $idleHolder
+    $cpuF0 = $idleHolder.TotalProcessorTime.TotalSeconds
+    $r = RunLand 's-w-f' 'w1'
+    $idleHolder.Refresh()
+    $holderF = "holder pid $($idleHolder.Id) exited=$($idleHolder.HasExited), $([math]::Round($idleHolder.TotalProcessorTime.TotalSeconds - $cpuF0, 2)) s CPU during the land"
+    # The precondition, checked rather than assumed: a holder that died is reaped by the dead-pid path, not this one.
+    Check 'F: precondition - the idle holder outlived the land' (-not $idleHolder.HasExited) $holderF
+    $jf2 = @(JEvents 'land-autoreap' | Where-Object { $_.ticket -eq 'stalled' })
+    Check 'F: a STALLED holder is reaped and the land proceeds (exit 0)' ($r.code -eq 0) "code=$($r.code) ($holderF) $($r.out)"
+    Check 'F: land-autoreap names the stalled ticket' ($jf2.Count -eq 1) ($jf2 | ConvertTo-Json -Compress)
+    # The reason must carry BOTH halves of the proof: the verdict ('stalled holder') and the evidence that
+    # nothing progressed ('no step event'), plus the CPU reading that distinguishes parked from working.
+    # These strings are the ones Get-StalledHolderReason actually emits - an assertion on wording the
+    # implementation does not produce is a stale test, and it turned this suite red at 467 s (caught only
+    # when the INSTALL ran it: the pre-push gate list does not include `land reap`).
+    Check 'F: the reason says stalled, with the evidence' ($jf2.Count -eq 1 -and "$($jf2[0].reason)" -match 'stalled holder' -and "$($jf2[0].reason)" -match 'no step event' -and "$($jf2[0].reason)" -match 'idle for') ($jf2 | ConvertTo-Json -Compress)
+    Check 'F: the stalled holder ticket is gone' (-not (Test-Path $ff))
+  } finally { Stop-Process -Id $idleHolder.Id -Force -ErrorAction SilentlyContinue }
 
   # ---- G) negative: a holder that is still INSIDE the stall budget is never touched. Without this the
   #         branch would reap every freshly-taken lock, which is the destructive failure mode.
