@@ -2862,6 +2862,41 @@ function Invoke-Run {
   }
 }
 
+# F2-agentq (2026-12-25, coordinator ba444d3f; ADR 0024). A repo's pre-commit may DEFER a step it cannot run in this
+# process (os error 448) to the land gate, which re-runs it on the exact tree; the hook appends one JSON line per
+# deferral ({at, step, reason, indexTree, files}) to `git rev-parse --git-path agentq-hook-deferrals.jsonl`. The commit
+# reads only the bytes past the length it noted just before `git commit`, so a line from an earlier, refused attempt is
+# never attributed to it. Returns $null when this commit deferred nothing.
+function Get-HookDeferralFile {
+  $rel = "$(& git rev-parse --git-path agentq-hook-deferrals.jsonl 2>$null)".Trim()
+  if (-not $rel) { return '' }
+  if ([IO.Path]::IsPathRooted($rel)) { return $rel }
+  Join-Path (Get-Location).Path $rel
+}
+function Read-HookDeferrals([string]$file, [long]$from) {
+  if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+  $len = (Get-Item -LiteralPath $file).Length
+  if ($len -lt $from) { $from = 0 }   # rewritten since the commit started: everything in it is this commit's
+  if ($len -eq $from) { return $null }
+  $fs = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    $null = $fs.Seek($from, [IO.SeekOrigin]::Begin)
+    $buf = New-Object byte[] ($len - $from)
+    $n = $fs.Read($buf, 0, $buf.Length)
+  } finally { $fs.Dispose() }
+  $steps = [Collections.Generic.List[string]]::new(); $files = [Collections.Generic.List[string]]::new(); $trees = [Collections.Generic.List[string]]::new()
+  foreach ($l in ([Text.Encoding]::UTF8.GetString($buf, 0, $n) -split "`r?`n")) {
+    if (-not $l.Trim()) { continue }
+    try { $d = $l | ConvertFrom-Json -DateKind String } catch { continue }
+    $s = "$($d.step)".Trim(); if (-not $s) { continue }
+    if (-not $steps.Contains($s)) { $steps.Add($s) }
+    foreach ($f in @($d.files)) { if ("$f" -and -not $files.Contains("$f")) { $files.Add("$f") } }
+    if ("$($d.indexTree)" -and -not $trees.Contains("$($d.indexTree)")) { $trees.Add("$($d.indexTree)") }
+  }
+  if (-not $steps.Count) { return $null }
+  [pscustomobject]@{ steps = @($steps); files = @($files); trees = @($trees) }
+}
+
 function Invoke-Commit {
   $repo = Get-RepoInfo $Repo
   Assert-ExpectedRepo $repo
@@ -2964,6 +2999,8 @@ function Invoke-Commit {
       $msg = "$Message`n`nAgent-Session: $Session`nAgent-Purpose: $Purpose"
       $tmp = [IO.Path]::GetTempFileName()
       [IO.File]::WriteAllText($tmp, $msg, [Text.UTF8Encoding]::new($false))
+      $defFile = Get-HookDeferralFile
+      $defFrom = if ($defFile -and (Test-Path -LiteralPath $defFile -PathType Leaf)) { (Get-Item -LiteralPath $defFile).Length } else { 0 }
       & git commit -q -F $tmp -- @plist
       $cc = $LASTEXITCODE; Remove-Item $tmp -Force
       if ($cc) {
@@ -2978,6 +3015,12 @@ function Invoke-Commit {
       Write-Journal @{ event = 'commit'; resource = $res; sha = $sha; purpose = $Purpose; message = $Message; paths = $files; foreign = $foreign; repo = $repo.Name }
       if ($foreign) { [Console]::Error.WriteLine("agentq: WARNING commit $sha also contains files outside -Paths: $($foreign -join ', ')") }
       Write-Output "committed $sha ($($files.Count) files)"
+      $def = Read-HookDeferrals $defFile $defFrom
+      if ($def) {
+        $tree = "$(& git rev-parse 'HEAD^{tree}')".Trim()
+        Write-Journal @{ event = 'commit-hook-deferred'; resource = $res; sha = $sha; tree = $tree; steps = $def.steps; files = $def.files; indexTrees = $def.trees; treeMatch = ($def.trees -contains $tree); purpose = $Purpose; repo = $repo.Name }
+        Write-Output "agentq: commit $sha - the pre-commit DEFERRED $($def.steps -join ', ') to the land gate (could not run in this process); journalled as commit-hook-deferred"
+      }
     } finally { Pop-Location }
     # ---- push phase (ADR 0014 D1) ----------------------------------------------------------------
     # The index lock ENDS here. Holding `commit:<repo>` across the pre-push gates (husky lint/typecheck,

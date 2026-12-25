@@ -119,6 +119,8 @@ $script:AqSuiteInputMap = [ordered]@{
     'land batch faults'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/fake-gate.ps1', 'ps/tests/test-land-batch-faults.ps1')
     # P1 (ADR 0023): the engine's credit rules, the fake gate's attest evidence, and landExactTree from the config
     'land gate attest'        = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/bin/agentq-config.json', 'ps/tests/fake-gate.ps1', 'ps/tests/test-land-gate-attest.ps1')
+    # F2-agentq (ADR 0024): the commit path journals the hook's deferral lines with the sha
+    'commit hook deferred'    = @('ps/bin/agentq.ps1', 'ps/tests/test-commit-hook-deferred.ps1')
     # release-slot-at-land-queue (ADR 0017 addendum): drives the engine with its own config (AGENTQ_CONFIG)
     'land release slot'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-land-release-slot.ps1')
     # B1/B2 (2026-12-24, ADR 0017): lease liveness follows the holder session; a dirty broken slot is quarantined.
