@@ -74,8 +74,15 @@ Set-Content -LiteralPath $lb1 -Value 'starting; silent while the child works'
 # it ran at the console's pace - measured 2026-12-25 with ~270 consoles on the box: ~0.02 core (0.5 s CPU in
 # 23 s), below the 0.25-core bar, and wait-job rightly called that tree idle (the `jobs` red of the 23:28Z full
 # run, red alone too). Silent, the same loop takes 0.66-0.96 core: a tree that really burns, as the check says.
-$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'while($true){$null = 1+1}' -WindowStyle Hidden -PassThru
-Start-Sleep -Milliseconds 400
+$burnStart = Join-Path $tmp 'flat-burn.started'
+# The burner marks its own start as its FIRST statement, and the check begins only once that marker exists: a
+# precondition, waited for and checked, never a bound. The case used to sleep 400 ms and judge a tree whose pwsh had
+# not reached its loop yet - idle and silent, so wait-job rightly said STALLED (release full run #6, serial: the tree
+# held only the burner's conhost, 0.1 s CPU; a pwsh start takes 10-40 s at times on this box).
+$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "[IO.File]::WriteAllText('$burnStart', '1'); while(`$true){`$null = 1+1}" -WindowStyle Hidden -PassThru
+$bsw = [Diagnostics.Stopwatch]::StartNew()
+while (-not (Test-Path -LiteralPath $burnStart) -and -not $burn.HasExited -and $bsw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }
+Check 'precondition: the burner reached its loop before the check' (Test-Path -LiteralPath $burnStart) "burner pid $($burn.Id) exited=$($burn.HasExited) after $([math]::Round($bsw.Elapsed.TotalSeconds, 1)) s"
 $r = Run-Wait @('-Log', $lb1, '-Done', 'DONE', '-Pid', "$($burn.Id)", '-EveryS', '0.2', '-StallSec', '1.5', '-MaxSec', '6')
 Check 'flat log + CPU-burning tree is NOT STALLED (no exit 2)' ($r.code -ne 2) "code=$($r.code) $($r.out)"
 Check 'a silent-but-working tree prints the one-line "quiet but working" notice' ($r.out -match 'quiet but working') $r.out
