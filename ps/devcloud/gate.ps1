@@ -180,47 +180,52 @@ if (-not $gateList.Count) {
 # --- (i-a) the gate cache (ADR 0019): this exact content already passed these suites -> PASS, run nothing.
 # Checked BEFORE any lane is probed or woken: a verdict already on record needs no machine at all. A land
 # runs THIS script for its pre-gate, again when origin/main moved during it, and once more for the in-queue
-# gate in the land slot - nearly always on the SAME suite inputs, because main mostly moves outside them (the
-# tracker mirror commits every ~15 min). 2026-12-24: one land paid 52 + 42 + 50 min for one verdict. The
-# first green run records it (here, or a full run-all); the rest are a lookup. A repo with no
-# gateCacheRoots, a dirty tree or AGENTQ_GATE_NO_CACHE=1 runs exactly as before.
-$gateFp = $null; $gateRoots = @(); $gateCacheTtl = 24.0
+# gate in the land slot - nearly always on the SAME content, because main mostly moves only in the tracker
+# mirror (.agentq/**, excluded). 2026-12-24: one land paid 52 + 42 + 50 min for one verdict.
+# The three conditions it runs under (coordinator ba444d3f, 2026-12-25):
+#   (a) the key is the WHOLE repo at HEAD minus gateCacheExclude.<repo>; a dirty or untracked path anywhere
+#       else means no key, so this content is gated for real;
+#   (b) only a FULL green run records (run-all.ps1: every suite, or the whole gate list with nothing
+#       skipped) - this script NEVER records, so a narrowed pass never enters the cache;
+#   (c) every hit it passes on is a journal line, written BEFORE the pass; a hit that cannot be journaled
+#       is not used. -DryRun reports what the cache would do and journals nothing.
+# A repo with no gateCacheExclude entry, a dirty tree or AGENTQ_GATE_NO_CACHE=1 runs exactly as before.
+$gateFp = $null; $gateScope = $null; $gateCacheTtl = 24.0
 $gateCacheModule = Join-Path $repoRoot 'ps\bin\agentq-gate-cache.ps1'
 if ($env:AGENTQ_GATE_NO_CACHE -eq '1') { "AGENTQ-CLOUD-GATE: gate cache off (AGENTQ_GATE_NO_CACHE=1) - running." }
 elseif (Test-Path -LiteralPath $gateCacheModule) {
     try {
         . $gateCacheModule
-        $gateRoots = @(Get-AqGateCacheRoots $cfg $RepoKey)
-        if ($gateRoots.Count) {
+        $gateScope = Get-AqGateCacheScope $cfg $RepoKey
+        if ($gateScope) {
             $gateCacheTtl = Get-AqGateCacheTtlHours $cfg
-            $gateFp = Get-AqGateFingerprint $repoRoot $gateRoots
+            $gateFp = Get-AqGateFingerprint $repoRoot $gateScope
             if (-not $gateFp) {
-                "AGENTQ-CLOUD-GATE: gate cache not used - uncommitted or untracked changes under $($gateRoots -join ', ') (the files on disk are not the committed content)."
+                "AGENTQ-CLOUD-GATE: gate cache not used - uncommitted or untracked changes in $(Format-AqGateExclude $gateScope) (the files on disk are not the committed content)."
             } else {
                 $hit = Find-AqGateGreen $RepoKey $gateFp $gateList $gateCacheTtl
                 if ($hit) {
                     $hitHead = "$($hit['head'])"
-                    "AGENTQ-CLOUD-GATE: PASS from the gate cache - these suite inputs ($(Format-AqGateFingerprint $gateFp)) already passed all $($gateList.Count) suites at $($hit['at']) ($(@($hit['sources']) -join '; '), HEAD $($hitHead.Substring(0, [Math]::Min(10, $hitHead.Length)))); nothing re-run. AGENTQ_GATE_NO_CACHE=1 forces a run."
-                    exit 0
+                    $hitWhat = "this content ($(Format-AqGateFingerprint $gateFp)) already passed all $($gateList.Count) suites at $($hit['at']) ($(@($hit['sources']) -join '; '), HEAD $($hitHead.Substring(0, [Math]::Min(10, $hitHead.Length))))"
+                    if ($DryRun) {
+                        "AGENTQ-CLOUD-GATE: -DryRun - the gate cache WOULD pass this gate: $hitWhat. Nothing run, nothing journaled."
+                        exit 0
+                    }
+                    $journaled = Write-AqGateCacheEvent @{ event = 'gate-cache-hit'; resource = "gate-cache:$RepoKey"; repo = $RepoKey; key = $gateFp.key; head = $gateFp.head; suites = $gateList.Count; recordAt = "$($hit['at'])"; recordHead = $hitHead; recordSources = @($hit['sources']) }
+                    if ($journaled) {
+                        "AGENTQ-CLOUD-GATE: PASS from the gate cache - $hitWhat; nothing re-run (journaled: gate-cache-hit). AGENTQ_GATE_NO_CACHE=1 forces a run."
+                        exit 0
+                    }
+                    "AGENTQ-CLOUD-GATE: gate cache: a green record matches, but the hit could not be journaled - not used (every hit must be on the journal); running."
+                } else {
+                    "AGENTQ-CLOUD-GATE: gate cache: no green record for this content ($(Format-AqGateFingerprint $gateFp)) - running."
                 }
-                "AGENTQ-CLOUD-GATE: gate cache: no green record for these suite inputs ($(Format-AqGateFingerprint $gateFp)) - running."
             }
         }
     } catch {
         "AGENTQ-CLOUD-GATE: gate cache unavailable ('$($_.Exception.Message)') - running."
         $gateFp = $null
     }
-}
-# Record a PASS for this content - only when the content is still the content the suites ran on. A narrowed
-# pass records the whole list: the gate's own verdict already counts a proven skip as passed (see the
-# selection below), and the record only remembers that verdict for these exact inputs.
-function Save-GateGreen([string]$Source, [int]$Sec) {
-    if (-not $gateFp) { return }
-    try {
-        $now = Get-AqGateFingerprint $repoRoot $gateRoots
-        if (-not $now -or $now.key -ne $gateFp.key) { "AGENTQ-CLOUD-GATE: gate cache: not recorded - the suite inputs changed while the gate ran."; return }
-        if (Write-AqGateGreen $RepoKey $gateFp $gateList $Source $Sec $gateCacheTtl) { "AGENTQ-CLOUD-GATE: gate cache: recorded - these suite inputs passed all $($gateList.Count) suites (the next gate of this content is a lookup)." }
-    } catch { "AGENTQ-CLOUD-GATE: gate cache: not recorded ('$($_.Exception.Message)')." }
 }
 
 # --- (i-b) a lane that cannot RUN is not a lane ---------------------------------------------------
@@ -393,12 +398,12 @@ if ($LocalOnly) {
     # run-all.ps1 reads AGENTQ_TEST_SKIP (its documented -Skip override), so the same narrowing applies here.
     if ($narrow) { $env:AGENTQ_TEST_SKIP = ($selection.Skip -join ',') } else { Remove-Item Env:AGENTQ_TEST_SKIP -ErrorAction SilentlyContinue }
     if ($narrow) { "AGENTQ-CLOUD-GATE: $selectionReason (AGENTQ_TEST_SKIP=$env:AGENTQ_TEST_SKIP)" } else { "AGENTQ-CLOUD-GATE: full list - $selectionReason" }
-  $gateWatch = [Diagnostics.Stopwatch]::StartNew()
   & pwsh -NoProfile -File $runAll -RepoSuites -Parallel $PoolParallel -TimeoutMin $SuiteTimeoutMin
     $localCode = $LASTEXITCODE
     if ($localCode -eq 0) {
         "AGENTQ-CLOUD-GATE: PASS (local exit 0; the pool was not used)"
-        Save-GateGreen $(if ($narrow) { "gate local, narrowed: $($gateList.Count - @($selection.Skip).Count) of $($gateList.Count) ran, the rest proven unaffected" } else { 'gate local, full list' }) ([int]$gateWatch.Elapsed.TotalSeconds)
+        # (b): the record, if any, was written by run-all itself - only for the FULL gate list.
+        if ($gateFp -and $narrow) { "AGENTQ-CLOUD-GATE: gate cache: not recorded - a narrowed pass is never a cache verdict (only a full run or the full gate list records)." }
     }
     else { "AGENTQ-CLOUD-GATE: FAILED (local exit $localCode; the pool was not used)" }
     exit $localCode
@@ -461,5 +466,4 @@ if ($remote -ne 0) {
     exit $remote
 }
 "AGENTQ-CLOUD-GATE: PASS (remote exit 0; gateSuites.$RepoKey = $($gateList.Count) suites on ws-$Workspace)"
-Save-GateGreen "gate pool ws-$Workspace" 0
 exit 0

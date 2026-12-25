@@ -364,6 +364,10 @@ $suites = [ordered]@{
   'land share lock' = @('-File', (Join-Path $PSScriptRoot 'test-land-share-lock.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land holder reap' = @('-File', (Join-Path $PSScriptRoot 'test-land-holder-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land batch faults' = @('-File', (Join-Path $PSScriptRoot 'test-land-batch-faults.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25 (ADR 0017 addendum, P1): a lease survives an app restart - the app's own session events and a
+  # restart grace keep an app session's lease alive after its owner pid died - and a chat id can no longer move an
+  # app session's slot to another session (the 23:03:08Z D7 hand-back, reproduced).
+  'restart liveness' = @('-File', (Join-Path $PSScriptRoot 'test-lease-restart-liveness.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-12-24 (ADR 0018, P0): worktree.ps1 prune/migrate/relocate/remove never touch a Copilot app session's
   # worktree (a path under copilot-worktrees / CopilotCodingHome), and the hourly prune task runs its destructive
   # steps only with worktreePruneTask: true (otherwise a -WhatIf dry run) while its housekeeping always runs.
@@ -758,11 +762,18 @@ $total = [Diagnostics.Stopwatch]::StartNew()
 # (2026-11-20: a 35-min full run was edited while it ran; without this the record would have claimed
 # "green" for code the suites never saw).
 $hashAtStart = Get-SourceHash
-# ADR 0019: a FULL green run is also a gate verdict for its suite inputs (ps/bin/agentq-gate-cache.ps1), so
-# the land gates of the same content - pre-gate, a second round, the in-queue gate - become a lookup.
-# Fingerprinted HERE, before any suite runs, and re-checked at the end exactly like the green record.
+# ADR 0019: a FULL green run is also a gate verdict for its content (ps/bin/agentq-gate-cache.ps1), so the
+# land gates of the same content - pre-gate, a second round, the in-queue gate - become a lookup.
+# Condition (b) (coordinator ba444d3f, 2026-12-25): only a FULL run records - every suite, or the repo's
+# whole gate list (-RepoSuites, which is what `gate.ps1 -LocalOnly` runs when it cannot prove a narrowing).
+# -Only, -Skip and AGENTQ_TEST_SKIP make a narrowed run, and a narrowed run never records. Fingerprinted
+# HERE, before any suite runs, and re-checked at the end exactly like the green record.
 $gateCache = $null
-if (-not $onlyNames.Count -and -not $skipWhy.Count -and $env:AGENTQ_GATE_NO_CACHE -ne '1') {
+$gcFullRun = (-not $onlyNames.Count) -and (-not $skipWhy.Count)
+$gcGateList = [bool]$RepoSuites -and (-not $skipWhy.Count)
+if ($env:AGENTQ_GATE_NO_CACHE -eq '1') { }
+elseif (-not ($gcFullRun -or $gcGateList)) { Write-Host 'gate cache: this run records no gate verdict - narrowed (-Only, -Skip or AGENTQ_TEST_SKIP); only a full run or the full gate list records' }
+else {
   $gcModule = Join-Path $bin 'agentq-gate-cache.ps1'
   if (Test-Path -LiteralPath $gcModule) {
     try {
@@ -774,11 +785,12 @@ if (-not $onlyNames.Count -and -not $skipWhy.Count -and $env:AGENTQ_GATE_NO_CACH
       $gcKey = ''
       $gcCommon = "$(& git -C $gcTop rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim()
       if ($LASTEXITCODE -eq 0 -and $gcCommon -and (Test-Path -LiteralPath $gcCommon)) { $gcKey = Split-Path (Split-Path ($gcCommon -replace '/', '\') -Parent) -Leaf }
-      $gcRoots = @(Get-AqGateCacheRoots $gcCfg $gcKey)
-      if ($gcKey -and $gcRoots.Count) {
-        $gcFp = Get-AqGateFingerprint $gcTop $gcRoots
-        if ($gcFp) { $gateCache = @{ key = $gcKey; top = $gcTop; roots = $gcRoots; fp = $gcFp; ttl = (Get-AqGateCacheTtlHours $gcCfg) } }
-        else { Write-Host "gate cache: this run records no gate verdict - uncommitted or untracked changes under $($gcRoots -join ', ')" }
+      $gcScope = if ($gcKey) { Get-AqGateCacheScope $gcCfg $gcKey } else { $null }
+      if ($gcScope) {
+        $gcFp = Get-AqGateFingerprint $gcTop $gcScope
+        $gcSource = if ($gcFullRun) { 'run-all full' } else { 'run-all -RepoSuites (full gate list)' }
+        if ($gcFp) { $gateCache = @{ key = $gcKey; top = $gcTop; scope = $gcScope; fp = $gcFp; ttl = (Get-AqGateCacheTtlHours $gcCfg); source = $gcSource } }
+        else { Write-Host "gate cache: this run records no gate verdict - uncommitted or untracked changes in $(Format-AqGateExclude $gcScope)" }
       }
     } catch { Write-Host "gate cache: unavailable ($($_.Exception.Message))"; $gateCache = $null }
   }
@@ -814,7 +826,11 @@ if (-not $onlyNames.Count -and -not $skipWhy.Count -and $env:AGENTQ_GATE_NO_CACH
 # stalling the whole gate, which is the property a land gate needs.
 # `land share lock` and `land holder reap` joined 2026-12-24 (ADR 0017): they measure a land's heartbeat, its bounded
 # slot wait and a reaper's verdict on real processes in seconds, so a churning pool reads as a stalled holder.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land share lock', 'land holder reap')
+# `jobs` joined 2026-12-25 for the same reason: it bounds wait-job in seconds on real child processes. Pooled, two runs
+# went red on four of its timing checks (the cloud-placement 3 s window, the bound + startup check, and auto-bind plus
+# the wake metric off one 2 s job), while it was 93/93 green alone (224 s). It is not in the land gate list, so this
+# costs a full run ~4 serial minutes and a land nothing.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land share lock', 'land holder reap', 'jobs')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
@@ -997,13 +1013,18 @@ if (-not $onlyNames.Count -and -not $skipWhy.Count -and -not $skipped) {
     Write-Host "green record: $greenFile"
     }
   } catch { Write-Host "green record: not written ($($_.Exception.Message))" }
-  if ($gateCache) {
+}
+# The gate-cache record (condition b): every selected suite ran (nothing skipped, not even a missing file)
+# and passed - a red run exited above - on the content fingerprinted before the first suite started.
+if ($gateCache) {
+  if ($skipped) { Write-Host "gate cache: NOT recorded - $skipped suite(s) were skipped, so this is not a full run" }
+  else {
     try {
-      $gcNow = Get-AqGateFingerprint $gateCache.top $gateCache.roots
-      if (-not $gcNow -or $gcNow.key -ne $gateCache.fp.key) { Write-Host 'gate cache: NOT recorded - the suite inputs changed while the suites ran' }
-      elseif (Write-AqGateGreen $gateCache.key $gateCache.fp @($names) 'run-all full' ([int][math]::Round($total.Elapsed.TotalSeconds)) $gateCache.ttl) {
-        Write-Host "gate cache: recorded - this content passed all $ran suites ($(Format-AqGateFingerprint $gateCache.fp)); a land gate of it is a lookup"
-      }
+      $gcNow = Get-AqGateFingerprint $gateCache.top $gateCache.scope
+      if (-not $gcNow -or $gcNow.key -ne $gateCache.fp.key) { Write-Host 'gate cache: NOT recorded - the content changed while the suites ran' }
+      elseif (Write-AqGateGreen $gateCache.key $gateCache.fp @($selected) $gateCache.source ([int][math]::Round($total.Elapsed.TotalSeconds)) $gateCache.ttl) {
+        Write-Host "gate cache: recorded and journaled - this content passed all $ran suites ($(Format-AqGateFingerprint $gateCache.fp)); a land gate of it is a lookup"
+      } else { Write-Host 'gate cache: NOT recorded - the journal could not take the gate-cache-record line (a record must be on the journal)' }
     } catch { Write-Host "gate cache: not recorded ($($_.Exception.Message))" }
   }
 }

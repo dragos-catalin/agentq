@@ -119,10 +119,14 @@ $script:AqSuiteInputMap = [ordered]@{
     'land batch faults'       = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/fake-gate.ps1', 'ps/tests/test-land-batch-faults.ps1')
     # B1/B2 (2026-12-24, ADR 0017): lease liveness follows the holder session; a dirty broken slot is quarantined.
     'lease session liveness'  = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-lease-session-liveness.ps1')
+    # P1 (2026-12-25, ADR 0017 addendum): liveness across an app restart (the app's session events, the restart
+    # grace) and the chat-hint hand-back; its config keys live in agentq-config.json, a harness file.
+    'restart liveness'        = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-lease-restart-liveness.ps1')
     'slot quarantine'         = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-agentq-slot-quarantine.ps1')
     'post-land hook'          = @('ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-post-land.ps1')
-    # ADR 0019 (2026-12-24): the gate cache - the module, the gate that reads/writes it, and the selection it rides on.
-    'gate cache'              = @('ps/bin/agentq-gate-cache.ps1', 'ps/devcloud/gate.ps1', 'ps/bin/agentq-suite-inputs.ps1', 'ps/tests/test-gate-cache.ps1')
+    # ADR 0019 (2026-12-24): the gate cache - the module, the gate that reads it, the runner that records it (its W
+    # section runs the REAL run-all.ps1), and the selection it rides on.
+    'gate cache'              = @('ps/bin/agentq-gate-cache.ps1', 'ps/devcloud/gate.ps1', 'ps/tests/run-all.ps1', 'ps/bin/agentq-suite-inputs.ps1', 'ps/tests/test-gate-cache.ps1')
     # ADR 0018 (2026-12-24, P0): app-managed worktrees are never pruned/migrated/moved; the prune task's gate. migrate
     # shells out to `agentq backup`, hence the engine.
     'worktree app guard'      = @('ps/bin/worktree.ps1', 'ps/bin/worktree-prune-task.ps1', 'ps/bin/agentq.ps1', 'ps/bin/agentq-v2.ps1', 'ps/tests/test-worktree-app-guard.ps1')

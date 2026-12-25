@@ -530,14 +530,96 @@ try {
   $windowSec = $CpuProbeSec
   # NOT $pId: PowerShell variable names are case-INsensitive and $PID is read-only, so
   # `foreach ($pId in ...)` aborts the whole script ("Cannot overwrite variable PID").
+  # The parent map from ONE kernel snapshot (2026-12-25). `Process.Parent` calls Process.GetProcessById, which
+  # enumerates EVERY process, so a `.Parent` sweep is O(N^2): measured on a 1085-process box, 0.26 s idle but 3-26 s
+  # under process churn (3193, 4731, 15027, 11039, 26090 ms in three runs of one fixture), and the watch is blind for
+  # all of it - a WEDGED verdict landed AFTER the child had printed again, and a WEDGED-HARD kill fired on a tree whose
+  # output had already resumed (`runbuild cloud aware` red alone, 2026-12-25). CreateToolhelp32Snapshot returns
+  # every (pid, parent pid) pair at once: 0.1-0.2 s for ~1100 processes under that load. The kernel32 entry points are
+  # declared through Reflection.Emit (~25 ms), NOT Add-Type: Add-Type runs the C# compiler, ~0.7-1 s on every build
+  # start, and a trivial build then failed `build orphan lock` 3a's 6 s bound. The entry is read from a raw buffer at
+  # the documented PROCESSENTRY32W offsets (pid at 8; parent pid at 32 on x64, 24 on x86), so no struct type is
+  # needed. Any failure falls back to the `.Parent` sweep for the rest of the run: the worst case is today's behaviour.
+  $script:ProcSnapOk = $null
+  $script:ProcSnapApi = $null
+  $script:ProcSnapErr = ''
+  $script:ProcSnapNoted = $false
+  $script:TreeVia = ''
+  function Get-ProcParentPairs {
+    if ($script:ProcSnapOk -eq $false) { return $null }
+    try {
+      if (-not $script:ProcSnapApi) {
+        $an = [Reflection.AssemblyName]::new('AqRunBuildProcSnap')
+        $ab = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($an, [Reflection.Emit.AssemblyBuilderAccess]::Run)
+        $tb = $ab.DefineDynamicModule('AqRunBuildProcSnap').DefineType('AqRunBuildProcSnap', [Reflection.TypeAttributes]'Public, Abstract, Sealed, Class')
+        foreach ($sig in @(
+            @('CreateToolhelp32Snapshot', [IntPtr], [Type[]]@([uint32], [uint32])),
+            @('Process32FirstW', [bool], [Type[]]@([IntPtr], [IntPtr])),
+            @('Process32NextW', [bool], [Type[]]@([IntPtr], [IntPtr])),
+            @('CloseHandle', [bool], [Type[]]@([IntPtr])))) {
+          $pm = $tb.DefinePInvokeMethod($sig[0], 'kernel32.dll', [Reflection.MethodAttributes]'Public, Static, PinvokeImpl, HideBySig', [Reflection.CallingConventions]::Standard, $sig[1], $sig[2], [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
+          $pm.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
+        }
+        $script:ProcSnapApi = $tb.CreateType()
+      }
+      $api = $script:ProcSnapApi
+      $mar = [Runtime.InteropServices.Marshal]
+      $snap = $api::CreateToolhelp32Snapshot(2, 0)              # TH32CS_SNAPPROCESS
+      if ($snap -eq [IntPtr]::Zero -or $snap -eq [IntPtr]::new(-1)) { $script:ProcSnapOk = $false; $script:ProcSnapErr = 'CreateToolhelp32Snapshot returned an invalid handle'; return $null }
+      $x64 = [IntPtr]::Size -eq 8
+      $size = if ($x64) { 568 } else { 556 }; $ppOff = if ($x64) { 32 } else { 24 }
+      $buf = $mar::AllocHGlobal($size)
+      $list = [Collections.Generic.List[int]]::new(4096)
+      try {
+        $mar::WriteInt32($buf, 0, $size)
+        $more = $api::Process32FirstW($snap, $buf)
+        while ($more) { $list.Add($mar::ReadInt32($buf, 8)); $list.Add($mar::ReadInt32($buf, $ppOff)); $more = $api::Process32NextW($snap, $buf) }
+      } finally { [void]$api::CloseHandle($snap); $mar::FreeHGlobal($buf) }
+      if ($list.Count -lt 2) { $script:ProcSnapOk = $false; $script:ProcSnapErr = 'the snapshot listed no process'; return $null }
+      $script:ProcSnapOk = $true
+      return , $list.ToArray()
+    } catch { $script:ProcSnapOk = $false; $script:ProcSnapErr = "$($_.Exception.Message)"; return $null }
+  }
   function Update-TreePids {
     param([int]$Root, [hashtable]$Tree)
-    # EXPENSIVE (a full get-Process sweep). Discovery only: call it on a flat sample, never on a
-    # growing one, so the verdict clock stays tight exactly when it matters.
+    # Discovery only: call it on a flat sample, never on a growing one, so the verdict clock stays tight exactly
+    # when it matters. A kernel snapshot when it can (see Get-ProcParentPairs), the `.Parent` sweep otherwise.
     $kids = @{}
-    foreach ($x in @(Get-Process -ErrorAction SilentlyContinue)) {
-      $xid = [int]$x.Id
-      try { $par = $x.Parent; if ($par) { $parId = [int]$par.Id; if (-not $kids.ContainsKey($parId)) { $kids[$parId] = @() }; $kids[$parId] += $xid } } catch { }
+    $pairs = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { Get-ProcParentPairs } else { $null }
+    $script:TreeVia = if ($pairs) { 'snapshot' } else { 'sweep' }
+    # Said ONCE, in the build log: a verdict reached on the slow path must be explainable from the log alone.
+    if ($script:ProcSnapOk -eq $false -and -not $script:ProcSnapNoted) {
+      $script:ProcSnapNoted = $true
+      try { "=== process snapshot unavailable ($($script:ProcSnapErr)) - tree discovery falls back to the .Parent sweep" | Add-Content $logPath -Encoding UTF8 } catch { }
+    }
+    if ($pairs) {
+      for ($i = 0; $i -lt $pairs.Count; $i += 2) {
+        $xid = [int]$pairs[$i]; $parId = [int]$pairs[$i + 1]
+        if ($xid -eq $parId) { continue }
+        if (-not $kids.ContainsKey($parId)) { $kids[$parId] = [Collections.Generic.List[int]]::new() }
+        $kids[$parId].Add($xid)
+      }
+    } else {
+      foreach ($x in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $xid = [int]$x.Id
+        try { $par = $x.Parent; if ($par) { $parId = [int]$par.Id; if (-not $kids.ContainsKey($parId)) { $kids[$parId] = [Collections.Generic.List[int]]::new() }; $kids[$parId].Add($xid) } } catch { }
+      }
+    }
+    # A snapshot records the parent pid each process was CREATED by, and pids are recycled: an orphan whose parent
+    # died may name a pid that now belongs to an unrelated process in this tree. `.Parent` rejects a "parent" that
+    # started after the child; the snapshot path applies the same rule, checked only for a pid new to the tree (a
+    # handful per discovery, ~0.1 ms each for our own processes). An unreadable start time is not proof of anything
+    # and the pid is kept, as before: the tree only feeds CPU sums (the kill is `taskkill /T` on the root), so a
+    # stray member can only defer a verdict, never cause one.
+    $startOf = @{}
+    $getStart = {
+      param([int]$Id)
+      if (-not $startOf.ContainsKey($Id)) {
+        $st = $null
+        try { $st = [Diagnostics.Process]::GetProcessById($Id).StartTime } catch { $st = $null }
+        $startOf[$Id] = $st
+      }
+      $startOf[$Id]
     }
     # Depth 12, not 6 (2026-12-01): a POOLED gate nests cmd -> pwsh(run-build) -> pwsh(gate.ps1) ->
     # pwsh(run-all) -> pwsh(suite) x4 -> pwsh/git children, i.e. SEVEN levels. At depth 6 the busiest
@@ -552,7 +634,14 @@ try {
         if ($seen.ContainsKey($procId)) { continue }
         $seen[$procId] = $true
         if (-not $Tree.ContainsKey($procId)) { $Tree[$procId] = 0.0 }
-        if ($kids.ContainsKey($procId)) { $next += $kids[$procId] }
+        if (-not $kids.ContainsKey($procId)) { continue }
+        foreach ($kid in $kids[$procId]) {
+          if ($pairs -and -not $Tree.ContainsKey($kid)) {
+            $kidStart = & $getStart $kid; $parStart = & $getStart $procId
+            if ($kidStart -and $parStart -and $kidStart -lt $parStart) { continue }
+          }
+          $next += $kid
+        }
       }
       $frontier = $next
     }
@@ -573,7 +662,7 @@ try {
   Update-TreePids -Root ([int]$proc.Id) -Tree $tree
   $treeSw.Stop()
   $lastCpu = Get-TreeCpu -Tree $tree                         # baseline BEFORE the loop
-  if ($treeSw.ElapsedMilliseconds -ge $DiscoveryNoteMs) { "=== tree discovery took $($treeSw.ElapsedMilliseconds) ms ($($tree.Count) pids)" | Add-Content $logPath -Encoding UTF8 }
+  if ($treeSw.ElapsedMilliseconds -ge $DiscoveryNoteMs) { "=== tree discovery took $($treeSw.ElapsedMilliseconds) ms ($($tree.Count) pids, $($script:TreeVia))" | Add-Content $logPath -Encoding UTF8 }
   # The clock starts here: silence is only silence we actually watched for.
   # The sweep above is not watched time and is not counted. `$blindMs` keeps the same rule inside the
   # loop: a discovery is time the loop cannot see output, so it is SUBTRACTED from the silence instead
@@ -624,11 +713,16 @@ try {
             # the verdict forever. The NEXT window still measures the new pids' real CPU, so a burning
             # grandchild is caught (one window later) and a silent one is not excused.
             $blindMs += $discSw.ElapsedMilliseconds
-            if ($discSw.ElapsedMilliseconds -ge $DiscoveryNoteMs) { "=== tree discovery took $($discSw.ElapsedMilliseconds) ms ($($tree.Count) pids)" | Add-Content $logPath -Encoding UTF8 }
+            if ($discSw.ElapsedMilliseconds -ge $DiscoveryNoteMs) { "=== tree discovery took $($discSw.ElapsedMilliseconds) ms ($($tree.Count) pids, $($script:TreeVia))" | Add-Content $logPath -Encoding UTF8 }
           }
         }
       } else { $cpuPrimed = $true }
       $lastCpu = $cpuSum; $lastCpuAt = [DateTime]::UtcNow
+      # The probe above (and a discovery inside it) is time the loop could not see output. Re-read before any
+      # verdict, so output that arrived meanwhile counts on THIS iteration (2026-12-25: a WEDGED marker was
+      # written after the child had printed again, because the growth check ran before a multi-second sweep).
+      Send-NewOutput $outFile $logPath $pos
+      if ($pos.Value -ne $lastPos) { $lastPos = $pos.Value; $outGrew = $true }
     }
     # Watched silence: wall time since the last growth, minus the time the loop spent blind in a
     # discovery. Computed before every verdict so the branch below reads exactly one number.
@@ -646,13 +740,16 @@ try {
         Write-Host $msg -ForegroundColor DarkGray
       }
     } elseif (-not $cloudBound -and -not $wedged -and $WedgeMin -gt 0 -and $silentSec -ge ($WedgeMin * 60.0)) {
-      $wedged = $true
-      $wedgedAt = [DateTime]::UtcNow
       # Probe the tree ONCE more (fresh, deep) and remember its CPU: the hard-kill below will require that
       # the tree burned (almost) nothing since THIS instant, so a tree that was merely mis-sampled flat is
       # never killed - without adding a blocking sleep to the loop (the wedge window is 3 s in the suite).
       Update-TreePids -Root ([int]$proc.Id) -Tree $tree
       $wedgedCpu = Get-TreeCpu -Tree $tree
+      # The probe is blind time too: output that arrived during it means the build is not silent.
+      Send-NewOutput $outFile $logPath $pos
+      if ($pos.Value -ne $lastPos) { $lastPos = $pos.Value; $lastGrowth = [DateTime]::UtcNow; $blindMs = 0L; continue }
+      $wedged = $true
+      $wedgedAt = [DateTime]::UtcNow
       $quiet = [math]::Round($silentSec / 60.0, 1)
       $w = @{ since = [DateTime]::UtcNow.ToString('o'); quietMin = $quiet; log = $logPath; pid = $proc.Id } | ConvertTo-Json -Compress
       foreach ($tf in $ticketFiles) { try { [IO.File]::WriteAllText("$tf.wedged", $w) } catch { } }
@@ -676,6 +773,15 @@ try {
       Update-TreePids -Root ([int]$proc.Id) -Tree $tree
       $nowCpu = Get-TreeCpu -Tree $tree
       $burnedSince = $nowCpu - $wedgedCpu
+      # Output that arrived during the probe is the strongest proof of life there is: clear the marker, no kill.
+      Send-NewOutput $outFile $logPath $pos
+      if ($pos.Value -ne $lastPos) {
+        $lastPos = $pos.Value; $lastGrowth = [DateTime]::UtcNow; $blindMs = 0L
+        $wedged = $false; $wedgedAt = [DateTime]::MinValue
+        foreach ($tf in $ticketFiles) { Remove-Item -LiteralPath "$tf.wedged" -Force -ErrorAction SilentlyContinue }
+        Write-Host 'build output resumed (WEDGED cleared)' -ForegroundColor DarkGray
+        continue
+      }
       if ($burnedSince -ge 0.5) {
         $wedgedAt = [DateTime]::UtcNow
         $lastGrowth = [DateTime]::UtcNow

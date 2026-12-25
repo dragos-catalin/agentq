@@ -286,6 +286,8 @@ $map = [ordered]@{
   'tests\test-land-share-lock.ps1' = 'bin\test-land-share-lock.ps1'
   'tests\test-land-holder-reap.ps1' = 'bin\test-land-holder-reap.ps1'
   'tests\test-land-batch-faults.ps1' = 'bin\test-land-batch-faults.ps1'
+  # ADR 0017 addendum (2026-12-25, P1): lease liveness across an app restart; the chat-hint hand-back.
+  'tests\test-lease-restart-liveness.ps1' = 'bin\test-lease-restart-liveness.ps1'
   # ADR 0018 (2026-12-24, P0): app-managed worktrees are outside worktree.ps1's lifecycle.
   'tests\test-worktree-app-guard.ps1' = 'bin\test-worktree-app-guard.ps1'
   # ADR 0019 (2026-12-24): the gate cache module (gate.ps1 and run-all.ps1 dot-source it) and its suite.

@@ -70,7 +70,11 @@ $sleeper | Stop-Process -Force -ErrorAction SilentlyContinue
 #     only bounds out at -MaxSec (exit 3).
 $lb1 = Join-Path $tmp 'flat-burn.log'
 Set-Content -LiteralPath $lb1 -Value 'starting; silent while the child works'
-$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'while($true){1+1}' -WindowStyle Hidden -PassThru
+# `$null =`: the burner must burn CPU, not print. `while($true){1+1}` wrote `2` to its console on every turn, so
+# it ran at the console's pace - measured 2026-12-25 with ~270 consoles on the box: ~0.02 core (0.5 s CPU in
+# 23 s), below the 0.25-core bar, and wait-job rightly called that tree idle (the `jobs` red of the 23:28Z full
+# run, red alone too). Silent, the same loop takes 0.66-0.96 core: a tree that really burns, as the check says.
+$burn = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'while($true){$null = 1+1}' -WindowStyle Hidden -PassThru
 Start-Sleep -Milliseconds 400
 $r = Run-Wait @('-Log', $lb1, '-Done', 'DONE', '-Pid', "$($burn.Id)", '-EveryS', '0.2', '-StallSec', '1.5', '-MaxSec', '6')
 Check 'flat log + CPU-burning tree is NOT STALLED (no exit 2)' ($r.code -ne 2) "code=$($r.code) $($r.out)"

@@ -75,13 +75,17 @@ Write-Output 'resumed2'
 for ($i = 0; $i -lt 10; $i++) { Write-Output ('tick ' + $i); Start-Sleep -Milliseconds 500 }
 '@)
 
-# A child that BURNS CPU while silent: a slow build, not a wedge. It must never be marked and the hard
-# kill must never touch it. ~20 s, then exits 0 on its own.
+# A child that BURNS CPU while silent: a slow build, not a wedge. It must never be killed, and never be marked
+# WHILE it burns (h2). ~30 s, then exits 0 on its own. It records, beside itself, when the burn ran and the CPU it
+# took, so h2 judges the marker against the burn's own clock and can prove the fixture really burned.
 $burn = Join-Path $tmp 'burn.ps1'
 [IO.File]::WriteAllText($burn, @'
-$t = [DateTime]::UtcNow.AddSeconds(20)
+$s = [DateTime]::UtcNow
+$t = $s.AddSeconds(30)
 $x = 0.0
 while ([DateTime]::UtcNow -lt $t) { $x = [Math]::Sqrt($x + 1.0) }
+$cpu = [Diagnostics.Process]::GetCurrentProcess().TotalProcessorTime.TotalSeconds
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'burn-times.json'), (@{ start = $s.ToString('o'); end = [DateTime]::UtcNow.ToString('o'); cpu = $cpu } | ConvertTo-Json -Compress))
 exit 0
 '@)
 
@@ -163,13 +167,18 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
   Remove-Item -LiteralPath (Join-Path $repo '.copilot-tmp\build.lock') -Force -ErrorAction SilentlyContinue
   $p = Start-Process pwsh -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper -PassThru -WindowStyle Hidden
   $seen = $false; $clearedAfter = $false
+  # WHEN the marker was on, not only whether: h2 judges the marker against the burn's own clock (see h2).
+  $timeline = [Collections.Generic.List[object]]::new(); $markerWas = $false
   $deadline = (Get-Date).AddSeconds([double]$cfg.PollSec)
   while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
-    if (Test-Path -LiteralPath $marker) { $seen = $true } elseif ($seen) { $clearedAfter = $true }
+    $markerNow = Test-Path -LiteralPath $marker
+    if ($markerNow) { $seen = $true } elseif ($seen) { $clearedAfter = $true }
+    if ($markerNow -ne $markerWas) { $timeline.Add([pscustomobject]@{ at = [DateTime]::UtcNow; on = $markerNow }); $markerWas = $markerNow }
     Start-Sleep -Milliseconds 150
     $p.Refresh()
   }
   $timedOut = ((Get-Date) -ge $deadline) -and (-not $p.HasExited)
+  $pollEnd = [DateTime]::UtcNow
   if (-not $p.HasExited) {
     if (-not $p.WaitForExit([int]$cfg.WaitMs)) { & taskkill /PID $p.Id /T /F 2>&1 | Out-Null }
   }
@@ -203,6 +212,40 @@ function Test-Wedge([string]$tag, [string]$command, [hashtable]$cfg) {
       TimedOut = $timedOut
       Locked = $locked; Tail = $tail
     }
+    # For the causal h2 verdict, kept OFF the result object so the other cases' failure detail stays readable.
+    $script:LastWedgeTimeline = $timeline.ToArray(); $script:LastWedgeRaw = $raw; $script:LastWedgePollEnd = $pollEnd
+}
+
+# h2's CAUSAL verdict (2026-12-25). The burner records its own burn window and CPU. run-build gets what its own design
+# needs to see a NEW process burn: one discovery spacing (5 s), two CPU windows (-WedgeMin*60/3 each) and the longest
+# discovery this very run logged. After that, the marker must not be ON at any moment of the burn, and run-build must
+# write no WEDGED line inside it. Outside the burn - the child's start and its exit - the tree IS idle and silent, so
+# a marker there is run-build's own rule working; it is counted in the verdict text, not judged.
+function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [double]$wedgeMin) {
+  $rt = [Globalization.DateTimeStyles]::RoundtripKind
+  $inv = [Globalization.CultureInfo]::InvariantCulture
+  if (-not $bt) { return @{ ok = $false; why = 'the burner left no burn-times.json: it never reached the end of its burn' } }
+  $s = [DateTime]::Parse("$($bt.start)", $inv, $rt).ToUniversalTime()
+  $e = [DateTime]::Parse("$($bt.end)", $inv, $rt).ToUniversalTime()
+  $burnSec = ($e - $s).TotalSeconds
+  # A fixture that does not burn proves nothing: the `jobs` flat-burn fixture burned 0.02 core for weeks.
+  if ([double]$bt.cpu -lt 0.25 * $burnSec) { return @{ ok = $false; why = "not a burn: $([math]::Round([double]$bt.cpu, 1)) s CPU in a $([math]::Round($burnSec, 1)) s burn (under 25 % of a core)" } }
+  $win = $wedgeMin * 60.0 / 3.0
+  $discs = @([regex]::Matches($raw, 'tree discovery took (\d+) ms') | ForEach-Object { [int]$_.Groups[1].Value })
+  $disc = if ($discs.Count) { ($discs | Measure-Object -Maximum).Maximum / 1000.0 } else { 0.0 }
+  $allow = 5.0 + 2 * $win + $disc
+  $from = $s.AddSeconds($allow); $to = $e
+  if (($to - $from).TotalSeconds -lt 5) { return @{ ok = $false; why = "cannot judge: run-build's allowance ($([math]::Round($allow, 1)) s) leaves under 5 s of a $([math]::Round($burnSec, 1)) s burn" } }
+  if ($pollEnd -lt $to) { return @{ ok = $false; why = "cannot judge: the marker poll ended at $($pollEnd.ToString('o')), before the burn did ($($to.ToString('o')))" } }
+  $on = $false
+  foreach ($ev in @($timeline)) { if ($ev.at -le $from) { $on = [bool]$ev.on } }
+  if ($on) { return @{ ok = $false; why = "the marker was still ON $([math]::Round($allow, 1)) s into the burn ($($from.ToString('o')))" } }
+  $flipOn = @($timeline | Where-Object { $_.on -and $_.at -gt $from -and $_.at -lt $to })
+  if ($flipOn.Count) { return @{ ok = $false; why = "the marker came ON at $($flipOn[0].at.ToString('o')), inside the burn" } }
+  $lines = @([regex]::Matches($raw, '=== WEDGED: [^\r\n]*\(pid \d+\) (\S+)') | ForEach-Object { try { [DateTime]::Parse($_.Groups[1].Value, $inv, $rt).ToUniversalTime() } catch { $null } } | Where-Object { $_ })
+  $inside = @($lines | Where-Object { $_ -gt $from -and $_ -lt $to })
+  if ($inside.Count) { return @{ ok = $false; why = "run-build wrote a WEDGED line at $($inside[0].ToString('o')), inside the burn" } }
+  @{ ok = $true; why = "burn $([math]::Round($burnSec, 1)) s at $([math]::Round([double]$bt.cpu, 1)) s CPU, judged from +$([math]::Round($allow, 1)) s; $($lines.Count) WEDGED line(s) in the start/exit gaps" }
 }
 
 try {
@@ -284,21 +327,44 @@ try {
   # evidence window; the override pins the kill in ~9 s here instead of 10 min.
   if (-not $Only -or $Only -eq 'all' -or $Only -eq 'h') {
   $hard = @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 8000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
+  # h1/h2 evidence is CAUSAL, not wall-clock (2026-12-25, AGENTS.md "Tests and the green record").
+  # On this box, starting or ending a hidden cmd -> pwsh pair intermittently takes 10-40 s:
+  #   - a trivial `cmd /c exit 0` build took 10.1 s, and a cmd -> pwsh start ~43 s;
+  #   - a burner's pwsh exit ~10 s, and the post-kill `taskkill /T` ~35 s.
+  # The same steps take 0.3-1 s at other times. Both cases were red ALONE, with run-build's discovery on the snapshot
+  # path (0.28-2.9 s per discovery, `tree discovery took` in their build logs), so the box was the variable:
+  #   - h1 reached the right verdict (WEDGED, WEDGED-HARD, run-build's own `=== exit 124` after 53.7 s), but past the
+  #     harness's 60 s wall clock.
+  #   - h2's marker came in the ~10 s between the end of its burn and its exit, after the watch had read the burn as
+  #     work. That is a tree that really was idle and silent.
+  # So the verdicts read what run-build DID, from its own log and from the burner's own clock, and no bound is widened:
+  #   - h1: run-build's log carries the hard verdict and its own exit 124. The wall clock only guards a hang (WaitMs).
+  #     A wrapper that never kills still fails: the quiet child ends 0 on its own after 40 s.
+  #   - h2: never killed, exit 0, and the marker is never ON inside the burn (Get-BurnVerdict). The 3 s -WedgeMin
+  #     stays. A wrapper blind to CPU keeps its marker on through the burn and still fails.
+  $hardH1 = @{ WedgeMin = 0.05; PollSec = 60; WaitMs = 90000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
+  $hardH2 = @{ WedgeMin = 0.05; PollSec = 150; WaitMs = 8000; ExtraEnv = @{ RUN_BUILD_HARD_WEDGE_MIN = '0.15' } }
 
   # h1: silent AND idle past the hard window -> the tree is killed and the run finishes 124, so the
   # agentq ticket is released and the failure is visible instead of an invisible multi-hour block.
   # The literal, not section 3's $cmd: with -Only h that variable is never assigned (and an unset
   # variable under Set-StrictMode is a fatal read, not an empty string).
-  $r = Test-Wedge 'h1' ("pwsh -NoProfile -File $quiet") $hard
+  $r = Test-Wedge 'h1' ("pwsh -NoProfile -File $quiet") $hardH1
+  $h1Hard = [regex]::IsMatch($script:LastWedgeRaw, '=== WEDGED-HARD: silent AND idle')
   Check '4 hard wedge: silent+idle child is killed and the run exits 124' `
-    ($r.Locked -and $r.Seen -and $r.HardSeen -and (-not $r.TimedOut) -and ($r.ExitCode -eq '124')) $($r | Out-String)
+    ($r.Locked -and $r.Seen -and $h1Hard -and ($r.ExitCode -eq '124')) $($r | Out-String)
 
-  # h2: a child that BURNS CPU while silent is a slow build, not a wedge: never marked, never killed,
-  # exits 0 on its own. This is the half that pins "idle", not merely "quiet", and it is what keeps the
-  # kill from firing on a legitimate long build.
-  $r = Test-Wedge 'h2' ("pwsh -NoProfile -File $burn") $hard
-  Check '4 hard wedge: a burning (silent but busy) child is never marked and never killed' `
-    ($r.Locked -and (-not $r.Seen) -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) $($r | Out-String)
+  # h2: a child that BURNS CPU while silent is a slow build, not a wedge: never killed, never marked while
+  # it burns, exits 0 on its own. This is the half that pins "idle", not merely "quiet", and it is what
+  # keeps the kill from firing on a legitimate long build.
+  Remove-Item -LiteralPath (Join-Path $tmp 'burn-times.json') -Force -ErrorAction SilentlyContinue
+  $r = Test-Wedge 'h2' ("pwsh -NoProfile -File $burn") $hardH2
+  $bt = $null
+  try { $bt = Get-Content -LiteralPath (Join-Path $tmp 'burn-times.json') -Raw -ErrorAction Stop | ConvertFrom-Json -DateKind String } catch { $bt = $null }
+  $bv = Get-BurnVerdict $bt $script:LastWedgeTimeline $script:LastWedgeRaw $script:LastWedgePollEnd ([double]$hardH2.WedgeMin)
+  Check '4 hard wedge: a burning (silent but busy) child is never killed, and never marked while it burns' `
+    ($r.Locked -and $bv.ok -and (-not $r.HardSeen) -and ($r.ExitCode -eq '0')) ("$($bv.why)`n" + $($r | Out-String))
+  Write-Host "   h2: $($bv.why)"
 
   # h3: the hard clock starts at the MARKER, so the same output that clears the marker resets it. Two
   # silence phases of ~5 s inside a 9 s window: a correct wrapper never reaches the kill, while one that

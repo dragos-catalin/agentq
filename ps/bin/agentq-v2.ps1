@@ -39,6 +39,12 @@ $script:LandRevertBy = @{}
 $script:LandRevertUnattributed = @()
 # B1 (2026-12-24): session -> @{ at; read } - the holder session's last working agentq call (Get-SessionBeatAt).
 $script:SessionBeatCache = @{}
+# P1 (2026-12-25): session -> @{ exists; at; read } from the Copilot app's own session store (Get-SessionStateAt),
+# the store roots (resolved once), and the newest app-host start (Get-AppHostStart, read once per process).
+$script:SessionStateCache = @{}
+$script:SessionStateRoots = $null
+$script:AppHostStart = $null
+$script:AppHostStartRead = $false
 
 # ---- policy -------------------------------------------------------------------------------
 # AGENTQ_CONFIG overrides the file (tests); missing keys fall back to these defaults.
@@ -546,6 +552,13 @@ function Read-LeaseChat([string]$leaseFile) {
 #      and a silent clobber is not.
 function Get-CurrentChatId {
   if ($env:AGENTQ_CHAT_ID) { return "$env:AGENTQ_CHAT_ID" }
+  # P1 fix (i) (2026-12-25): a STABLE conversation id (a Copilot app/CLI, Claude Code or Codex session: a GUID that
+  # survives host restarts) IS its own chat, so a hint written by some other conversation's hook is never ours.
+  # Measured 2026-12-24: the VS Code guard hook's chat (c3996c6b) sat in the machine-wide .last.json, every app
+  # session's agentq call within 30 s adopted it - WS6's 21:35Z lease, this session's notes - and the D7 hand-back
+  # then treated WS6's slot as "my chat's slot" for the VS Code agent (23:03:08Z). An explicit AGENTQ_CHAT_ID above
+  # still wins; window/process keys (term-<pid>, nostable-*) keep reading the hint exactly as before.
+  if (Test-StableSessionId "$Session") { return $null }
   # CHATHINTPERSESSION20261128: prefer a per-WINDOW hint (the guard writes <coord>/chats/.last-<agentHostPid>.json
   # when it can resolve the pid cheaply) over the single machine-wide .last.json that ANY chat of ANY window
   # rewrites on every tool call. Our own session already names the host -- Get-SessionId returns `term-<pid>`
@@ -672,6 +685,12 @@ function Test-LeaseMine($l) { if (-not $l) { return $false }; "$(P $l 'session' 
 function Test-LeaseChatMine($l) {
   if (-not $l) { return $false }
   if ([bool](P $l 'alive' $true)) { return $false }
+  # P1 fix (ii) (2026-12-25): chat recovery exists for a WINDOW key (term-<pid>), which changes when the window
+  # reloads. A lease recorded under a stable conversation id (an app session's GUID) is taken back by THAT id
+  # (Test-LeaseMine) and never through a chat: after an app restart every app lease has a dead owner pid, so
+  # "owner gone" no longer separates a returning chat from a stranger - 23:03:08Z the D7 hand-back gave WS6's live
+  # codai/task-3 to the VS Code agent this way.
+  if (Test-StableSessionId "$(P $l 'session' '')") { return $false }
   # ONE chat lookup per process: every ownership decision over a repo's leases asks this, and behind it are
   # <Root>/chats/.last.json and the env. Get-Variable, because Set-StrictMode 3 makes READING an unset
   # $script: variable a terminating error.
@@ -682,6 +701,69 @@ function Test-LeaseChatMine($l) {
   try { return (@((Read-LeaseChat (P $l 'file' '')).chats) -contains $me) } catch { return $false }
 }
 function Test-LeaseOurs($l) { if (-not $l) { return $false }; (Test-LeaseMine $l) -or (Test-LeaseChatMine $l) }
+# P1 (2026-12-25): a STABLE conversation id - the GUID a Copilot app/CLI, Claude Code or Codex session is named by.
+# It survives host restarts, unlike a window key (term-<pid>) or a process key (nostable-<pid>-<start>), so it is
+# the only kind of session the app's own session store can vouch for and the only kind a chat can never stand in for.
+function Test-StableSessionId([string]$s) { "$s" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' }
+# P1: where the Copilot app keeps its sessions (<root>\<session id>\events.jsonl). AGENTQ_SESSION_STATE_ROOTS (';'
+# list) replaces the defaults - the suites point it at a fixture. Defaults: every profile home of the app
+# (%LOCALAPPDATA%\Microsoft\Copilot\User Data\CopilotCodingHome\*\session-state) and the standalone CLI's
+# ~\.copilot\session-state. Resolved once per process.
+function Get-SessionStateRoots {
+  if ($null -ne $script:SessionStateRoots) { return @($script:SessionStateRoots) }
+  $roots = @()
+  if ($env:AGENTQ_SESSION_STATE_ROOTS) { $roots = @("$env:AGENTQ_SESSION_STATE_ROOTS" -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+  else {
+    try {
+      if ($env:LOCALAPPDATA) {
+        $appHome = Join-Path $env:LOCALAPPDATA 'Microsoft\Copilot\User Data\CopilotCodingHome'
+        if ([IO.Directory]::Exists($appHome)) { foreach ($d in [IO.Directory]::GetDirectories($appHome)) { $ss = Join-Path $d 'session-state'; if ([IO.Directory]::Exists($ss)) { $roots += $ss } } }
+      }
+      $cli = Join-Path (Join-Path $HOME '.copilot') 'session-state'
+      if ([IO.Directory]::Exists($cli)) { $roots += $cli }
+    } catch { }
+  }
+  $script:SessionStateRoots = @($roots)
+  @($roots)
+}
+# P1: the app's own record of a session - @{ exists; at } where `at` is when its events.jsonl was last written (every
+# turn and tool call of the conversation appends to it), or $null for a key the app cannot know (not a stable id).
+# Cached 30 s per process, like the session beat.
+function Get-SessionStateAt([string]$s) {
+  if (-not (Test-StableSessionId $s)) { return $null }
+  $c = $script:SessionStateCache[$s]
+  if ($c -and ((Now) - $c.read).TotalSeconds -lt 30) { return $c }
+  $r = @{ exists = $false; at = $null; read = (Now) }
+  foreach ($root in @(Get-SessionStateRoots)) {
+    try {
+      $d = Join-Path $root $s
+      if (-not [IO.Directory]::Exists($d)) { continue }
+      $r.exists = $true
+      $ev = Join-Path $d 'events.jsonl'
+      if ([IO.File]::Exists($ev)) { $t = [IO.File]::GetLastWriteTimeUtc($ev); if (-not $r.at -or $t -gt $r.at) { $r.at = $t } }
+    } catch { }
+  }
+  $script:SessionStateCache[$s] = $r
+  $r
+}
+# P1: when the app host last (re)started - the newest start among the processes named appHostProcessNames
+# (default copilotapphost). An app restart gives every session a new process, so for a while every app lease has a
+# dead owner pid while its conversation is about to resume. $null when no such process runs. Read once per process.
+function Get-AppHostStart {
+  if ($script:AppHostStartRead) { return $script:AppHostStart }
+  $script:AppHostStartRead = $true
+  $latest = $null
+  try {
+    foreach ($n in @(P (Get-Config) 'appHostProcessNames' @('copilotapphost'))) {
+      if (-not "$n") { continue }
+      foreach ($p in @(Get-Process -Name "$n" -ErrorAction SilentlyContinue)) {
+        try { $st = $p.StartTime.ToUniversalTime(); if (-not $latest -or $st -gt $latest) { $latest = $st } } catch { }
+      }
+    }
+  } catch { $latest = $null }
+  $script:AppHostStart = $latest
+  $latest
+}
 # B1 (2026-12-24, ADR 0017): when the holder SESSION last made a working agentq call (Touch-SessionBeat in
 # agentq.ps1), or $null when it never did (a non-harness key). Cached 30 s per process: Read-Leases runs on every
 # poll of a long wait, and a beat is a minute-scale signal.
@@ -807,10 +889,28 @@ function Read-LeasesUncached([string]$repoName) {
       # dead its owner pid looks and however long the slot itself has been quiet - the agent is alive and may be
       # working elsewhere in the repo or thinking. A pre-gate lease (pgDead) is bound to its land process and
       # never kept this way. The beat is read once per session per process (Get-SessionBeatAt).
-      $sessIdle = $null; $sessionAlive = $false
+      $sessIdle = $null; $sessionAlive = $false; $sessionVia = ''
       if ($lrole -in 'task', 'pinned', 'scratch' -and -not $pgDead) {
-        $sbAt = Get-SessionBeatAt "$(P $l 'session' '')"
-        if ($sbAt) { $sessIdle = ((Now) - $sbAt).TotalMinutes; $sessionAlive = ($sessIdle -le $deadIdle) }
+        $lsess = "$(P $l 'session' '')"
+        $sbAt = Get-SessionBeatAt $lsess
+        # P1 (2026-12-25): the app's OWN record of the conversation counts as its session clock too - every turn and
+        # tool call appends to <session-state>\<id>\events.jsonl, whether or not the agent called agentq, and the
+        # file outlives the agent host. ~22:28Z the app restarted: every app lease's owner pid died at once, `since`
+        # called nearly every live slot owner-gone/STALE and BREAKABLE NOW, and the dead-owner takeover could reset
+        # any clean one. The newer of the two clocks decides, against the lease's own threshold.
+        $ssInfo = Get-SessionStateAt $lsess
+        $sessAt = $sbAt; $via = 'beat'
+        if ($ssInfo -and $ssInfo.at -and (-not $sessAt -or $ssInfo.at -gt $sessAt)) { $sessAt = $ssInfo.at; $via = 'events' }
+        if ($sessAt) { $sessIdle = ((Now) - $sessAt).TotalMinutes; $sessionAlive = ($sessIdle -le $deadIdle); if ($sessionAlive) { $sessionVia = $via } }
+        # P1 RESTART GRACE: right after the app host (re)started, a conversation that the app still has (its
+        # session-state dir is there) and whose lease predates the restart has not had the time to resume. For
+        # leaseRestartGraceMin (30) after the newest app-host start it is kept, whatever its events say; past that,
+        # its own clocks decide again. A key the app does not know (no dir, not a stable id) gets no grace.
+        if (-not $sessionAlive -and -not $alive -and $ssInfo -and $ssInfo.exists) {
+          $restartGraceMin = [double](P $cfg 'leaseRestartGraceMin' 30)
+          $hostAt = if ($restartGraceMin -gt 0) { Get-AppHostStart } else { $null }
+          if ($hostAt -and $createdAt -lt $hostAt -and ((Now) - $hostAt).TotalMinutes -le $restartGraceMin) { $sessionAlive = $true; $sessionVia = 'restart grace' }
+        }
       }
       $sessionKept = $false
       if ($stale -and $sessionAlive) { $stale = $false; $sessionKept = $true }
@@ -829,6 +929,9 @@ function Read-LeasesUncached([string]$repoName) {
       # the slot within the threshold.
       $l | Add-Member -NotePropertyName sessionIdleMin -NotePropertyValue $(if ($null -ne $sessIdle) { [math]::Round($sessIdle, 1) } else { $null }) -Force
       $l | Add-Member -NotePropertyName holderAlive -NotePropertyValue ([bool]($alive -or $sessionAlive -or ($idle -le $deadIdle))) -Force
+      # P1: WHICH session signal keeps it (beat | events | restart grace), '' when none does.
+      $l | Add-Member -NotePropertyName sessionAlive -NotePropertyValue ([bool]$sessionAlive) -Force
+      $l | Add-Member -NotePropertyName sessionVia -NotePropertyValue $sessionVia -Force
       # why this lease is (or is not) taken by the next sweep: the threshold that applied, the chat grace,
       # -Hold, and a short reason. Used by `who` and by the lease-kept journal line Invoke-Sweep writes.
       $why = if ($stale) { 'stale' } elseif ($held) { 'held' } elseif ($unsaved) { 'unsaved work' } elseif ($idle -le $deadIdle) { 'recent work' } elseif ($sessionKept -or $sessionAlive) { 'session alive' } elseif (-not $chatOld) { 'chat grace' } else { 'ok' }
@@ -2938,7 +3041,7 @@ function Invoke-Who {
     $ci = Get-LeaseChatInfo $l
     $chatId = $(if ($ci.key -eq 'chat') { $ci.id } else { '' })
     # why the next sweep takes it or not (idea 4): held | recent work | chat grace | stale.
-    $row = [ordered]@{ repo = $l.repo; slot = $l.slot; role = (P $l 'role' ''); session = (P $l 'session' ''); idleMin = $l.idleMin; chatIdleMin = (P $l 'chatIdleMin' $null); chatId = $chatId; chatAgeMin = $ci.ageMin; alive = [bool]$l.alive; stale = [bool]$l.stale; why = "$(P $l 'why' '')"; purpose = (P $l 'purpose' ''); path = (P $l 'path' ''); sessionIdleMin = (P $l 'sessionIdleMin' $null); holderAlive = [bool](P $l 'holderAlive' $false) }
+    $row = [ordered]@{ repo = $l.repo; slot = $l.slot; role = (P $l 'role' ''); session = (P $l 'session' ''); idleMin = $l.idleMin; chatIdleMin = (P $l 'chatIdleMin' $null); chatId = $chatId; chatAgeMin = $ci.ageMin; alive = [bool]$l.alive; stale = [bool]$l.stale; why = "$(P $l 'why' '')"; purpose = (P $l 'purpose' ''); path = (P $l 'path' ''); sessionIdleMin = (P $l 'sessionIdleMin' $null); holderAlive = [bool](P $l 'holderAlive' $false); sessionVia = "$(P $l 'sessionVia' '')" }
     if ($Json) { $jsonRows += $row; continue }
     Write-Output ("{0,-10} {1,-10} {2,-8} {3,-13} idle {4,7}m  chat {5,-40} alive {6,-5} {7,-5} why={8,-12} {9}{10}" -f `
       $l.repo, $l.slot, (P $l 'role' ''), (P $l 'session' ''), $l.idleMin, (Format-LeaseChatCell $l), [bool]$l.alive, $(if ($l.stale) { 'STALE' } else { '' }), "$(P $l 'why' '')", $purp, $(if ($null -ne (P $l 'sessionIdleMin' $null)) { "  [session beat $(P $l 'sessionIdleMin')m ago]" } else { '' }))
@@ -6284,7 +6387,7 @@ function Format-V2Status($v) {
     # 'chat' state = the owner shell is gone and a live chat is what keeps the lease.
     # `chat` = the chat that RENTED the slot (lease.chat); `chatMin` = minutes since a chat bound to it last
     # made a tool call. Without the first column, 18 leases under one `term-<pid>` are indistinguishable rows.
-    $v.leases | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, role, @{n = 'state'; e = { if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne $_.chatIdleMin -and $_.chatIdleMin -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' } } }, idleMin, @{n = 'chat'; e = { $c = "$(P $_ 'chat' '')"; if ($c) { ($c -split '-')[0] } else { '' } } }, @{n = 'chatMin'; e = { if ($null -ne $_.chatIdleMin) { $_.chatIdleMin } else { '-' } } }, branch, session, purpose, leaseId -AutoSize | Out-String -Width 230 | Write-Output
+    $v.leases | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, role, @{n = 'state'; e = { if ($_.stale) { 'STALE' } elseif (-not $_.alive -and (P $_ 'sessionAlive' $false)) { 'session' } elseif (-not $_.alive -and $null -ne $_.chatIdleMin -and $_.chatIdleMin -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' } } }, idleMin, @{n = 'chat'; e = { $c = "$(P $_ 'chat' '')"; if ($c) { ($c -split '-')[0] } else { '' } } }, @{n = 'chatMin'; e = { if ($null -ne $_.chatIdleMin) { $_.chatIdleMin } else { '-' } } }, branch, session, purpose, leaseId -AutoSize | Out-String -Width 230 | Write-Output
   }
   # B2 (2026-12-24, ADR 0017): slots kept OUT of allocation because they hold a lost lease's uncommitted work.
   if (@(P $v 'quarantine' @()).Count) {
@@ -6303,12 +6406,12 @@ function ConvertTo-V2Json($v) {
         # under Set-StrictMode -Version 3 THROWS instead of returning $null. `agentq status -Json` died
         # with "The property 'chat' cannot be found on this object" at the MCP client while the human
         # table was fine, because the table already read it through P. Read both through P here too.
-        state = $(if ($_.stale) { 'STALE' } elseif (-not $_.alive -and $null -ne (P $_ 'chatIdleMin' $null) -and (P $_ 'chatIdleMin' $null) -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' })
+        state = $(if ($_.stale) { 'STALE' } elseif (-not $_.alive -and (P $_ 'sessionAlive' $false)) { 'session' } elseif (-not $_.alive -and $null -ne (P $_ 'chatIdleMin' $null) -and (P $_ 'chatIdleMin' $null) -le $chatWin) { 'chat' } elseif (-not $_.alive) { 'owner-gone' } else { 'ok' })
         idleMin = (P $_ 'idleMin' $null); chatIdleMin = (P $_ 'chatIdleMin' $null); chat = (P $_ 'chat' ''); branch = $_.branch; session = $_.session; purpose = $_.purpose
         path = $_.path; pid = $_.pid; created = $_.created; beat = (Iso $_.beat); alive = $_.alive; stale = $_.stale
         # B1 (2026-12-24): the engine's own liveness verdict, so a consumer (agentq-reclaim, the hub, a reaper) judges a
         # holder the way agentq does - `alive` above is only the owner PID. Additive; read through P (StrictMode).
-        why = "$(P $_ 'why' '')"; holderAlive = [bool](P $_ 'holderAlive' $false); sessionIdleMin = (P $_ 'sessionIdleMin' $null) } })
+        why = "$(P $_ 'why' '')"; holderAlive = [bool](P $_ 'holderAlive' $false); sessionIdleMin = (P $_ 'sessionIdleMin' $null); sessionVia = "$(P $_ 'sessionVia' '')" } })
     releases = @($v.releases | ForEach-Object { $_ | Select-Object * -ExcludeProperty file })
     slotBudget = (Get-TaskSlotBudget)
     # B2: optional, so a reader written before 2026-12-24 is unaffected.
