@@ -59,7 +59,15 @@ try { $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { Flush-St
 $tool = "$($payload.tool_name)$($payload.toolName)$($payload.tool)$($payload.name)"
 # Single source of truth for "this block is HARD" (no agent override). Deny-Exit and the blocked-
 # rules loop both read it; keeping one copy means a mutation to the list cannot desync the two.
-$script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete|Deleting a live codai1 production GPU node'
+$script:HardBlockPat = '(?i)Force-push rewrites|git reset --hard destroys|git clean -f deletes|worktree remove --force\S* follows|is a LEASED worktree slot|Recursive (force )?delete|deploy/release from a DIRTY tree|Destructive SQL|DELETE with no WHERE|Object storage delete|Deleting a live codai1 production GPU node|a slot belongs to its lease holder'
+# ---- ADR 0020 D1: git's global options, ONE copy for every git rule (2026-12-25) -----------------------
+# Every git rule was written `git\s+<sub>`: the subcommand had to follow `git` directly, so `git -C <dir> reset
+# --hard origin/main` - the natural form for an agent whose tool calls all run from one fixed cwd - matched none
+# of them (only the two stash rules accepted -C, 2026-09). fda77477 reset WS4's freshly leased codai/task-2 with
+# exactly that shape (2026-12-25 01:34Z). GitPreG = `git` (or git.exe, possibly closing a quoted path) + any
+# global options + the whitespace before the subcommand; a rule appends its subcommand to it.
+$script:GitOptsG = '(?:\s+(?:-C\s+(?:"[^"]*"|''[^'']*''|[^\s;|&]+)|-c\s+(?:"[^"]*"|''[^'']*''|[^\s;|&]+)|--git-dir(?:=|\s+)(?:"[^"]*"|''[^'']*''|[^\s;|&]+)|--work-tree(?:=|\s+)(?:"[^"]*"|''[^'']*''|[^\s;|&]+)|--namespace(?:=|\s+)[^\s;|&]+|--no-pager|--paginate|--no-optional-locks|--literal-pathspecs|--no-replace-objects|-P|-p))*'
+$script:GitPreG = 'git(?:\.exe)?["'']?' + $script:GitOptsG + '\s+'
 # ---- path separators are PLATFORM-specific --------------------------------------------------------
 # Every rule in this file compares PATHS, and each comparison normalised with a hard-coded
 # `.Replace('/', '\')`. On a Unix host that turns `/work/agentq` into `\work\agentq`, so every Test-Path
@@ -368,6 +376,301 @@ $touchNorm = Get-GuardNativePath $touchText
 $wtRootN = (Get-GuardNativePath $script:WtRootG).TrimEnd($script:SepChar) + $script:SepChar
 $touchesWt = (($touchNorm -match '(?i)[\\/]\.wt[\\/]') -or ($touchNorm.IndexOf($wtRootN, [StringComparison]::OrdinalIgnoreCase) -ge 0)) -and (Test-Path $script:LeaseRootG)
 
+# ---- ADR 0020 D2: a slot's working tree, index and HEAD belong to its CURRENT lease holder -----------------
+# 2026-12-24/25: sessions kept writing in slots they no longer held. WS2 ran `git reset --hard` + a commit in
+# task-8 after WS9 had leased it (7 files of WS9's lost); WS5 ran a checkout in WS3's task-5; fda77477, whose
+# codai/task-2 had been re-leased to WS4 (term-70088), ran `git reset --hard origin/main` there and moved WS4's
+# fresh branch. agentq's own verbs refuse a non-holder since B1 (Assert-SlotWriter); a RAW git command never
+# reaches agentq, so this rule refuses it here. A destructive op - reset, clean -f, checkout <anything>,
+# switch, restore, stash push/pop/apply/drop/clear/branch, branch -f/-d/-D/-m/-M/-c/-C, update-ref - aimed
+# at a slot agentq leases out (task-N, scratch-N, pinned) is HARD-refused unless the caller holds that slot's
+# CURRENT lease, and journalled `slot-git-refused`. Option B (coordinator, 2026-12-25): the verified holder
+# MAY do it in its own slot (journalled `slot-git-holder` for reset/clean); its spans are blanked out of
+# $script:CmdRulesG, the text the generic $blocked rules below read. The target is `-C`/`--work-tree`/
+# `--git-dir`, else a `cd`/Set-Location/Push-Location earlier in the same command, else the payload cwd.
+# The caller is the payload's session_id / sessionId - this hook may run inside the resident host, so no
+# process or environment can say who called. Read-only git (status, log, diff, fetch, show) is never refused.
+# Out of scope (documented in ADR 0020): commit/merge/rebase/pull/cherry-pick (they refuse to overwrite
+# uncommitted work and B1 covers agentq's commit), and git run from a script file the command only names.
+function Get-GuardCut([string]$s, [int]$n = 300) { if (-not $s) { return '' }; $s = ($s -replace '\s+', ' ').Trim(); $s.Substring(0, [Math]::Min($n, $s.Length)) }
+function Resolve-GuardDir([string]$p, [string]$base) {
+  $t = "$p".Trim()
+  if ($t.Length -ge 2 -and (($t[0] -eq '"' -and $t[$t.Length - 1] -eq '"') -or ($t[0] -eq [char]39 -and $t[$t.Length - 1] -eq [char]39))) { $t = $t.Substring(1, $t.Length - 2) }
+  if (-not $t) { return $null }
+  if ($t -eq '~' -or $t.StartsWith('~\') -or $t.StartsWith('~/')) { $t = $HOME + $t.Substring(1) }
+  $t = Get-GuardNativePath $t
+  try {
+    if (-not [IO.Path]::IsPathRooted($t)) { if (-not $base) { return $null }; $t = [IO.Path]::Combine($base, $t) }
+    $t = [IO.Path]::GetFullPath($t)
+  } catch { return $null }
+  $t.TrimEnd([char]'\', [char]'/')
+}
+$script:WtRootFullG = $null
+function Get-GuardWtRootFull {
+  if (-not $script:WtRootFullG) {
+    $t = (Get-GuardNativePath $script:WtRootG).TrimEnd([char]'\', [char]'/')
+    try { $t = [IO.Path]::GetFullPath($t).TrimEnd([char]'\', [char]'/') } catch { }
+    $script:WtRootFullG = $t
+  }
+  $script:WtRootFullG
+}
+$script:PinnedG = $null
+function Get-GuardPinnedSlots([string]$repo) {
+  if ($null -eq $script:PinnedG) {
+    $script:PinnedG = @{}
+    try {
+      $cfgP = if ($env:AGENTQ_CONFIG) { $env:AGENTQ_CONFIG } else { Join-Path $env:USERPROFILE '.copilot\bin\agentq-config.json' }
+      if (Test-Path -LiteralPath $cfgP) {
+        $cjP = Get-Content -LiteralPath $cfgP -Raw | ConvertFrom-Json
+        if ($cjP.PSObject.Properties['pinned'] -and $cjP.pinned) { foreach ($pp in $cjP.pinned.PSObject.Properties) { $script:PinnedG[$pp.Name] = @($pp.Value | ForEach-Object { "$_" }) } }
+      }
+    } catch { }
+  }
+  if ($script:PinnedG.ContainsKey($repo)) { return @($script:PinnedG[$repo]) }
+  @()
+}
+# <wt root>\<repo>\<slot>[\...] -> the slot, for the slots agentq LEASES OUT (task-N, scratch-N, pinned). $null
+# for the shared clone, any other checkout, the root itself, and agentq's machinery slots (land, release*,
+# pregate-N), which agentq's own processes write; the generic rules keep guarding those.
+function Get-GuardSlotOf([string]$dir) {
+  if (-not $dir) { return $null }
+  $root = Get-GuardWtRootFull
+  if (-not $root -or -not $dir.StartsWith($root + $script:SepChar, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+  $parts = @($dir.Substring($root.Length + 1).Split([char[]]@([char]'\', [char]'/'), [StringSplitOptions]::RemoveEmptyEntries))
+  if ($parts.Count -lt 2) { return $null }
+  $repo = $parts[0]; $slot = $parts[1]
+  if ($slot -notmatch '^(task|scratch)-\d+$' -and ((Get-GuardPinnedSlots $repo) -notcontains $slot)) { return $null }
+  [pscustomobject]@{ repo = $repo; slot = $slot; path = (Join-Path (Join-Path $root $repo) $slot) }
+}
+function Test-GuardStableId([string]$s) { "$s" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' }
+# Who may rewrite this slot? Its lease file is the truth (<coord>\leases\<repo>\<slot>.json, written by agentq):
+#   - lease.session == the caller's session id (an app/CLI session: a stable GUID);
+#   - a WINDOW-keyed lease (term-<pid>, nostable-*: a VS Code window): the chat that rented it (lease.chat), or
+#     - VS Code dialect only - a chat bound to THIS lease by an EARLIER call (<lease>.json.chat, same leaseId;
+#     this block runs before the binding below, so a refused call never binds itself);
+#   - a lease under a stable id is that conversation's alone (agentq P1): its `chat` can be a VS Code chat the
+#     pre-P1 machine-wide hint adopted (live 2026-12-25: eight app leases carried chat 6230a33b), never a holder.
+function Get-GuardSlotVerdict($sl, [string]$who, [bool]$vsCode) {
+  $dirL = Join-Path $script:LeaseRootG $sl.repo
+  $lf = Join-Path $dirL ($sl.slot + '.json')
+  if (-not [IO.File]::Exists($lf)) {
+    $qf = Join-Path $dirL ($sl.slot + '.quarantine')
+    $q = $null
+    if ([IO.File]::Exists($qf)) { try { $q = [IO.File]::ReadAllText($qf) | ConvertFrom-Json } catch { $q = [pscustomobject]@{ cause = 'an unreadable quarantine record' } } }
+    return @{ holder = $false; why = $(if ($q) { 'quarantined' } else { 'unleased' }); lease = $null; quarantine = $q }
+  }
+  $l = $null
+  try { $l = [IO.File]::ReadAllText($lf) | ConvertFrom-Json } catch { $l = $null }
+  if (-not $l -or -not ($l.PSObject.Properties.Name -contains 'leaseId') -or -not "$($l.leaseId)") { return @{ holder = $false; why = 'unreadable'; lease = $null } }
+  if (-not $who) { return @{ holder = $false; why = 'anonymous'; lease = $l } }
+  $ls = if ($l.PSObject.Properties.Name -contains 'session') { "$($l.session)" } else { '' }
+  if ($ls -and $ls -eq $who) { return @{ holder = $true; lease = $l } }
+  if (Test-GuardStableId $ls) { return @{ holder = $false; why = 'foreign'; lease = $l } }
+  $lc = if ($l.PSObject.Properties.Name -contains 'chat') { "$($l.chat)" } else { '' }
+  if ($lc -and $lc -eq $who) { return @{ holder = $true; lease = $l } }
+  if ($vsCode) {
+    try {
+      $cj = [IO.File]::ReadAllText("$lf.chat") | ConvertFrom-Json
+      if ("$($cj.leaseId)" -eq "$($l.leaseId)" -and (@($cj.chats | ForEach-Object { "$_" }) -contains $who)) { return @{ holder = $true; lease = $l } }
+    } catch { }
+  }
+  @{ holder = $false; why = 'window'; lease = $l }
+}
+# Each git invocation in the text: its global options, subcommand and arguments (up to the next command
+# separator) and its character span. Approximate by design - the guard reads text, not a parse tree.
+$script:GitInvReG = [regex]::new('(?i)(?<![\w.-])git(?:\.exe)?["'']?(?<g>' + $script:GitOptsG + ')\s+(?<sub>[a-z][a-z-]*)(?<args>[^;|&\r\n]*)')
+# Case-SENSITIVE: `-c` is a config pair, `-C` the directory.
+$script:GitOptReG = [regex]::new('(?<n>-C|--git-dir|--work-tree)(?:=|\s+)(?<v>"[^"]*"|''[^'']*''|[^\s;|&]+)')
+$script:CdReG = [regex]::new('(?i)(?:^|[;&|({]\s*|\bthen\s+)(?:cd|chdir|sl|set-location|push-location|pushd)\s+(?:-(?:literal)?path\s+)?("[^"]*"|''[^'']*''|[^\s;|&)]+)')
+$script:AssignReG = [regex]::new('\$(\w+)\s*=\s*("[^"]*"|''[^'']*'')')
+function Get-GuardGitInvocations([string]$text) {
+  $out = [System.Collections.Generic.List[object]]::new()
+  foreach ($m in $script:GitInvReG.Matches($text)) { $out.Add([pscustomobject]@{ start = $m.Index; length = $m.Length; g = $m.Groups['g'].Value; sub = $m.Groups['sub'].Value.ToLowerInvariant(); args = $m.Groups['args'].Value }) }
+  , $out
+}
+function Get-GuardSlotGitOp($inv) {
+  $a = " $($inv.args) "
+  if ($a -match '\s(--help|-h)\s') { return $null }
+  $first = "$((("$($inv.args)").Trim() -split '\s+')[0])".Trim([char]34, [char]39, [char]41, [char]125)
+  switch ($inv.sub) {
+    'reset' { return 'reset' }
+    'clean' { if ($a -cmatch '\s-[a-zA-Z]*f[a-zA-Z]*\s' -or $a -match '\s--force\s') { return 'clean -f' }; return $null }
+    'checkout' { if ($first) { return 'checkout' }; return $null }
+    'switch' { if ($first) { return 'switch' }; return $null }
+    'restore' { return 'restore' }
+    'stash' { if ($first -in 'list', 'show') { return $null }; if (-not $first -or $first.StartsWith('-')) { return 'stash push' }; return "stash $first" }
+    'branch' { if ($a -cmatch '\s(-f|-D|-d|-M|-m|-C|-c|--force|--delete|--move|--copy)(?=[\s=])') { return 'branch' }; return $null }
+    'update-ref' { return 'update-ref' }
+  }
+  $null
+}
+# A path argument, unquoted; a $name assigned a literal EARLIER in the same command is the one variable form
+# resolved (`$w = 'E:\gh\.wt\x\task-2'; git -C $w ...`). Anything else keeps its `$` and stays unresolved.
+function Expand-GuardArg([string]$v, [string]$text, [int]$before) {
+  $t = "$v".Trim(); $q = ''
+  if ($t.Length -ge 2 -and (($t[0] -eq '"' -and $t[$t.Length - 1] -eq '"') -or ($t[0] -eq [char]39 -and $t[$t.Length - 1] -eq [char]39))) { $q = "$($t[0])"; $t = $t.Substring(1, $t.Length - 2) }
+  if ($q -ne "'" -and $t.Contains('$')) {
+    $vars = @{}
+    foreach ($a in $script:AssignReG.Matches($text)) { if ($a.Index -lt $before) { $vv = $a.Groups[2].Value; $vars[$a.Groups[1].Value.ToLowerInvariant()] = $vv.Substring(1, $vv.Length - 2) } }
+    foreach ($k in @($vars.Keys | Sort-Object { $_.Length } -Descending)) {
+      $t = [regex]::Replace($t, '(?i)\$\{' + [regex]::Escape($k) + '\}|\$' + [regex]::Escape($k) + '(?!\w)', $vars[$k].Replace('$', '$$'))
+    }
+  }
+  $t
+}
+# Where does this invocation write? The -C chain (cumulative, relative to the previous one), --work-tree,
+# --git-dir (a slot's .git file, or <clone>\.git\worktrees\<x> whose `gitdir` names the slot), else the last
+# cd-like before it, else the payload cwd. `vouch`: may this target APPROVE the holder? A path written out
+# (absolute, or relative to one) does; the bare cwd of a VS Code payload does not - its terminal persists, so
+# an earlier `cd` may have moved it.
+function Get-GuardGitTargets($inv, [string]$text, [string]$cwd, [bool]$cwdVouches) {
+  $r = @{ dirs = [System.Collections.Generic.List[object]]::new(); unresolved = $false }
+  $base = $cwd; $vouch = $cwdVouches
+  foreach ($m in $script:CdReG.Matches($text)) {
+    if ($m.Index -ge $inv.start) { break }
+    $v = Expand-GuardArg $m.Groups[1].Value $text $m.Index
+    if ($v -eq '-' -or $v.Contains('$') -or $v.Contains('%')) { $r.unresolved = $true; $base = $null; continue }
+    $rooted = $v.StartsWith('~') -or [IO.Path]::IsPathRooted((Get-GuardNativePath $v))
+    $base = Resolve-GuardDir $v $base
+    if ($rooted) { $vouch = $true }
+  }
+  $wt = $null; $wtVouch = $false; $gd = $null
+  foreach ($o in $script:GitOptReG.Matches($inv.g)) {
+    $v = Expand-GuardArg $o.Groups['v'].Value $text $inv.start
+    if ($v.Contains('$') -or $v.Contains('%')) { $r.unresolved = $true; continue }
+    $rooted = $v.StartsWith('~') -or [IO.Path]::IsPathRooted((Get-GuardNativePath $v))
+    switch -CaseSensitive ($o.Groups['n'].Value) {
+      '-C' { $base = Resolve-GuardDir $v $base; if ($rooted) { $vouch = $true } }
+      '--work-tree' { $wt = Resolve-GuardDir $v $base; $wtVouch = $rooted -or $vouch }
+      '--git-dir' { $gd = Resolve-GuardDir $v $base }
+    }
+  }
+  if ($gd) {
+    $gs = $null
+    if ($gd -match '(?i)[\\/]\.git$') { $gs = $gd.Substring(0, $gd.Length - 5) }
+    elseif ($gd -match '(?i)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$') { try { $gf = Join-Path $gd 'gitdir'; if ([IO.File]::Exists($gf)) { $gs = Resolve-GuardDir (Split-Path -Parent ([IO.File]::ReadAllText($gf).Trim())) '' } } catch { } }
+    if ($gs) { $r.dirs.Add(@{ dir = $gs; vouch = $true }) }
+  }
+  if ($wt) { $r.dirs.Add(@{ dir = $wt; vouch = $wtVouch }) }
+  elseif ($base) { $r.dirs.Add(@{ dir = $base; vouch = $vouch }) }
+  $r
+}
+function Write-GuardJournal([hashtable]$e) {
+  try {
+    $jHomeG = if ($env:AGENTQ_HOME) { $env:AGENTQ_HOME } else { Join-Path $HOME '.codai\coord' }
+    $e.ts = [DateTime]::UtcNow.ToString('o')
+    $jlG = $e | ConvertTo-Json -Compress -Depth 4
+    $jmG = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })")
+    try { try { [void]$jmG.WaitOne(2000) } catch { }; [IO.File]::AppendAllText((Join-Path $jHomeG 'journal.jsonl'), $jlG + "`n", [Text.UTF8Encoding]::new($false)) }
+    finally { try { $jmG.ReleaseMutex() } catch { }; $jmG.Dispose() }
+  } catch { }
+}
+$script:CmdRulesG = $cmd
+$d2Refuse = [System.Collections.Generic.List[object]]::new()
+$d2Approved = [System.Collections.Generic.List[object]]::new()
+$d2Who = ''
+$d2Vs = $payload.PSObject.Properties.Name -contains 'hook_event_name'
+if (-not $isEditTool -and $cmd -and $cmd -match '(?i)git' -and $cmd -match '(?i)\b(reset|clean|checkout|switch|restore|stash|branch|update-ref)\b') {
+  foreach ($k in 'session_id', 'sessionId') { if (-not $d2Who -and $payload.PSObject.Properties.Name -contains $k -and $payload.$k) { $d2Who = "$($payload.$k)" } }
+  $d2Cwd = ''
+  if ($payload.PSObject.Properties.Name -contains 'cwd' -and $payload.cwd) { $d2Cwd = "$($payload.cwd)" }
+  foreach ($container in $payload.tool_input, $payload.toolInput) {
+    if (-not $d2Cwd -and $container -and $container -isnot [string] -and $container.PSObject.Properties.Name -contains 'cwd' -and $container.cwd) { $d2Cwd = "$($container.cwd)" }
+  }
+  $d2Cwd = Resolve-GuardDir $d2Cwd ''
+  $d2Root = Get-GuardWtRootFull
+  $d2NearSlot = ($touchNorm -match '(?i)[\\/]\.wt[\\/]') -or ($d2Root -and $touchNorm.IndexOf($d2Root, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+    ($d2Cwd -and $d2Root -and $d2Cwd.StartsWith($d2Root, [StringComparison]::OrdinalIgnoreCase))
+  foreach ($inv in (Get-GuardGitInvocations $cmd)) {
+    $op = Get-GuardSlotGitOp $inv
+    if (-not $op) { continue }
+    $tg = Get-GuardGitTargets $inv $cmd $d2Cwd (-not $d2Vs)
+    $span = $cmd.Substring($inv.start, $inv.length)
+    if ($tg.unresolved -and $d2NearSlot) { $d2Refuse.Add(@{ op = $op; why = 'unresolved'; slot = $null; lease = $null; quarantine = $null; text = $span }); continue }
+    $any = $false; $mine = $true; $mineSlots = [System.Collections.Generic.List[object]]::new()
+    foreach ($t in $tg.dirs) {
+      $sl = Get-GuardSlotOf $t.dir
+      if (-not $sl) { continue }
+      $any = $true
+      $v = Get-GuardSlotVerdict $sl $d2Who $d2Vs
+      if ($v.holder) {
+        # Approve only a target the command spells out, in a slot that exists (a failed `cd` leaves PowerShell
+        # in the previous directory and runs the git command there).
+        if (-not $t.vouch -or -not [IO.Directory]::Exists($sl.path)) { $mine = $false } else { $mineSlots.Add($sl) }
+        continue
+      }
+      $mine = $false
+      $d2Refuse.Add(@{ op = $op; why = $v.why; slot = $sl; lease = $v.lease; quarantine = $v.quarantine; text = $span })
+    }
+    if ($any -and $mine) { $d2Approved.Add(@{ inv = $inv; op = $op; slots = $mineSlots }) }
+  }
+}
+if ($d2Refuse.Count) {
+  $d2Head = "BLOCKED by guard (HARD, ADR 0020): a slot belongs to its lease holder - only the session holding a slot's CURRENT lease may reset, clean, check out, switch, restore, stash or force-move a branch in it."
+  $d2Lines = [System.Collections.Generic.List[string]]::new()
+  foreach ($rf in $d2Refuse) {
+    $sl = $rf.slot; $l = $rf.lease
+    $where = if ($sl) { "$($sl.repo)/$($sl.slot)" } else { '' }
+    $hold = if ($l) { "$($l.session)" } else { '' }
+    $lid = if ($l) { "$($l.leaseId)" } else { '' }
+    $purp = if ($l -and $l.PSObject.Properties.Name -contains 'purpose') { "$($l.purpose)" } else { '' }
+    $line = switch ($rf.why) {
+      'foreign' { "git $($rf.op) would rewrite $where, which is leased by $hold (lease $lid, '$purp') - this session ($d2Who) is not its holder." }
+      'window' { "git $($rf.op) would rewrite $where, which window $hold leased for chat $(if ($l.PSObject.Properties.Name -contains 'chat' -and $l.chat) { $l.chat } else { '<none recorded>' }) (lease $lid, '$purp') - this caller ($d2Who) is not that chat. If this chat does hold it: agentq unlease -LeaseId $lid, then lease it again from this chat." }
+      'anonymous' { "git $($rf.op) would rewrite $where (leased by $hold, lease $lid): this tool call carries no session id, so the guard cannot verify that you hold it." }
+      'unreadable' { "git $($rf.op) would rewrite $where, whose lease record cannot be read - refused until it can be (fail closed)." }
+      'unleased' { "git $($rf.op) would rewrite $where, which is not leased by anyone - the next 'agentq lease' may be handed this tree. Lease it first: agentq lease -Repo $($sl.repo) -Slot $($sl.slot) -Purpose '<why>'." }
+      'quarantined' {
+        $qh = if ($rf.quarantine -and $rf.quarantine.PSObject.Properties.Name -contains 'holderSession') { "$($rf.quarantine.holderSession)" } else { 'its last writer' }
+        $qc = if ($rf.quarantine -and $rf.quarantine.PSObject.Properties.Name -contains 'cause') { "$($rf.quarantine.cause)" } else { '' }
+        "git $($rf.op) would rewrite $where, which is QUARANTINED for $qh's uncommitted work ($qc). Its holder takes it back AS IT IS with: agentq lease -Repo $($sl.repo) -Slot $($sl.slot) -Purpose '<why>'; anyone else: agentq recover lists the backups. Nobody rewrites it unleased."
+      }
+      default { "git $($rf.op) targets a path the guard cannot resolve (a variable or a computed path) next to an agentq slot, so it cannot tell whose slot it rewrites. Write the slot path out: git -C <slot path> $($rf.op) ..." }
+    }
+    $d2Lines.Add($line)
+  }
+  # The owner's command-ticket is the one override of a HARD block (lazy-loaded at script scope, as below).
+  if (-not $script:CtLibTried) {
+    $script:CtLibTried = $true
+    try { if (Test-Path -LiteralPath $ctLib) { . $ctLib; $script:CtLibLoaded = $true } } catch { }
+    if (-not $script:CtLibLoaded) { . $script:CtStubs }
+  }
+  $d2Covered = $false
+  try { $d2Covered = [bool](Test-CommandTicketCovers -Command $cmd -Reason $d2Head) } catch { $d2Covered = $false }
+  if ($d2Covered) {
+    try { [IO.File]::AppendAllText((Join-Path $script:CoordG 'command-ticket-uses.jsonl'), (@{ ts = (Get-Date).ToString('o'); tool = $tool; why = $d2Head; cmd = $cmd; session = $d2Who } | ConvertTo-Json -Compress) + "`n") } catch { }
+    $script:RealStderr.Write("ALLOWED by owner command-ticket: $d2Head" + [Environment]::NewLine)
+  } else {
+    foreach ($rf in $d2Refuse) {
+      Write-GuardJournal @{
+        event = 'slot-git-refused'; resource = $(if ($rf.slot) { "slot:$($rf.slot.repo):$($rf.slot.slot)" } else { 'slot:unresolved' }); repo = $(if ($rf.slot) { $rf.slot.repo } else { '' })
+        session = $d2Who; holderSession = $(if ($rf.lease) { "$($rf.lease.session)" } else { '' }); holderLease = $(if ($rf.lease) { "$($rf.lease.leaseId)" } else { '' })
+        op = $rf.op; why = $rf.why; tool = $tool; cmd = (Get-GuardCut $rf.text 300)
+      }
+    }
+    [Console]::Error.WriteLine($d2Head)
+    foreach ($x in $d2Lines) { [Console]::Error.WriteLine("  $x") }
+    [Console]::Error.WriteLine("Why: 2026-12-24/25 sessions kept writing in slots they no longer held - WS2 reset task-8 after WS9 leased it (7 files lost), WS5 checked out in WS3's task-5, fda77477 reset task-2 after it was re-leased to WS4.")
+    [Console]::Error.WriteLine("If the slot was yours, your lease ended (released, reclaimed or re-leased): stop writing there. 'agentq lease -Purpose <why>' gives you a slot of your own; 'agentq recover' lists the backups of anything a reset displaced. Read-only git (status, log, diff, fetch, show) stays allowed.")
+    [Console]::Error.WriteLine("Command: $cmd")
+    [Console]::Error.WriteLine("OWNER-ONLY override (no agent override): & `"$(Join-Path $env:USERPROFILE '.copilot\hooks\command-ticket.ps1')`" -Issue -Hours 1 -Reason '<why>' -Match '<regex matching THIS command>'")
+    Signal-Blocked 'a slot belongs to its lease holder'
+    Deny-Exit -HardBlock -HardBlockNote 'a destructive git operation in an agentq slot is allowed to its current lease holder only (ADR 0020)'
+  }
+}
+if ($d2Approved.Count) {
+  $d2Chars = $script:CmdRulesG.ToCharArray()
+  foreach ($ap in $d2Approved) {
+    # refs/stash is shared by EVERY worktree of a repo: the stash traps below stay in force for the holder too.
+    if ("$($ap.op)" -like 'stash*') { continue }
+    for ($i = $ap.inv.start; $i -lt ($ap.inv.start + $ap.inv.length); $i++) { $d2Chars[$i] = ' ' }
+    if ($ap.op -in 'reset', 'clean -f') {
+      foreach ($s in $ap.slots) { Write-GuardJournal @{ event = 'slot-git-holder'; resource = "slot:$($s.repo):$($s.slot)"; repo = $s.repo; session = $d2Who; op = $(if ($ap.op -eq 'reset') { 'reset' } else { 'clean' }); tool = $tool; cmd = (Get-GuardCut $cmd.Substring($ap.inv.start, $ap.inv.length) 300) } }
+    }
+  }
+  $script:CmdRulesG = -join $d2Chars
+}
+
 # The chat (not a shell) is what works in a slot. A chat that WORKS in a leased slot - an edit inside
 # it, or a command that names it - is bound to that lease: <coord>/chats/<chat>.json lists the leases,
 # and <lease>.json.chat lists the chats. Binding happens from any call of that chat, but the KEEP-ALIVE
@@ -391,7 +694,11 @@ if ($chatId -and $env:AGENTQ_NO_CHAT_KEEPALIVE -ne '1') {
     # the suppression used to key on the session, so a sibling chat re-leased a slot over another chat's
     # unsaved work with no announcement. agentq reads this one-line file (Get-CurrentChatId) and treats it as
     # fresh for `chatNowSec` seconds (default 30); without it agentq NEVER suppresses a take-over note.
-    try {
+    # ADR 0020 (2026-12-25): ONLY a VS Code payload writes it. The hint exists for VS Code windows (an agentq
+    # call there resolves its chat from it, and the lease records that chat as its renter); an app/CLI session
+    # is a stable id agentq never reads a hint for (P1). Were app payloads to write it, an app session's id
+    # would become a VS Code lease's renting chat - and D2 above would then take that session for its holder.
+    if ($payload.PSObject.Properties.Name -contains 'hook_event_name') { try {
       $chatDir0 = Join-Path $script:CoordG 'chats'
       [void][IO.Directory]::CreateDirectory($chatDir0)
       [IO.File]::WriteAllText((Join-Path $chatDir0 '.last.json'), (@{ chatId = $chatId; at = $nowG.ToString('o') } | ConvertTo-Json -Compress), $utf8G)
@@ -408,7 +715,7 @@ if ($chatId -and $env:AGENTQ_NO_CHAT_KEEPALIVE -ne '1') {
           [IO.File]::WriteAllText((Join-Path $chatDir0 ('.last-' + $hostProcG.Id + '.json')), (@{ chatId = $chatId; at = $nowG.ToString('o'); hostPid = $hostProcG.Id } | ConvertTo-Json -Compress), $utf8G)
         }
       } catch { }
-    } catch { }
+    } catch { } }
     $chatDir = Join-Path $script:CoordG 'chats'
     $chatFile = Join-Path $chatDir (($chatId -replace '[^A-Za-z0-9._-]', '_') + '.json')
     $bound = @{}   # lease file -> lease id
@@ -1029,31 +1336,34 @@ if ($cmd -and $env:CONSOLE_WINDOW_ALLOW -ne '1') {
   }
 }
 
-# pattern -> why it is blocked
+# pattern -> why it is blocked. Every git rule starts with $script:GitPreG (ADR 0020 D1: git's global options).
 $blocked = [ordered]@{
   # Shared clone: sweeps other agents' uncommitted work into your commit.
-  'git\s+add\s+(-A|--all|\.)(\s|$)'   = "git add -A/. in a shared clone stages other agents' work. Stage explicit paths."
+  ($script:GitPreG + 'add\s+(-A|--all|\.)(\s|$)')   = "git add -A/. in a shared clone stages other agents' work. Stage explicit paths."
   # -am / -a / --all: combined short flags must match too.
-  'git\s+commit\s+(-[a-z]*a[a-z]*|--all)(\s|$)' = 'git commit -a/-am stages every tracked change, including other agents''. Stage explicit paths instead.'
+  ($script:GitPreG + 'commit\s+(-[a-z]*a[a-z]*|--all)(\s|$)') = 'git commit -a/-am stages every tracked change, including other agents''. Stage explicit paths instead.'
   # Irreversible history / working-tree destruction.
   # --force-with-lease is safer than --force but still rewrites remote history,
   # and it appears AFTER the refspec, so the old pattern missed it entirely.
-  'git\s+push\s+.*(--force-with-lease|--force|-f)(\s|=|$)' = 'Force-push rewrites remote history, --force-with-lease included. Ask the user first.'
-  'git\s+reset\s+--hard'              = 'git reset --hard destroys uncommitted work, including other agents''. Ask first.'
-  'git\s+clean\s+-[a-z]*f'            = 'git clean -f deletes untracked files irreversibly. Ask first.'
+  ($script:GitPreG + 'push\s+.*(--force-with-lease|--force|-f)(\s|=|$)') = 'Force-push rewrites remote history, --force-with-lease included. Ask the user first.'
+  # ADR 0020 option B: in an agentq slot the D2 block above decides instead - its current lease holder may
+  # (its spans are blanked out of $script:CmdRulesG), everyone else is refused there.
+  ($script:GitPreG + 'reset\s+--hard')              = 'git reset --hard destroys uncommitted work, including other agents''. Ask first. In YOUR OWN leased slot name it: git -C <slot path> reset --hard <ref> (ADR 0020: a slot''s current lease holder may).'
+  ($script:GitPreG + 'clean\s+-[a-z]*f')            = 'git clean -f deletes untracked files irreversibly. Ask first. In YOUR OWN leased slot name it: git -C <slot path> clean -f... (ADR 0020).'
   # Every form of "throw away working-tree changes". In a shared clone the
   # discarded work is usually another agent's and is NOT recoverable: it was
   # never committed, and if it was never staged there is no dangling blob.
   # Destructive forms only: "checkout -- <path>", "checkout ." and
   # "checkout <ref> -- <path>". Branch work (-b/-B/--help/--track) is fine.
-  'git\s+checkout\s+(?!-b\b|-B\b|--help|--track|--orphan)(--\s+\S|\.(\s|$)|\S+\s+--\s+\S)' = 'git checkout -- <path> discards uncommitted changes permanently, and in a shared clone they are probably another agent''s. Use `git stash push -- <path>` if you must set changes aside, or fix forward. To switch branch, ask the user.'
-  'git\s+restore\b'                   = 'git restore discards uncommitted changes permanently. In a shared clone that work is probably another agent''s. Fix forward instead.'
+  ($script:GitPreG + 'checkout\s+(?!-b\b|-B\b|--help|--track|--orphan)(--\s+\S|\.(\s|$)|\S+\s+--\s+\S)') = 'git checkout -- <path> discards uncommitted changes permanently, and in a shared clone they are probably another agent''s. Use `git stash push -- <path>` if you must set changes aside, or fix forward. To switch branch, ask the user.'
+  ($script:GitPreG + 'restore\b')                   = 'git restore discards uncommitted changes permanently. In a shared clone that work is probably another agent''s. Fix forward instead.'
   # Stash traps (hit twice, 2026-09-20 and 2026-09-21): flags after `--` are pathspecs, so
   # `stash push -- <path> -m msg` stashes NOTHING and the following `stash pop` applies the
   # FOREIGN stash@{0} into the shared tree (UU conflicts + staged files).
-  # `git -C <dir> stash …` is how the incident command was actually written; allow global options.
-  'git(\s+-C\s+\S+|\s+--git-dir=\S+|\s+--work-tree=\S+)*\s+stash\s+push\b.*\s--\s.*\s-(m|q|u|a|k|p)\b' = 'git stash push: flags after `--` are treated as PATHS, nothing is stashed. Put -m/-u/... BEFORE the `--`.'
-  'git(\s+-C\s+\S+|\s+--git-dir=\S+|\s+--work-tree=\S+)*\s+stash\s+(pop|apply|drop)(\s|$)(?!\s*[''"]?stash@\{)' = 'Bare `git stash pop/apply/drop` acts on stash@{0}, which in a shared clone is usually ANOTHER agent''s stash. Name the entry explicitly (stash@{N}) after `git stash list`.'
+  # `git -C <dir> stash …` is how the incident command was actually written (the shared prefix takes it).
+  # refs/stash is shared by every worktree of a repo, so these stay in force inside a slot too.
+  ($script:GitPreG + 'stash\s+push\b.*\s--\s.*\s-(m|q|u|a|k|p)\b') = 'git stash push: flags after `--` are treated as PATHS, nothing is stashed. Put -m/-u/... BEFORE the `--`.'
+  ($script:GitPreG + 'stash\s+(pop|apply|drop)(\s|$)(?!\s*[''"]?stash@\{)') = 'Bare `git stash pop/apply/drop` acts on stash@{0}, which in a shared clone is usually ANOTHER agent''s stash. Name the entry explicitly (stash@{N}) after `git stash list`.'
   # Destructive SQL.
   # Postgres accepts `TRUNCATE orders;` without TABLE, so TRUNCATE alone counts.
   # (?-i): SQL keywords in capitals only, so `rg -n truncate src` or prose does not trip it.
@@ -1079,7 +1389,7 @@ $blocked = [ordered]@{
 }
 
 foreach ($pat in $blocked.Keys) {
-  if ($cmd -match $pat) {
+  if ($script:CmdRulesG -match $pat) {
     $msg = $blocked[$pat]
     $isHard = ("BLOCKED by guard-command hook: $msg") -match $script:HardBlockPat
     # Owner command-ticket: the ONE sanctioned override, and only for a HARD rule (a soft rule is
@@ -1123,7 +1433,7 @@ foreach ($pat in $blocked.Keys) {
 # repo commit queue + trailers + push-retry) or at least `git commit ... -- <paths>`.
 # agentq itself runs git from inside its own script, which this hook never sees.
 $aqPath = Join-Path $env:USERPROFILE '.copilot\bin\agentq.ps1'
-if ($cmd -match '(^|[;&|({]\s*|\bthen\s+)git(\.exe)?(\s+-C\s+\S+|\s+-c\s+\S+)*\s+commit\b' -and $cmd -notmatch 'agentq\.ps1' -and
+if ($cmd -match ('(^|[;&|({]\s*|\bthen\s+)git(\.exe)?' + $script:GitOptsG + '\s+commit\b') -and $cmd -notmatch 'agentq\.ps1' -and
     $cmd -notmatch '\bcommit\b[^;|&]*\s--\s+\S' -and $cmd -notmatch '\bcommit\b[^;|&]*--(amend|allow-empty)\b' -and
     $cmd -notmatch '\bcommit-tree\b') {
   [Console]::Error.WriteLine("BLOCKED by guard-command hook: 'git commit' without a pathspec commits EVERYTHING staged, including other agents' files (incidents 7cc672f7, 2026-09-26).")

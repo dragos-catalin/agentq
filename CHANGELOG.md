@@ -38,6 +38,32 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     closure now captures its function (`${function:...}`).
   - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
 
+- **In a slot, destructive git belongs to the slot's current lease holder, and every git rule accepts git's global
+  options (2026-12-25, coordinator ba444d3f, ADR 0020).** fda77477 reset WS4's freshly re-leased codai/task-2 with
+  `git -C <slot> reset --hard origin/main`. No guard rule matched that form: each was written `git\s+<sub>`.
+  - D1: one shared prefix, `$script:GitPreG`, for every git rule. It takes `-C`, `-c`, `--git-dir`, `--work-tree`
+    (quoted or not), `--no-pager` and the other global options, and a quoted `git.exe` path. `git -C <clone> reset
+    --hard` is now HARD-blocked like `git reset --hard`.
+  - D2 (HARD) covers reset, clean -f, checkout, switch, restore, stash (push/pop/apply/drop/clear/branch), branch
+    -f/-d/-D/-m/-M/-c/-C and update-ref. Aimed at a task, scratch or pinned slot, these are refused unless the payload's
+    session id holds the slot's CURRENT lease.
+    - The holder is: `lease.session`; or, for a window-keyed lease only, the renting `lease.chat`, or a VS Code chat
+      bound to that lease before this call.
+    - A stable-id lease's adopted chat never counts (P1).
+    - No lease, a quarantined slot, an unreadable lease, no session id, or a path the guard cannot resolve near a slot
+      is refused, with the remedy.
+    - Each refusal is journalled `slot-git-refused`.
+    - Option B: the holder may reset or clean its own slot when the slot is written out (`-C`/`cd`). Each such reset
+      or clean is journalled `slot-git-holder`. A VS Code bare cwd never vouches. The stash traps stay for everyone.
+    - The owner command-ticket overrides, as for any HARD block.
+  - D4: the machine-wide chat hint (`chats\.last.json`) is written for VS Code payloads only. An app or CLI session id
+    must never become a VS Code lease's renting chat.
+  - App sessions do not run this guard (their runtime reads `<COPILOT_HOME>\hooks`, not `~\.copilot\hooks`). Covering
+    them is the owner's item A18.
+  - Suites `guard forms` (8 hard forms, 5 soft holes) and `guard` (D2 fixture, the incident replay, journal, hint,
+    ticket, two mutants). On the previous guard: 7 hard forms and 5 soft forms get through, and 30 `guard` checks
+    fail.
+
 - **A slot tree no lease can set up is skipped and reported as BROKEN before any lease fails on it (2026-12-25,
   coordinator ba444d3f, cb77b29d's report; ADR 0017 addendum).** B2 quarantined such a slot only after the first lease
   handed it had failed, and a slot directory holding its own clone was never quarantined at all: it reads as a clean
