@@ -79,7 +79,13 @@ try {
   $r = RunBuildOnce $repo @()
   $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
   Check '3 a dead holder is reclaimed (exit 0)' ($r.code -eq 0) "exit=$($r.code)"
-  Check '3a a dead holder is reclaimed without the orphan wait' ($r.out -match 'reclaiming stale lock' -and $sec -lt 6) "sec=$sec"
+  # 3a judges run-build's own account, not the clock around it. The dead-pid branch reclaims at once (it prints the
+  # line below and breaks), and the orphan wait exists ONLY in the orphan branch, which always prints 'ORPHANED build
+  # lock' before it waits. The wall clock used to stand in for this (`sec < 6`, the wait being 6 s here), but it also
+  # timed a whole pwsh start, and on this box a start takes 10-40 s at times: release full run #5 (pooled) read 6.3 s,
+  # and 3a was red in the first pooled run (92e3ca8c) too, although the planted holder (pid 999998, not a multiple of
+  # 4, so never a live Windows pid) cannot take the orphan branch at all.
+  Check '3a a dead holder is reclaimed without the orphan wait' ($r.out -match 'reclaiming stale lock from dead pid 999998' -and $r.out -notmatch 'ORPHANED') "sec=$sec (not judged); output: $($r.out)"
 } finally {
   foreach ($k in $kids) { try { if (-not $k.HasExited) { & taskkill /PID $k.Id /T /F 2>&1 | Out-Null } } catch {} }
   if ($prevSession) { $env:AGENTQ_SESSION = $prevSession } else { Remove-Item Env:AGENTQ_SESSION -ErrorAction SilentlyContinue }

@@ -62,6 +62,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - `agentq v3` case 1 checks its own precondition (the holder holds and both waiters are queued) and waits for each
     run's event or exit, never a clock. Before, its waits were discarded, so a waiter that had not queued yet let the
     release go ahead and the order verdict judged a race.
+  - `land reap` F (release full runs #2 and #5, pooled; green alone): the "stalled holder" was this test process, whose
+    process tree also holds the waiter that measures it. The verdict rests on ONE 12 s CPU sample (the probe runs at
+    most once a minute, the waiter gives up after 1 min). A fresh agentq process sleeping 12 s after its start-up
+    work burned 0.31, 0.16 and 1.72 s of CPU (threshold 0.5 s), so the holder was rightly kept. The holder is now
+    an idle `ping` outside the waiter's tree, and that it outlived the land is checked, not assumed. No bound moves.
+  - `build orphan lock` 3a (run #5 and the first pooled run): "reclaimed without the orphan wait" was `sec < 6` around
+    a whole pwsh start (10-40 s at times on this box). It now reads run-build's own account: the dead-pid reclaim
+    line names the planted pid, and the orphan branch, the only place the wait exists, never ran (no `ORPHANED`
+    line). A run-build that treats a dead holder as alive still fails it.
   - `agentq reclaim`: the "dead pid" fixtures recorded no `procStart`, so a pid Windows reused within seconds read
     as a live pid nobody could date, and the reclaim correctly refused to judge it ("unprovable"). They now record
     the dead process's real start time, as every lease does, and a reused pid reads as `recycled`.
