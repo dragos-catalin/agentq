@@ -6,6 +6,16 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **git-publish and git-wip-snapshot run their secret scan with an rg that RUNS here (2026-12-25, ADR 0024 section
+  3).** Both called bare `rg`, which on the fleet's host is the WinGet `Links\rg.exe` symlink. A restricted process
+  cannot execute it (os error 448), and PowerShell reports the failed start as "StandardOutputEncoding is only
+  supported when standard output is redirected". Both tools died in every restricted process; suite `devbox tools`
+  was 24/31 in the P1 full run.
+  - New `ps/bin/runnable-tool.ps1` `Resolve-RunnableTool` judges each candidate by RUNNING it: every match on PATH,
+    then the WinGet package exe, which is the file the link points to.
+  - When none runs it throws. A secret scan must never read "could not run" as "nothing found".
+  - `devbox tools`: 34/34 in a restricted process with the blocked link first on PATH (31 + 3 resolver checks).
+
 - **The land slot's deps follow main's lockfile, and an install that cannot run here defers to a gate that installs
   (2026-12-25, F3, coordinator ba444d3f, ADR 0024 section 2).** `agentq land` installed the merged lockfile in the
   land slot only when the TOPIC changed a lockfile. EB3's codai land exited 10 in 1 s because pnpm cannot start in a
