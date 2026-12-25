@@ -388,6 +388,9 @@ $suites = [ordered]@{
   'resume hook'     = @('-File', (Join-Path $PSScriptRoot 'test-user-prompt-resume.ps1'))
   'commit fast'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-commit-fast.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'fair share'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-fairshare.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25: a land holder's in-lock gate is admitted before every pre-gate on verify:<repo> - starvation promotion
+  # and fair share both used to put it behind them (coordinator ba444d3f; land:codai held 54 min on its own gate).
+  'verify in-lock first' = @('-File', (Join-Path $PSScriptRoot 'test-verify-inlock-first.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-26 (D5, ADR 0014): the slot-side twin of the queue's fair share - REUSE BEFORE RENTING a clean
   # same-role slot of this session, plus a per-session cap while another live session holds a slot. The
   # symptom it fixes: ONE VS Code window is ONE session, so every terminal and subagent shared one id and

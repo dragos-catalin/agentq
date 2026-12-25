@@ -273,12 +273,68 @@ Rejected:
 
 ### Tests
 
-Suite `restart liveness` (`ps/tests/test-lease-restart-liveness.ps1`, 16 checks; 10 FAILED on the engine before the
+Suite `restart liveness` (`ps/tests/test-lease-restart-liveness.ps1`, 17 checks; 10 FAILED on the engine before the
 change):
 - L1-L4 pin the events clock, its control, the restart grace and the no-grace case for an unknown session.
+- L1e reproduces the 00:04Z reclaim: an unpinned lease by another session must not take a live app session's slot.
 - H1 reproduces the 23:03:08Z hand-back: an app session's lease bound to chat C with a dead owner pid, and a
   `term-<pid>` caller whose chat is C. The caller now gets another slot.
 - H2 is the control: a `term-<pid>` lease bound to C is still handed back to C.
 - H3 pins that an app session never adopts the machine-wide hint.
 
 Config: `leaseRestartGraceMin` (30; 0 disables the grace) and `appHostProcessNames` (`["copilotapphost"]`).
+## Addendum 2026-12-25 (post-install #1): the in-lock gate goes first; a land's source slot is the caller's own
+
+### Context
+
+- **Priority inversion on `verify:<repo>`.** B4 made a land holder's in-lock gate (`gateFor` = its land ticket) rank at
+  least `high`. That did not keep it first:
+  - ~00:05Z land:codai had been held 54 min while its gate (prio 60) sat behind pre-gates of other topics (prio 65-75).
+  - ~00:56Z it sat at wait#7 behind six pre-gates.
+  - Only hand `agentq bump`s, and later a journaled watcher doing the same, moved it.
+  - Two mechanisms caused it:
+    - Starvation promotion lifts every waiter one class per `starvationPromoteMin`, so long-waiting pre-gates reach
+      `critical` too, and on a class tie the OLDER ticket wins.
+    - With capacity of 2 or more, fair share (ADR 0014 D4) refused or filtered the holder's session at its share, so
+      its gate was not ranked at all.
+- **A land adopted a foreign source slot.** `Invoke-Land` took as its source lease whichever task lease's path
+  contained the cwd, whoever held it. At 00:28:39Z d2fe24a2 ran a land from codai/task-10 after 9c2f8fb3 had taken
+  that slot. The land ticket then carried 9c2f8fb3's claims and lease time.
+
+### Decision
+
+10. **A land holder's in-lock gate is admitted before every other waiter of its resource.**
+    - `Sort-InLockFirst` moves tickets with `gateFor` to the front, keeping the relative order of the rest. It runs
+      after the priority sort and again after the fair-share round robin.
+    - The in-lock gate is exempt from the per-session share, both the refusal and the filter.
+    - `status` ranks with the same function.
+    - `New-Ticket` publishes the gate's ticket with `gateFor` already in it. The class wrapper writes its fields after
+      a git call, seconds on a loaded box, and the gate must not rank as a pre-gate for that window.
+    - This is safe because there is at most one in-lock gate per repo: `land:<repo>` has one holder, and a batch is
+      landed by one holder.
+11. **A land's source slot is the caller's own lease.**
+    - A cwd lease that is not the caller's (`Test-LeaseOurs`) is reported on stderr and journaled as
+      `land-src-foreign` (slot, holder). The caller's own oldest task or pinned lease is used instead.
+    - The branch checked out in the cwd stays protected from the post-land reap: it is a live checkout either way.
+
+Rejected:
+- A config-only purpose or lane priority map. None exists: both gate kinds use `-Lane gate`, and effective priority is
+  class + lane + prio + bump + aging.
+- Holding new pre-gates while a land holder waits for its gate (the coordinator's alternative). Pinning the gate first
+  gives the same guarantee without idling capacity that the pre-gates could use.
+
+### Consequences
+
+- While its gate runs, a land holder's session can hold one slot over its fair share. That is the slot that unblocks
+  every land of the repo.
+- No format changes. `gateFor` was already a ticket field (B4); it is now present from the ticket's first write.
+
+### Tests
+
+- Suite `verify in-lock first` (`ps/tests/test-verify-inlock-first.ps1`, 14 checks) judges the journal's `acquired`
+  order, never wall clock.
+  - S1: capacity 1 with starvation promotion.
+  - S2: capacity 2, where the holder's session already holds a slot.
+  - On the previous engine it fails 7 checks, with order `s1 holder -> land pregate b -> land pregate c -> land gate a`.
+- Suite `claims` case 6: a land run from another session's slot carries the caller's claims and journals
+  `land-src-foreign`. It fails both checks on the previous engine.
