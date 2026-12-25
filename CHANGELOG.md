@@ -6,6 +6,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A hook's infrastructure error no longer reads as a deny (2026-12-25, coordinator ba444d3f, ADR 0020
+  addendum).** The Copilot app runtime denies a tool call when a preToolUse hook ERRORS (copilot 1.0.57+), and
+  exit 2 is its deny code. hookc returned 3 on its own infrastructure errors, a crashed classic guard came back
+  as 1, and the resident answered a crashed script with 2. Registered for app sessions (owner item A18), one
+  broken install would have stopped every app session at once.
+  - hookc now passes only the guard's own answers, 0 and 2. Anything else becomes exit 0, a stderr warning and
+    one `hook-infra-error` journal line. A reply without a decision never reaches stdout.
+  - The resident reports a crashed script as exit 1, never the deny code.
+  - VS Code is unchanged: those exits were already non-blocking there.
+  - New suite `hookc infra` (gcc-built client, classic and resident paths). 12 of its 16 checks fail on the
+    previous client; the deny and allow cases pass before and after.
+
 - **In a slot, destructive git belongs to the slot's current lease holder, and every git rule accepts git's global
   options (2026-12-25, coordinator ba444d3f, ADR 0020).** fda77477 reset WS4's freshly re-leased codai/task-2 with
   `git -C <slot> reset --hard origin/main`. No guard rule matched that form: each was written `git\s+<sub>`.

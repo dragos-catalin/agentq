@@ -55,6 +55,14 @@ with `if (-not $script:LastHookTimedOut) { ... }` and the suite continues.
 ## Invariants to keep
 
 - **Fail open, leave a marker.** A hook must never be able to break a session it cannot classify.
+  - The resident client `hookc` keeps only the guard's own answers: 0 (allow, or a JSON decision on stdout)
+    and 2 (its deny).
+  - Any other outcome is a host that did not decide: a missing guard, no temp file, USERPROFILE unset, out
+    of memory, a crashed classic guard (exit 1), or a crashed script in the resident (which reports exit 1,
+    never the deny code). Each one becomes exit 0, a stderr warning and one `hook-infra-error` journal line.
+  - Why (2026-12-25): the Copilot app runtime denies the call on a preToolUse hook's ERROR exit (copilot
+    1.0.57+). A fail-closed client would stop every app session at once after one broken install.
+    Suite: `hookc infra`.
 - **Verdicts are sacred.** A suite ends with `exit $(if ($script:Fail) { 1 } else { 0 })` and nothing
   may end it earlier with 0.
 - **Mutation-check the check.** A green suite proves nothing on its own; every rule here has a mutant

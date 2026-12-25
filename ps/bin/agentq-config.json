@@ -223,6 +223,7 @@
       "text encoding",
       "resident freshness",
       "resident deadline",
+      "hookc infra",
       "task actions hidden",
       "start process hidden",
       "slo second red",
