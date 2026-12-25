@@ -2726,8 +2726,12 @@ function Invoke-Run {
     $hbFiles = @($tickets | ForEach-Object { "$($_.file).hb" })
     $machineFile = @($tickets | Where-Object resource -eq 'build:machine' | ForEach-Object file) | Select-Object -First 1
     $cfg = Get-Config
-    $hb = Start-ThreadJob -ArgumentList $hbFiles, $machineFile, $PID, ([int]$cfg.idleYieldMin), ([double]$cfg.idleCpuSec), $Journal, $Session -ScriptBlock {
-      param($files, $mfile, $rootPid, $yieldMin, $cpuSec, $journal, $session)
+    # pwsh 7.6 #28299: Stop-Job stops a ThreadJob on a new thread, and when that stop meets a pipeline being disposed
+    # (this beat's own Get-Process sweep) the process dies with an unhandled ObjectDisposedException after the
+    # command's work. The beat waits on this event instead of sleeping and ends by itself (Stop-HeartbeatJob).
+    $runHbStop = [Threading.ManualResetEventSlim]::new($false)
+    $hb = Start-ThreadJob -ArgumentList $hbFiles, $machineFile, $PID, ([int]$cfg.idleYieldMin), ([double]$cfg.idleCpuSec), $Journal, $Session, $runHbStop -ScriptBlock {
+      param($files, $mfile, $rootPid, $yieldMin, $cpuSec, $journal, $session, $stop)
       $samples = [Collections.Generic.List[object]]::new(); $tick = 0; $yielded = $false
       function TreeCpu([int]$root) {
         # Get-Process + .Parent, NOT Get-CimInstance Win32_Process: each WMI enumeration cost
@@ -2760,9 +2764,9 @@ function Invoke-Run {
           }
           $false
         }
-      while ($true) {
+      while (-not ($stop -and $stop.IsSet)) {
         foreach ($f in $files) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }
-        if ($mfile -and $yieldMin -gt 0 -and ($tick % 3) -eq 0) {
+        if ($mfile -and $yieldMin -gt 0 -and ($tick % 3) -eq 0 -and -not ($stop -and $stop.IsSet)) {
           try {
             $samples.Add(@{ t = [DateTime]::UtcNow; cpu = (TreeCpu $rootPid) })
             # Drop the oldest only while the NEXT one still covers the whole window.
@@ -2777,7 +2781,8 @@ function Invoke-Run {
               [void](Append-Line $journal ((@{ ts = [DateTime]::UtcNow.ToString('o'); event = 'idle-resume'; resource = 'build:machine'; session = $session } | ConvertTo-Json -Compress) + "`n")) }
           } catch {}
         }
-        $tick++; Start-Sleep -Seconds 20
+        $tick++
+        if ($stop) { if ($stop.Wait(20000)) { break } } else { Start-Sleep -Seconds 20 }
       }
     }
     # ADR 0003 W2-4: this process (and every child it starts) runs in a job object: leftover children die
@@ -2824,7 +2829,7 @@ function Invoke-Run {
       }
       try { & $exe @argv } finally { if ($pushed) { Pop-Location } }
       $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 }
-    } finally { Stop-Job $hb -ErrorAction SilentlyContinue; Remove-Job $hb -Force -ErrorAction SilentlyContinue }
+    } finally { Stop-HeartbeatJob $hb $runHbStop }
     $jstat = if ($jobInfo -and $jobInfo.job -ne [IntPtr]::Zero) { Get-AgentqJobStats $jobInfo.job } else { $null }
     $dur = [math]::Round(((Now) - $started).TotalSeconds)
     $holdSec = [math]::Round(((Now) - $acquiredAt).TotalSeconds)

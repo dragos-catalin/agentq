@@ -6,6 +6,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq run` no longer dies after its command's work when its heartbeat is torn down (pwsh 7.6 #28299,
+  2026-12-25).** The run heartbeat - every gate and build holds one - slept in a loop with an inner `Get-Process`
+  sweep (the idle-yield watchdog), and its teardown was a raw `Stop-Job`. Stop-Job stops a ThreadJob on a new thread,
+  and when that stop meets a pipeline being disposed pwsh dies with an unhandled ObjectDisposedException
+  (0xE0434352) after the command has finished. That is the same crash the land heartbeat fixed in the release
+  (30eded03f36e); this applies the same fix to the most-used verb.
+  - The beat waits on a stop event instead of sleeping, skips the watchdog sweep once the event is set, and
+    `Stop-HeartbeatJob` lets it end by itself. It falls back to Stop-Job only if the beat has not ended within 10 s.
+    The beat interval (20 s) and the watchdog are unchanged.
+  - Suite `land holder reap` T2: the engine's own run beat, found by its parameters, must beat, end on its stop event
+    and be left COMPLETED, and no raw `Stop-Job $hb` may remain. On the previous engine 2 checks fail (raw Stop-Job;
+    the beat ends Stopped after the 10 s fallback). `agentq v1` (case 9) and `agentq v3` (idle-yield watchdog) are
+    green.
+
 - **An explicit `-Where cloud` never runs the work on this machine; a strict refusal says why (2026-12-25,
   coordinator ba444d3f, ADR 0022).** With the workspace marked down, b0b362b5's explicit `-Where cloud` ran LOCALLY
   (11:34-11:36Z) and the cloud script's own `git commit -qm pre` landed in its slot; during the GCP billing outage
