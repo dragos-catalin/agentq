@@ -6,6 +6,17 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **`agentq doctor` says "not judged here" instead of "broken" for a package it cannot read (2026-12-25, ADR 0024
+  section 4).** `empty-package-store` used `File.Exists`, which swallows every error. So:
+  - a package behind a pnpm link that a restricted process may not traverse (os error 448) read "missing";
+  - a store the process could not even list was skipped silently as "no store".
+  - Each miss is now read once more. A 448 makes the entry NOT JUDGED, and so does an unlistable store: one `warn`
+    row with the count and the slots, plus a summary suffix, never counted as broken.
+  - Real misses (file not found) still FAIL.
+  - Live, same day: 32 findings real, 1 entry and 1 store (gta-nexus/task-2) not readable. This corrects the earlier
+    reading that the post-install FAILs were 448 false positives; only one was.
+  - Doctor case 3b uses a real junction.
+
 - **git-publish and git-wip-snapshot run their secret scan with an rg that RUNS here (2026-12-25, ADR 0024 section
   3).** Both called bare `rg`, which on the fleet's host is the WinGet `Links\rg.exe` symlink. A restricted process
   cannot execute it (os error 448), and PowerShell reports the failed start as "StandardOutputEncoding is only

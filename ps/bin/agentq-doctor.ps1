@@ -172,6 +172,23 @@ function Test-DoctorIndexLocks($scope) {
 # (5 s of it name parsing), and one runspace per slot was no faster. So there is NO PowerShell work per
 # entry: one regex pass turns the whole directory listing of a slot into the package.json paths, and
 # File.Exists runs over them as a method-group delegate in PLINQ. Measured: 3.0 s for the same result.
+#
+# 2026-12-25 (ADR 0024 section 4): File.Exists swallows every error, so a package behind a link this process may
+# not traverse (os error 448: Windows RedirectionGuard keeps an agent's restricted token out of the pnpm store's
+# links) read "missing", and a store the process cannot even list read as "no store" - a silent blind spot. Measured
+# that day over 54,943 entries in 41 slots: 32 findings were real (a package directory without package.json, file not
+# found), 1 entry and 1 whole store (gta-nexus/task-2) could not be read. Each MISS is therefore read once more, and
+# one that fails with the 448 signature is NOT JUDGED here: counted in one warning, never a broken entry. Only misses
+# pay this.
+function Test-DoctorEnvBlockedPath([string]$dir) {
+  try { $null = [IO.Directory]::GetFiles($dir, 'package.json'); return $false }
+  catch {
+    for ($e = $_.Exception; $e; $e = $e.InnerException) {
+      if ((($e.HResult -band 0xFFFF) -eq 448) -or ("$($e.Message)" -match 'untrusted mount point')) { return $true }
+    }
+    return $false
+  }
+}
 function Test-DoctorPackageStore($scope) {
   $maxRows = [int]$script:DoctorStoreMaxRows
   $ds = [IO.Path]::DirectorySeparatorChar
@@ -184,10 +201,14 @@ function Test-DoctorPackageStore($scope) {
   $drop = [regex]::new('^[^\x00\n][^\n]*\n?', $rxOpt)
   $repl = $nul + '${dir}' + $ds + 'node_modules' + $ds + '${scope}' + $ds + '${pkg}' + $ds + 'package.json'
   $exists = [Func[string, bool]][IO.File]::Exists
-  $withStore = 0; $entries = 0; $bad = 0
+  $withStore = 0; $entries = 0; $bad = 0; $notJudged = 0; $notJudgedSlots = [Collections.Generic.List[string]]::new()
   foreach ($s in $scope.slots) {
     $store = [IO.Path]::Combine($s.path, 'node_modules', '.pnpm')
-    if (-not [IO.Directory]::Exists($store)) { continue }
+    if (-not [IO.Directory]::Exists($store)) {
+      # a store this process may not even list is not "no store"
+      if (Test-DoctorEnvBlockedPath $store) { $notJudgedSlots.Add("$($s.label) (the whole store)") }
+      continue
+    }
     $withStore++
     $dirs = [IO.Directory]::GetDirectories($store)
     if (-not $dirs.Length) { continue }
@@ -204,6 +225,11 @@ function Test-DoctorPackageStore($scope) {
     if ($null -eq $have) { $have = [string[]]@(foreach ($pj in $paths) { if ([IO.File]::Exists($pj)) { $pj } }) }
     if ($have.Length -eq $paths.Length) { continue }
     $miss = [string[]][Linq.Enumerable]::ToArray[string]([Linq.Enumerable]::Except[string]($paths, $have))
+    $real = [Collections.Generic.List[string]]::new(); $blocked = 0
+    foreach ($pj in $miss) { if (Test-DoctorEnvBlockedPath ([IO.Path]::GetDirectoryName($pj))) { $blocked++ } else { $real.Add($pj) } }
+    if ($blocked) { $notJudged += $blocked; $notJudgedSlots.Add($s.label) }
+    $miss = $real.ToArray()
+    if (-not $miss.Length) { continue }
     $bad += $miss.Length
     $shown = 0
     foreach ($pj in $miss) {
@@ -220,7 +246,10 @@ function Test-DoctorPackageStore($scope) {
       Add-DoctorRow 'empty-package-store' 'fail' $s.label "+$($miss.Length - $maxRows) more broken entries in $store ($($miss.Length) in total)" 'this many broken entries: remove node_modules in the slot and run a frozen install through agentq (agentq run -Resource install)'
     }
   }
-  Add-DoctorSummary 'empty-package-store' "$entries package entries in $withStore slot(s) with a pnpm store, $bad broken ($($scope.slots.Count) slot(s) looked at)"
+  if ($notJudgedSlots.Count) {
+    Add-DoctorRow 'empty-package-store' 'warn' "$($notJudgedSlots.Count) slot(s)" "$notJudged package entr$(if ($notJudged -eq 1) { 'y' } else { 'ies' }) could not be read in this process (os error 448: Windows RedirectionGuard keeps a restricted token out of the pnpm store's links) - NOT judged, not counted as broken: $(@($notJudgedSlots | Select-Object -First 6) -join ', ')$(if ($notJudgedSlots.Count -gt 6) { ", +$($notJudgedSlots.Count - 6) more" })" 'run `agentq doctor -Only empty-package-store` from an unrestricted shell for a verdict on them'
+  }
+  Add-DoctorSummary 'empty-package-store' "$entries package entries in $withStore slot(s) with a pnpm store, $bad broken$(if ($notJudgedSlots.Count) { ", $notJudged not judged in this process (os error 448)" }) ($($scope.slots.Count) slot(s) looked at)"
 }
 
 # ---- 3. install-drift + config-drift ------------------------------------------------------------
