@@ -188,6 +188,10 @@ $WaitShare = $false; $WaitShareMin = 15
 # followed while the ticket is still queued. With this flag land rebases the topic onto origin/<onto> in
 # its own slot and retries the pick once. Off by default: without it the land path is unchanged.
 $RebaseOnConflict = $false
+# -KeepSlot (2026-12-25, ADR 0017 addendum): with config landReleaseSlot.<repo> on, `land` gives the caller's clean TASK
+# slot back to the pool the moment its ticket queues (the topic is on origin). An agent that keeps building in the same
+# slot after `agentq land` - a stacked branch on top of the one it lands - passes this to keep the lease.
+$KeepSlot = $false
 # -Hold [-HoldMin n] (ADR 0012): the holder is running a long job OUTSIDE the slot and asks agentq to keep
 # the lease until then (journalled, bounded). Without it a lease is reclaimed when its slot has seen no work
 # for leaseIdleMin (45 min) / leaseOwnerIdleMin (90 min, live owner shell) - work, not "the chat is busy".
@@ -333,6 +337,7 @@ while ($i -lt $argv.Count) {
     'waitshare' { $WaitShare = $true }
     'waitsharemin' { $WaitShare = $true; $WaitShareMin = [double](& $next) }
     'rebaseonconflict' { $RebaseOnConflict = $true }
+    'keepslot' { $KeepSlot = $true }
     'phase' { $Phase = & $next }
     'unsafe' { $Unsafe = $true }
     'code' { $Code = [int](& $next) }
@@ -3944,7 +3949,7 @@ $script:AqHelp = [ordered]@{
   'feedback' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'feedback -Kind note|idea|bug|anomaly|praise -Message "..."'; d = 'tell the owner what worked or broke (journaled, shown on the hub)'; e = 'agentq feedback -Kind bug -Message "land queue hit p90 8h today"' }
   'lease-check' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'lease-check [-Json]'; d = 'diagnose my own lease binding (chat/session -> slot, liveness clock, work clock)'; e = 'agentq lease-check' }
   'backup' = @{ g = 'Slots & leases (ADR 0001/0012)'; u = 'backup -Path <worktree> [-Slot <name>] -Reason "..."'; d = 'proof-of-work snapshot of a slot -> refs/backup/... plus a bundle'; e = 'agentq backup -Path "E:\gh\.wt\codai\scratch-1" -Slot scratch-1 -Reason "before a reset"' }
-  'land' = @{ g = 'Land & release (ADR 0001)'; u = 'land -Branch <topic> -Onto <dev|main> -Purpose "why" [-Gate "<cmd>"] [-Also a,b] [-Ref <ref>] [-Force] [-RebaseOnConflict]'; d = 'land my branch: pre-gate the rebased result (my slot, or a scratch slot when started from the shared clone), then serialized merge+push (exit 5 conflict, a diverged local/origin topic or an empty land of a published topic; 6 pre-gate; 12 environment - the pre-push could not run its tool in this process, not a conflict). The topic is local vs origin/<topic> by ancestry; -Ref picks one explicitly (ADR 0017)'; e = 'agentq land -Branch feat/x -Onto main -Purpose "ship" -Gate "pnpm typecheck"' }
+  'land' = @{ g = 'Land & release (ADR 0001)'; u = 'land -Branch <topic> -Onto <dev|main> -Purpose "why" [-Gate "<cmd>"] [-Also a,b] [-Ref <ref>] [-Force] [-RebaseOnConflict] [-KeepSlot]'; d = 'land my branch: pre-gate the rebased result (my slot, or a scratch slot when started from the shared clone), then serialized merge+push (exit 5 conflict, a diverged local/origin topic or an empty land of a published topic; 6 pre-gate; 12 environment - the pre-push could not run its tool in this process, not a conflict). The topic is local vs origin/<topic> by ancestry; -Ref picks one explicitly (ADR 0017). Where config landReleaseSlot is on, a clean task slot whose topic is on origin goes back to the pool once the ticket queues; -KeepSlot keeps it (a stacked branch in the same slot)'; e = 'agentq land -Branch feat/x -Onto main -Purpose "ship" -Gate "pnpm typecheck"' }
   'publish' = @{ g = 'Land & release (ADR 0001)'; u = 'publish -Paths a,b -Message "type(scope): msg" -Purpose "why" [-Onto main] [-Base <ref>] [-Land] [-NoPush]'; d = 'commit my paths and, with -Land, land them in one step'; e = 'agentq publish -Paths ps/bin/agentq.ps1 -Message "fix(agentq): accept -help" -Purpose "why" -Onto main -Land' }
   'release-begin' = @{ g = 'Land & release (ADR 0001)'; u = 'release-begin -Repo <r> -Target <t> -Sha <sha> [-Ref r] [-Follow branch] [-OwnerPid n]'; d = 'deploy-clean opens a release run (supersede-aware; see ADR 0001)'; e = 'agentq release-begin -Repo codai -Target gateway -Sha <sha>' }
   'release-phase' = @{ g = 'Land & release (ADR 0001)'; u = 'release-phase -Phase <name> [-Unsafe]'; d = 'checkpoint of a release; a landing during a SAFE phase makes the next one exit 4 superseded'; e = 'agentq release-phase -Phase migrate' }

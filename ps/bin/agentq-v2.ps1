@@ -18,6 +18,8 @@ $script:LandAcc = $null
 # $script:RebaseOnConflict: agentq.ps1's parser sets that before this file is dot-sourced, so a
 # default here would wipe the flag - the clobber class ps/tests/test-script-scope.ps1 guards.
 $script:LandSrcSlot = $null
+# The land-queue release of that slot (Invoke-LandReleaseSlot's result), so the conflict message names the re-lease.
+$script:LandSrcReleased = $null
 $script:SlotWorkCache = $null
 # `$script:ReadOnly` is NOT reset here: agentq.ps1 computes it (from the verb) at its line ~295 and only
 # dot-sources this file at ~1922, so `$script:ReadOnly = $null` here wiped it and turned every READ-ONLY
@@ -1001,14 +1003,21 @@ function Assert-SlotWriter([string]$path, [string]$verb) {
   if ($role -in 'land', 'pregate', 'release') { return }
   if (-not $l) {
     $wq = if ($role -in $script:QuarantineRoles) { Read-SlotQuarantine $repoName $slot } else { $null }
+    # release-slot-at-land-queue: a write right after this session's own land released the slot is the case the
+    # default is judged by (coordinator: more than a handful within 30 min and it is revisited), so it is named and counted.
+    $lr = Get-LandReleaseMark $repoName $slot
     if ($wq -and (Test-SlotQuarantineMine $wq)) {
       [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is QUARANTINED for this session's uncommitted work, but it holds no lease. Take it back first - it is handed back AS IT IS: agentq lease -Repo $repoName -Slot $slot -Purpose '<why>'. Nothing was written.")
     } elseif ($wq) {
       [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is QUARANTINED for $(if ("$(P $wq 'holderSession' '')") { "$(P $wq 'holderSession' '')" } else { 'its last writer' })'s uncommitted work ($(P $wq 'cause' '')). Do not write into it: lease a slot of your own (agentq lease -Purpose '<why>'). Nothing was written.")
+    } elseif ($lr) {
+      [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is not leased: agentq land released it $($lr.minAgo) min ago, when your land of $(P $lr 'branch' '') queued (landReleaseSlot - the topic is on origin and the tree was clean). Take a slot back first: agentq lease -Repo $repoName -Slot $slot -Branch $(P $lr 'branch' '') -Purpose '<why>'. Building a stacked branch in the same slot after a land? Pass -KeepSlot to agentq land. Nothing was written.")
     } else {
       [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is not leased by anyone, so writing into it here would race the next agent that leases it. Lease it first (agentq lease -Repo <clone> -Slot $slot -Purpose '<why>'), or work in a slot you hold. Nothing was written.")
     }
-    Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $(if ($wq) { 'the slot is quarantined and not leased' } else { 'the slot is not leased' }); repo = $repoName }
+    $je = @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $(if ($wq) { 'the slot is quarantined and not leased' } else { 'the slot is not leased' }); repo = $repoName }
+    if ($lr) { $je.afterLandRelease = $true; $je.releasedMinAgo = $lr.minAgo }
+    Write-Journal $je
     exit 3
   }
   if (Test-LeaseOurs $l) { return }
@@ -1020,8 +1029,12 @@ function Assert-SlotWriter([string]$path, [string]$verb) {
     if ($env:AGENTQ_SUBAGENT_PARENT -and "$env:AGENTQ_SUBAGENT_PARENT" -eq $holder) { return }
     if ($holder -like 'nostable-*' -or "$Session" -like 'nostable-*') { Write-Journal @{ event = 'slot-write-unverified'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; reason = 'a process-scoped session key cannot be verified'; repo = $repoName }; return }
   }
-  Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName }
-  [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is leased by $holder ($(P $l 'leaseId' ''), '$(P $l 'purpose' '')') and this session ($Session) is not its holder$(if ($exHolder) { ' - you held this slot before, and your lease has ENDED (agentq status shows the loss and its backup ref)' }). Writing here would overwrite another agent's work. Nothing was written: lease a slot of your own (agentq lease -Purpose '<why>'), and if your work is still in this tree, recover it into that slot (agentq recover -Repo $repoName -Slot $slot).")
+  $lr = Get-LandReleaseMark $repoName $slot
+  $je = @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName }
+  if ($lr) { $je.afterLandRelease = $true; $je.releasedMinAgo = $lr.minAgo }
+  Write-Journal $je
+  $lrTxt = if ($lr) { " agentq land released it from you $($lr.minAgo) min ago, when your land of $(P $lr 'branch' '') queued (landReleaseSlot; the topic is on origin): take a slot of your own with agentq lease -Repo $repoName -Branch $(P $lr 'branch' '') -Purpose '<why>', and pass -KeepSlot to agentq land when you build a stacked branch in the same slot." } else { '' }
+  [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is leased by $holder ($(P $l 'leaseId' ''), '$(P $l 'purpose' '')') and this session ($Session) is not its holder$(if ($exHolder) { ' - you held this slot before, and your lease has ENDED (agentq status shows the loss and its backup ref)' }). Writing here would overwrite another agent's work.$lrTxt Nothing was written: lease a slot of your own (agentq lease -Purpose '<why>'), and if your work is still in this tree, recover it into that slot (agentq recover -Repo $repoName -Slot $slot).")
   exit 3
 }
 function Renew-ForCwd {
@@ -4960,11 +4973,17 @@ function Start-PostLand([string]$repoName, [string]$main, [string]$branch, [stri
 # Advice that cannot be followed while a long queue wait is still ahead is not actionable.
 function Write-LandConflictNote([hashtable]$bad, [string]$branch, [string]$onto, [string]$note) {
   $paths = @(@($bad.paths) | Where-Object { $_ } | Select-Object -Unique)
-  $slot = if ($script:LandSrcSlot) { "$($script:LandSrcSlot)" } else { '<your task slot>' }
+  $rl = $script:LandSrcReleased
+  # A slot this land released at queue time is no longer the caller's: the recipe starts with taking one back.
+  $slot = if ($rl) { '<the path agentq lease printed>' } elseif ($script:LandSrcSlot) { "$($script:LandSrcSlot)" } else { '<your task slot>' }
   $resName = if ($repo) { "$($repo.Name)" } else { '<repo>' }
   $q = [char]34
   [Console]::Error.WriteLine("land: CONFLICT picking $(Short $bad.sha) onto origin/${onto}: $($paths -join ', '). Nothing pushed.")
   [Console]::Error.WriteLine("  The merge is computed at ACQUIRE time (when this land reaches the head of land:${resName}), not when it was queued, so a branch that waited behind a long queue can conflict with an origin/$onto that moved underneath it - rebasing before you queued is not enough.$note")
+  if ($rl) {
+    [Console]::Error.WriteLine("  This land released your slot $($rl.repo)/$($rl.slot) when it queued (landReleaseSlot; $branch is on origin). Lease a slot on the topic first:")
+    [Console]::Error.WriteLine("    agentq lease -Repo $($rl.repo) -Branch $branch -Purpose $q<why>$q")
+  }
   [Console]::Error.WriteLine("  Rebase onto the CURRENT origin/$onto and land again:")
   [Console]::Error.WriteLine("    git -C $q$slot$q fetch origin $onto")
   [Console]::Error.WriteLine("    git -C $q$slot$q rebase origin/$onto")
@@ -5720,6 +5739,78 @@ function Stop-HeartbeatJob($Job, $Stop) {
   if ("$($Job.State)" -notin 'Completed', 'Failed', 'Stopped') { Stop-Job $Job -ErrorAction SilentlyContinue }
   Remove-Job $Job -Force -ErrorAction SilentlyContinue
 }
+# ---- release-slot-at-land-queue (2026-12-25, coordinator ba444d3f; ADR 0017 addendum) -----------------------
+# A land queues for minutes to hours, and its source slot stayed leased the whole time although the land no longer
+# needs it: the pre-gate runs before the ticket, the in-lock gate and the merge run in the `land` slot. With config
+# landReleaseSlot.<repo> on (off by default; ON for codai), the caller's own TASK lease is released the moment its
+# land ticket is queued - only when nothing can be lost:
+#   - no -KeepSlot: an agent that keeps building a stacked branch in the same slot after `agentq land` passes it;
+#   - a TASK lease of this session (never pinned, scratch or machinery);
+#   - the slot is ON refs/heads/<topic>, and HEAD == origin/<topic> after a one-ref fetch: the work is on origin;
+#   - the tree is clean, untracked files included.
+# The release is the unlease path (Backup-Slot - nothing to save on a clean tree - then the record), journalled
+# `land-slot-released` {slot, branch, sha, ticket}; when the config is on and a condition fails, `land-slot-kept`
+# {slot, why}. A marker beside the lease file (<slot>.landreleased) lets B1 count a write the SAME session then
+# tries in that slot within 30 min (slot-write-refused afterLandRelease): more than a handful and the default is
+# revisited (coordinator).
+function Get-LandReleaseSlotOn([string]$repoName) {
+  # Fail closed: only a JSON boolean true turns it on - [bool]'false' is $true in PowerShell.
+  $c = Get-Config
+  if (-not $c.ContainsKey('landReleaseSlot')) { return $false }
+  $m = $c['landReleaseSlot']
+  if ($m -is [System.Collections.IDictionary]) { $m = if ($m.Contains($repoName)) { $m[$repoName] } else { $null } }
+  ($m -is [bool]) -and $m
+}
+function Get-LandReleaseMarkFile([string]$repoName, [string]$slot) { Join-Path (Join-Path $LDir $repoName) "$slot.landreleased" }
+# The marker of a land release of this slot by THIS session within the last 30 min, or $null.
+function Get-LandReleaseMark([string]$repoName, [string]$slot) {
+  $mf = Get-LandReleaseMarkFile $repoName $slot
+  if (-not [IO.File]::Exists($mf)) { return $null }
+  $m = Read-JsonFile $mf
+  if (-not $m -or $m -is [string] -or "$(P $m 'session' '')" -ne "$Session") { return $null }
+  $ago = ((Now) - (ParseUtc (P $m 'at' ''))).TotalMinutes
+  if ($ago -lt 0 -or $ago -gt 30) { return $null }
+  $m | Add-Member -NotePropertyName minAgo -NotePropertyValue ([math]::Round($ago, 1)) -Force -PassThru
+}
+function Invoke-LandReleaseSlot($lease, $repoInfo, [string]$branch, $ticket) {
+  if (-not $lease -or -not (Get-LandReleaseSlotOn $repoInfo.Name)) { return $null }
+  $p = "$(P $lease 'path' '')"; $sl = "$(P $lease 'slot' '')"
+  $why = $null
+  if ($KeepSlot) { $why = '-KeepSlot: the caller keeps building in this slot' }
+  elseif ("$(P $lease 'role' '')" -ne 'task') { $why = "a $(P $lease 'role' '') lease is never released by a land (task leases only)" }
+  elseif (-not (Test-LeaseMine $lease)) { $why = 'the source lease is not this session''s own' }
+  elseif (-not $p -or -not (Test-Path -LiteralPath $p)) { $why = 'the slot directory is missing' }
+  else {
+    $head = "$(& git -C $p symbolic-ref -q HEAD 2>$null)".Trim()
+    if ($head -ne "refs/heads/$branch") { $why = "the slot is on $(if ($head) { $head } else { 'a detached HEAD' }), not refs/heads/$branch" }
+    else {
+      $null = @(Invoke-GitNet @('-C', $p, 'fetch', '-q', 'origin', "+refs/heads/${branch}:refs/remotes/origin/$branch") -TimeoutSec 60)
+      if ($LASTEXITCODE) { $why = "the one-ref fetch of origin/$branch failed (exit $LASTEXITCODE) - the work is not proven to be on origin" }
+      else {
+        $hs = "$(& git -C $p rev-parse -q --verify HEAD 2>$null)".Trim()
+        $os = "$(& git -C $p rev-parse -q --verify "refs/remotes/origin/$branch" 2>$null)".Trim()
+        if (-not $hs -or $hs -ne $os) { $why = "HEAD $(Short $hs 12) is not origin/$branch $(Short $os 12) - the work is not all on origin" }
+        elseif (-not (Test-GitClean $p)) { $why = 'the tree is not clean (modified, staged or untracked files)' }
+      }
+    }
+  }
+  if ($why) {
+    Write-Journal @{ event = 'land-slot-kept'; resource = "slot:$($repoInfo.Name):$sl"; slot = $sl; branch = $branch; ticket = "$(P $ticket 'id' '')"; why = $why; repo = $repoInfo.Name }
+    return $null
+  }
+  $r = "released at land queue (landReleaseSlot): $branch is on origin at $(Short $hs 12), ticket $(P $ticket 'id' '')"
+  try { $ref = Backup-Slot $p $repoInfo.Name $sl $r }
+  catch {
+    Write-Journal @{ event = 'land-slot-kept'; resource = "slot:$($repoInfo.Name):$sl"; slot = $sl; branch = $branch; ticket = "$(P $ticket 'id' '')"; why = "backup failed: $($_.Exception.Message)"; repo = $repoInfo.Name }
+    return $null
+  }
+  $null = Remove-LeaseRecord $lease 'unlease' $r $ref
+  try { Write-JsonAtomic (Get-LandReleaseMarkFile $repoInfo.Name $sl) @{ session = "$Session"; at = (Iso (Now)); ticket = "$(P $ticket 'id' '')"; branch = $branch; sha = $hs; leaseId = "$(P $lease 'leaseId' '')" } } catch { }
+  Write-Journal @{ event = 'land-slot-released'; resource = "slot:$($repoInfo.Name):$sl"; slot = $sl; branch = $branch; sha = $hs; ticket = "$(P $ticket 'id' '')"; leaseId = "$(P $lease 'leaseId' '')"; repo = $repoInfo.Name }
+  # Returned, not written: Invoke-Land captures this result, and a Write-Output here would be captured with it.
+  [pscustomobject]@{ path = $p; slot = $sl; repo = $repoInfo.Name; branch = $branch; sha = $hs
+    message = "land: released your slot $($repoInfo.Name)/$sl at queue time - $branch is on origin at $(Short $hs 12) and the tree was clean. To keep working on it: agentq lease -Repo $($repoInfo.Name) -Branch $branch -Purpose '<why>'. Stacking another branch on this one in the same slot? Pass -KeepSlot to agentq land." }
+}
 # A land never pushes past the repo's hooks (2026-12-25, coordinator ba444d3f). EB3's wave-2 land helper leaked HUSKY=0
 # into `agentq land`; husky 9 then exits 0 before running any hook (.husky/_/h: `[ "${HUSKY-}" = "0" ] && exit 0`), so
 # the push to main skipped the very pre-push gates that check the exact tree. The switches are removed from THIS
@@ -5756,7 +5847,7 @@ function Invoke-Land {
   $why = if ($Purpose) { $Purpose } else { "land $Branch -> $Onto" }
   $main = Get-MainTop $repo
   $res = "land:$($repo.Name)"
-  $script:LandSrcSlot = $null
+  $script:LandSrcSlot = $null; $script:LandSrcReleased = $null
   # C) 2026-11-23: the `land` slot is <wtroot>/<repoName>/land - ONE per repo NAME - and it is a worktree
   # of whichever clone created it. A land started from a DIFFERENT clone of the same repo (e.g. a scratch
   # clone at E:\gh\.r5clone\push\codai) resolves $main to that clone, and Initialize-Slot then dies inside
@@ -6084,17 +6175,23 @@ function Invoke-Land {
   if (-not $srcLease) { $srcLease = Read-Leases $repo.Name | Where-Object { (Test-LeaseOurs $_) -and $_.role -in 'task', 'pinned' } | Sort-Object { "$(P $_ 'created' '')" } | Select-Object -First 1 }
   $script:LandSrcSlot = if ($srcLease) { "$(P $srcLease 'path')" } else { $null }
   $tc = if ($srcLease) { @(P $srcLease 'claims' @()) } else { @() }
+  $tkSet = @{ landBranch = $Branch; landOnto = $Onto; landGate = "$Gate"; claims = $tc; leaseCreated = $(if ($srcLease) { "$(P $srcLease 'created' '')" } else { '' }) }
+  if ($Ref) { $tkSet.landRef = "$Ref" }
+  try { Update-Ticket $t $tkSet } catch {}
+  Write-Journal @{ event = 'queued'; resource = $res; ticket = $t.id; purpose = $why; repo = $repo.Name }
+  # release-slot-at-land-queue (ADR 0017 addendum): from here on the land needs nothing of the source slot (the
+  # pre-gate ran above, the in-lock gate and the merge run in the `land` slot), so with landReleaseSlot on, a clean
+  # TASK slot whose topic is on origin goes back to the pool now instead of idling through the queue wait.
+  $rel = Invoke-LandReleaseSlot $srcLease $repo $Branch $t
+  if ($rel) { $script:LandSrcReleased = $rel; Write-Output $rel.message }
   # Branches a working slot is on - the caller's cwd and its registered source slot - so the reap after a
-  # successful land never deletes the topic out from under a live checkout (2026-11-24).
+  # successful land never deletes the topic out from under a live checkout (2026-11-24). Read AFTER the release:
+  # a released slot is detached (Remove-LeaseRecord), so it no longer holds the topic.
   $reapOcc = @()
   foreach ($wp in @($cwdN, $script:LandSrcSlot) | Where-Object { $_ } | Select-Object -Unique) {
     $wb = "$(& git -C $wp rev-parse --abbrev-ref HEAD 2>$null)".Trim()
     if ($wb -and $wb -ne 'HEAD') { $reapOcc += $wb }
   }
-  $tkSet = @{ landBranch = $Branch; landOnto = $Onto; landGate = "$Gate"; claims = $tc; leaseCreated = $(if ($srcLease) { "$(P $srcLease 'created' '')" } else { '' }) }
-  if ($Ref) { $tkSet.landRef = "$Ref" }
-  try { Update-Ticket $t $tkSet } catch {}
-  Write-Journal @{ event = 'queued'; resource = $res; ticket = $t.id; purpose = $why; repo = $repo.Name }
   $landQueuedAt = Now
   $lease = $null; $hb = $null; $hbTicket = $null; $hbStop = $null; $hbTicketStop = $null; $set = @(); $peersDone = $false; $mergeLock = $null
   $bdir = Join-Path (Join-Path $Root 'batches') $repo.Name
