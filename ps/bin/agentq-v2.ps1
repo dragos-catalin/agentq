@@ -4928,6 +4928,55 @@ function Get-LandToolchainPaths([string]$repoName, [string]$dir, [string]$onto, 
   }
   @($hits | Select-Object -Unique)
 }
+# B5' (2026-12-25, coordinator ba444d3f): B5's up-front refusal (below, in Invoke-Land) assumed a restricted process
+# can never push a toolchain topic. codai's pre-push hook accepts that push since 67b9d97d when the gate verdict is
+# recorded for the EXACT pushed tree (scripts/ci/cloud-gate-verdict.mjs: a cloud gate:land PASS whose own evidence
+# attests that tree), and B5 as shipped refused five such lands in 3 minutes (11:10-11:13Z). Config
+# `landPushVerdictCheck` { repo: "<command with {tree}>" } names the repo's check: run in the land slot, exit 0 only
+# when the hook will accept a push of tree {tree} from a process that cannot run the local toolchain. A repo that
+# declares no check keeps the up-front refusal.
+function Get-LandPushVerdictCheck([string]$repoName) {
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landPushVerdictCheck')) { $c['landPushVerdictCheck'] } else { $null }
+  if ($m -is [Collections.IDictionary] -and $m.Contains($repoName) -and "$($m[$repoName])".Trim()) { return "$($m[$repoName])".Trim() }
+  ''
+}
+# Runs the repo's verdict check for $tree in $dir: @{ ok; why }. Fails closed - no check, a malformed tree, a timeout or
+# an error are "not proven". Only a pass is remembered (a tree with no verdict yet may get one when the gate runs).
+function Test-LandPushVerdict([string]$repoName, [string]$dir, [string]$tree) {
+  $cmd = Get-LandPushVerdictCheck $repoName
+  if (-not $cmd) { return @{ ok = $false; why = "no landPushVerdictCheck declared for $repoName" } }
+  if ($tree -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { return @{ ok = $false; why = "not a tree id: '$tree'" } }
+  if (-not (Get-Variable -Name LandPushVerdictOk -Scope Script -ErrorAction SilentlyContinue)) { $script:LandPushVerdictOk = @{} }
+  if ($script:LandPushVerdictOk.ContainsKey($tree)) { return $script:LandPushVerdictOk[$tree] }
+  $line = $cmd.Replace('{tree}', $tree)
+  $psi = [Diagnostics.ProcessStartInfo]::new()
+  if ($IsWindows) { $psi.FileName = $env:ComSpec; $psi.Arguments = "/d /s /c `"$line`"" }
+  else { $psi.FileName = '/bin/sh'; $psi.ArgumentList.Add('-c'); $psi.ArgumentList.Add($line) }
+  $psi.WorkingDirectory = $dir; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+  try {
+    $p = [Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit(120000)) { try { $p.Kill($true) } catch {}; return @{ ok = $false; why = "the verdict check did not answer within 120 s: $line" } }
+    $p.WaitForExit()
+    $said = @("$($so.Result)`n$($se.Result)" -split "`r?`n" | Where-Object { "$_".Trim() } | Select-Object -First 3) -join ' | '
+    $r = @{ ok = ($p.ExitCode -eq 0); why = $(if ($said) { $said } else { "exit $($p.ExitCode)" }) }
+  } catch { return @{ ok = $false; why = "the verdict check could not run ($($_.Exception.Message))" } }
+  if ($r.ok) { $script:LandPushVerdictOk[$tree] = $r }
+  $r
+}
+# Does the push from the land slot $wt need the repo's exact-tree verdict? Only when the repo declares a check, THIS
+# process cannot run the hook's toolchain, and the pushed range touches the toolchain paths. $null = not applicable
+# (the push goes as before, and an environment failure is still classified exit 12 after it).
+function Get-LandPushVerdictNeed([string]$repoName, [string]$wt, [string]$main, [string]$onto) {
+  if (-not (Get-LandPushVerdictCheck $repoName)) { return $null }
+  $restricted = Test-LandToolchainRestricted @($wt, $main)
+  if (-not $restricted) { return $null }
+  $hits = @(Get-LandToolchainPaths $repoName $wt $onto 'HEAD')
+  if (-not $hits.Count) { return $null }
+  @{ restricted = $restricted; paths = $hits }
+}
 function Invoke-LandSet([object[]]$set) {
   $o = @{ results = @{}; failExit = 0; failSet = @(); dropped = @(); sha = '' }
   $script:LandSetOut = $o
@@ -5059,6 +5108,20 @@ function Invoke-LandSet([object[]]$set) {
       # an earlier land attempt): do not hold the land ticket for a second run of the same check.
       $gateTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
       $green = Test-GreenTree $repo.Name $gateTree $Gate
+      # B5': a restricted push of a toolchain tree goes only on the verdict recorded for that exact tree. A ledger
+      # hit alone (e.g. a gate an unrestricted process passed, or a reused verdict) leaves none, so gate it again:
+      # a passing gate records one. Skipping here would only move the failure to the push, inside the land lock.
+      if ($green) {
+        $needG = Get-LandPushVerdictNeed $repo.Name $wt $main $Onto
+        if ($needG) {
+          $pvG = Test-LandPushVerdict $repo.Name $wt $gateTree
+          if (-not $pvG.ok) {
+            Write-Journal @{ event = 'land-gate-green-no-verdict'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']), but this process cannot run the repo's hook toolchain ($($needG.restricted)) and its push needs the verdict recorded for this exact tree ($($pvG.why)) - running the gate"; repo = $repo.Name }
+            Write-Output "land: tree $(Short $gateTree 12) already passed '$Gate', but its push from this process needs the gate's verdict recorded for this exact tree ($($pvG.why)) - running the gate instead of skipping it"
+            $green = $null
+          }
+        }
+      }
       if ($green) {
         Write-Journal @{ event = 'land-gate-skipped-green'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']) ($($green['where']))"; repo = $repo.Name }
         Write-Output "land: gate skipped for $names - tree $(Short $gateTree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
@@ -5173,6 +5236,22 @@ function Invoke-LandSet([object[]]$set) {
     $pushed = $false; $noVerify = $false; $isRace = $false
     # B4 ext (c): the push is the irreversible step - a land whose ticket was broken while it gated stops here.
     Assert-LandTicketHeld $script:LandTicket 'the push'
+    # B5': a push whose hook needs a toolchain THIS process cannot run goes only on the gate verdict recorded for the
+    # exact tree it pushes (the repo's landPushVerdictCheck); without one it is not attempted - the hook would refuse
+    # it after its whole run - and the land ends exit 12: nothing pushed, nothing quarantined, absorbed topics back to
+    # the queue unblamed (Invoke-LandBisect). The verdict it relied on is journaled with the tree.
+    $needP = Get-LandPushVerdictNeed $repo.Name $wt $main $Onto
+    if ($needP) {
+      $pushTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
+      $pv = Test-LandPushVerdict $repo.Name $wt $pushTree
+      if (-not $pv.ok) {
+        Write-Journal @{ event = 'land-push-env-refused'; resource = $res; branch = $Onto; exit = 12; phase = 'push'; tree = $pushTree; paths = @($picked | ForEach-Object { $_.branch }); ticket = "$($script:LandTicketId)"; reason = "this process cannot run the repo's pre-push toolchain ($($needP.restricted)) and no gate verdict is recorded for the exact tree $(Short $pushTree 12): $($pv.why)"; repo = $repo.Name }
+        [Console]::Error.WriteLine("land: NOT pushed (exit 12) - this process cannot run $($repo.Name)'s pre-push toolchain ($($needP.restricted)), and its hook accepts such a push only on the gate verdict recorded for the exact pushed tree; there is none for $(Short $pushTree 12) ($($pv.why)). Nothing is quarantined or blamed; land again once the gate has recorded a verdict for this exact tree, or from a session whose process can run the toolchain. Never disable the host mitigation to get past it.")
+        $o.failExit = 12; return
+      }
+      Write-Journal @{ event = 'land-push-env-verdict'; resource = $res; branch = $Onto; tree = $pushTree; paths = @($picked | ForEach-Object { $_.branch }); hookPaths = @($needP.paths | Select-Object -First 5); ticket = "$($script:LandTicketId)"; reason = "this process cannot run the repo's pre-push toolchain ($($needP.restricted)); the push goes on the gate verdict recorded for this exact tree: $($pv.why)"; repo = $repo.Name }
+      Write-Output "land: tree $(Short $pushTree 12) touches the hook's toolchain, which this process cannot run - pushing on the gate verdict recorded for this exact tree ($($pv.why))"
+    }
     # B4c (2026-12-24): a push runs the repo's pre-push hook for minutes and journals nothing meanwhile, so it
     # DECLARES itself in flight (bounded by the push timeout), like a gate does: a live holder is never reaped
     # while its push runs (Test-HolderBusy).
@@ -5559,7 +5638,12 @@ function Invoke-Land {
     $callerEnv = Test-LandToolchainRestricted @($main, (Get-SlotPath $repo.Name 'land'), (Get-Location).Path)
     if ($callerEnv) {
       $ownTc = @(Get-LandToolchainPaths $repo.Name $main $Onto $preRef)
-      if ($ownTc.Count) {
+      if ($ownTc.Count -and (Get-LandPushVerdictCheck $repo.Name)) {
+        # B5': the repo's hook accepts this push on the gate verdict recorded for the exact pushed tree, so the land
+        # proceeds; the push itself is checked for that verdict (Invoke-LandSet) and goes only on it.
+        Write-Journal @{ event = 'land-push-env-deferred'; resource = $res; branch = $Branch; paths = @($ownTc | Select-Object -First 5); reason = "this process cannot run the repo's pre-push toolchain ($callerEnv) and $Branch touches it; the repo's hook accepts a push on the gate verdict recorded for the exact pushed tree (landPushVerdictCheck), so the land proceeds and its push is checked for one"; repo = $repo.Name }
+        Write-Output "land: this process cannot run $($repo.Name)'s pre-push toolchain ($callerEnv) and $Branch touches it - landing anyway: the push goes only on the gate verdict recorded for the exact pushed tree (landPushVerdictCheck)"
+      } elseif ($ownTc.Count) {
         Write-Journal @{ event = 'land-push-env-refused'; resource = $res; branch = $Branch; exit = 12; paths = @($ownTc | Select-Object -First 5); reason = "this process cannot run the repo's pre-push toolchain ($callerEnv) and $Branch touches it"; repo = $repo.Name }
         [Console]::Error.WriteLine("land: REFUSED (exit 12) - this process cannot run $($repo.Name)'s pre-push toolchain ($callerEnv), and $Branch touches $(@($ownTc | Select-Object -First 3) -join ', '), so its push would fail in the hook with an environment error after the whole queue wait. Nothing queued, nothing pushed, nothing quarantined. Land it from a session whose process can run the toolchain (another agent, or the coordinator); never disable the host mitigation to get past it.")
         $script:LandExit = 12; return
