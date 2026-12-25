@@ -6,6 +6,16 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **The `git-autosync` suite no longer writes into the live journal (2026-12-25).**
+  - git-autosync's agentq calls (the -Doctor stale-work `ask`, the move `note`, the -Report `note`) spawned the
+    installed agentq, which reads only AGENTQ_HOME. The suite isolates autosync's own coord root through
+    GIT_AUTOSYNC_COORD, so case 13b's ask reached the real `~/.codai/coord` journal under the caller's session on
+    every run: 10 asks to fixture repos `repo:o<hex>-a` in 20,000 journal lines, 2026-12-24/25.
+  - All three calls now go through one helper. It gives the child AGENTQ_HOME = autosync's coord root only when
+    GIT_AUTOSYNC_COORD chose that root; otherwise the environment is inherited unchanged, because an explicit
+    AGENTQ_HOME also renames agentq's journal mutex. Production behaviour is unchanged.
+  - Suite `git-autosync` 13c: the ask lands in the suite's own coord journal and never in the live one.
+
 - **Admission by load requires a real shortage, not only slow process starts (2026-12-25, ADR 0009 addendum,
   coordinator ba444d3f).**
   - At 23:45Z the start probe said SATURATED (median ~985 ms) on a 32-core box with its busiest process at 3.9 % CPU
