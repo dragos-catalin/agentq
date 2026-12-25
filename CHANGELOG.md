@@ -50,6 +50,18 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
       core). After run-build's own discovery allowance, the marker must never be on inside that window, and no
       WEDGED line may be written there. A CPU-blind mutant of run-build fails it ("the marker was still ON 7 s into
       the burn").
+    - h2 and h3 judge only what the child itself proves (release full runs #3 and #4, pooled, the box ~90 % CPU busy).
+      run-build runs its child BelowNormal, and a starved child is idle and silent by run-build's own rule.
+      - The burner writes `burn-start.json` first and appends its own CPU every ~250 ms. A marker or kill counts
+        against run-build only if the burner had at least 50 % of a core in the 3.5 s (marker) or 9.5 s (kill) before.
+      - h3's child prints `started` first and logs its own print times. A kill counts against run-build only if the
+        child printed inside run-build's own marker window, from 2 s before to 8 s after its last timestamped WEDGED
+        line.
+      - Any other attempt is not judged and is re-run, 3 attempts, then FAIL saying the precondition never held.
+      - No bound moves, and the CPU-blind and no-reset mutants still fail. The suite is serial-only.
+  - `agentq v3` case 1 checks its own precondition (the holder holds and both waiters are queued) and waits for each
+    run's event or exit, never a clock. Before, its waits were discarded, so a waiter that had not queued yet let the
+    release go ahead and the order verdict judged a race.
   - `agentq reclaim`: the "dead pid" fixtures recorded no `procStart`, so a pid Windows reused within seconds read
     as a live pid nobody could date, and the reclaim correctly refused to judge it ("unprovable"). They now record
     the dead process's real start time, as every lease does, and a reused pid reads as `recycled`.

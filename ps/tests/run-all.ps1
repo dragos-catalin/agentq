@@ -830,7 +830,11 @@ else {
 # went red on four of its timing checks (the cloud-placement 3 s window, the bound + startup check, and auto-bind plus
 # the wake metric off one 2 s job), while it was 93/93 green alone (224 s). It is not in the land gate list, so this
 # costs a full run ~4 serial minutes and a land nothing.
-$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land share lock', 'land holder reap', 'jobs')
+# `runbuild cloud aware` joined 2026-12-25: its h-section judges run-build's 3 s marker and 9 s hard window on real child
+# processes that run BelowNormal. Pooled, on a box reading ~90 % CPU busy, release full runs #3 and #4 went red there
+# (a burner and a resuming child were starved past those windows), while the section was green alone (98 s). Its
+# verdicts are now causal (the children's own CPU trace and print times); serial cuts the pool's own share of that load.
+$serialOnly = @('install', 'term interrupt', 'reap terminals', 'git-autosync', 'guard cloud', 'deploy guard', 'agentq v3', 'land precheck', 'lease spawns', 'land flakes', 'git net timeout', 'land share lock', 'land holder reap', 'jobs', 'runbuild cloud aware')
 $running = @()
 function Get-SuiteArgv($a) {
   # -Command text goes base64 (-EncodedCommand) so it needs no quoting on the cmd.exe line;
