@@ -38,6 +38,16 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     closure now captures its function (`${function:...}`).
   - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
 
+- **An explicit `-Where cloud` never runs the work on this machine; a strict refusal says why (2026-12-25,
+  coordinator ba444d3f, ADR 0022).** With the workspace marked down, b0b362b5's explicit `-Where cloud` ran LOCALLY
+  (11:34-11:36Z) and the cloud script's own `git commit -qm pre` landed in its slot; during the GCP billing outage
+  the 15-min down marker also bounced callers between a failed cloud attempt and a local run.
+  - `-Where cloud` (or `AGENTQ_WHERE=cloud` without `-Where`) never falls back, whatever cloudStrict says: a down
+    workspace fails at once with exit 4 (no tool call, no local run); a run the pool did not execute exits with its
+    4/64/65. The default placement and `-Where auto` keep the breaker's local fallback unless cloudStrict is on.
+  - Config `cloudStrictReason` is printed with every refusal; journal `cloud-failclosed` (`explicit`, `strict`, `exit`).
+  - Suite `agentq cloud` 9c/9d/9e and 12 (red on the previous engine, 8 checks).
+
 - **A cloud run's exit 0 counts only when its log proves it (F1 + F2, 2026-12-25, coordinator ba444d3f).** Run
   20261225-101415-437f97 (EB1, ws-codai-b2) published result.json exit 0 while the log the bucket kept stopped
   INSIDE the build-perf step; 25 of 1711 exit-0 runs in 7 days were cut the same way, and one such pass let a
