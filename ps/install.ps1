@@ -297,6 +297,8 @@ $map = [ordered]@{
   'tests\test-gate-cache.ps1' = 'bin\test-gate-cache.ps1'
   'tests\test-agentq-args-comma.ps1' = 'bin\test-agentq-args-comma.ps1'
   'tests\test-agentq-fairshare.ps1' = 'bin\test-agentq-fairshare.ps1'; 'tests\test-agentq-slotshare.ps1' = 'bin\test-agentq-slotshare.ps1'; 'tests\test-land-default-gate.ps1' = 'bin\test-land-default-gate.ps1'
+  # 2026-12-25: in-lock gates first on verify:<repo> (paired with the run-all.ps1 entry 'verify in-lock first').
+  'tests\test-verify-inlock-first.ps1' = 'bin\test-verify-inlock-first.ps1'
   # 2026-11-26 (owner-ticked wave 20): the gate input-selection MODULE (a suite resolves it as ..\bin\<x>,
   # so an installed suite without it cannot run), the timings reader, and the proof-based reclaim verb -
   # each with its suite. Paired with the run-all.ps1 entries in this same slice; 'install wiring' pins the
