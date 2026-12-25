@@ -217,3 +217,68 @@ queues taken before the install stay valid across it.
 
 Suites (each red on the engine before its fix): `lease session liveness`, `slot quarantine`, `land topic ref`,
 `land share lock`, `land holder reap`, `land batch faults`, plus the cases added to `agentq reclaim`.
+
+## Addendum 2026-12-25 (P1): liveness survives an app restart; a stable conversation never adopts a chat
+
+### Context
+
+~22:28Z the Copilot app restarted (`copilotapphost` start time). Every app session kept its conversation id but got a
+new agent-host process, so every app lease's owner pid died at once. The B1 session beat only moves when the session
+makes a working agentq call, and most sessions had not made one yet: `agentq since` listed almost every live slot as
+owner-gone/STALE and "BREAKABLE NOW", and the dead-owner takeover could reset any clean one. Reaping mid-work forced
+recover dances and had already hit codai/task-1.
+
+23:03:08Z the old engine's D7 chat hand-back gave WS6's live codai/task-3 (session 73c880b7) to `term-70088`, the
+owner's VS Code agent doing WS4 work. Three facts combined:
+- The VS Code guard hook writes its chat id (c3996c6b) to the machine-wide `chats/.last.json`.
+- Every agentq call adopts that hint as "my chat" while it is under 30 s old (`Get-CurrentChatId`), so app sessions'
+  leases were recorded with the VS Code chat, and that chat's binding made WS6's lease look like the VS Code agent's
+  own slot.
+- D7's only safeguard, "the recorded owner pid is gone", proves nothing after a restart: every app lease had one.
+
+### Decision
+
+7. **The app's own session record is a session clock.** For a stable (GUID) session id, agentq reads
+   `<root>\<session id>\events.jsonl`, which the app appends on every turn and tool call whether or not the agent called
+   agentq. The roots are every `CopilotCodingHome\*\session-state` and `~\.copilot\session-state`, or the `;` list in
+   `AGENTQ_SESSION_STATE_ROOTS` (the suites point it at a fixture). The newer of the B1 beat and that file's mtime is
+   the session clock, judged against the lease's own idle threshold exactly like the beat (read once per session per
+   process, cached 30 s). `status` labels such a lease `session` instead of owner-gone, and `who`/`status -Json` say
+   which signal kept it (`sessionVia`: `beat`, `events` or `restart grace`).
+8. **Restart grace.** For `leaseRestartGraceMin` (30) after the newest start of an `appHostProcessNames` process
+   (`copilotapphost`), a lease is kept whatever its clocks say if all three hold: its owner pid is dead, it was created
+   before that start, and the app still has its session-state directory. Past the grace its own clocks decide again. A
+   key the app cannot know (`term-<pid>`, `nostable-*`, any non-GUID id) gets no grace.
+9. **A stable conversation is its own chat.**
+   - (i) `Get-CurrentChatId` returns nothing for a GUID session, so it never adopts a hint written by another
+     conversation's hook. An explicit `AGENTQ_CHAT_ID` still wins.
+   - (ii) A lease recorded under a GUID session is never "chat-mine" for another caller (`Test-LeaseChatMine`), so no
+     chat hand-back can move it. Only its own session id takes it back (`Test-LeaseMine`).
+   - Window and process keys keep the hint exactly as before: a reloaded VS Code window still gets its slot back.
+
+Rejected:
+- Rewriting live leases' owner pids after a restart. That means another process editing live records, and the session
+  record gives the same protection read-only.
+- Disabling fair share as the interim knob (`AGENTQ_NO_FAIRSHARE`). It is a per-process environment variable, so it
+  cannot protect other sessions' leases, and it would also switch off the slot and land share it exists for. Not
+  applied (coordinator agreed).
+
+### Consequences
+
+- Nothing new is written: the session-state files are only read, and no lease, ticket or journal format changes.
+- An app session deleted from the app loses its directory, and with it the grace and the events clock. Its lease then
+  ages out like any other.
+- A session that is alive but silent past its lease's own threshold (no turn, no tool call) is still not kept. That
+  is the same rule as the beat.
+
+### Tests
+
+Suite `restart liveness` (`ps/tests/test-lease-restart-liveness.ps1`, 16 checks; 10 FAILED on the engine before the
+change):
+- L1-L4 pin the events clock, its control, the restart grace and the no-grace case for an unknown session.
+- H1 reproduces the 23:03:08Z hand-back: an app session's lease bound to chat C with a dead owner pid, and a
+  `term-<pid>` caller whose chat is C. The caller now gets another slot.
+- H2 is the control: a `term-<pid>` lease bound to C is still handed back to C.
+- H3 pins that an app session never adopts the machine-wide hint.
+
+Config: `leaseRestartGraceMin` (30; 0 disables the grace) and `appHostProcessNames` (`["copilotapphost"]`).

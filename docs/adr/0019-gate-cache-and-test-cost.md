@@ -75,43 +75,54 @@ Together the barriers are 15-18 min that no amount of parallelism removes.
 
 ## Decision
 
-### D1 - the gate cache: a verdict is recorded under a fingerprint of the suite inputs
+### D1 - the gate cache: a verdict is recorded under a fingerprint of the content
 
-Implemented in `ps/bin/agentq-gate-cache.ps1`, read and written by `ps/devcloud/gate.ps1`, and also written by a full
-`run-all.ps1`.
+Implemented in `ps/bin/agentq-gate-cache.ps1`, read by `ps/devcloud/gate.ps1` and written only by a full
+`run-all.ps1`. The first version (fingerprint of declared roots, records written by the gate itself, narrowed passes
+included) was reviewed by coordinator ba444d3f on 2026-12-25 and shipped only under three conditions, which are
+now the design:
 
-- **Fingerprint.** A repo declares the roots its suites read: `gateCacheRoots.agentq` is `ps`, `tools` and
-  `.gitattributes`.
-  - The fingerprint is `git rev-parse HEAD:<root>` for each root, plus the pwsh and node versions.
-  - It is git's own content address, so it is identical in every checkout of the same content: a leased slot, the
-    rebased pre-gate tree, the land slot.
-  - It changes the moment one byte under a root changes. A move of main elsewhere (the tracker mirror) leaves it
-    as it is.
-  - A tree with any modified, staged or untracked (non-ignored) path under a root has NO fingerprint: its files on
-    disk are not the committed content. It neither reads nor writes a record.
+- **(a) The fingerprint is the WHOLE repo with explicit exclusions.**
+  - It covers every tracked blob at HEAD (`git ls-tree -r HEAD`: mode, object id, path), minus the paths matched
+    by the repo's exclusion globs `gateCacheExclude.<repo>`. For agentq the list is `.agentq/**` and nothing else:
+    the tracker mirror that commits every ~15 min and that no suite reads.
+  - The exclusion list itself and the pwsh and node versions are part of the key.
+  - It is the same in every checkout of the same content (a leased slot, the rebased pre-gate tree, the land
+    slot), and it changes the moment one byte changes anywhere else: ps/, tools/, docs, the README.
+  - A tree with any modified, staged or untracked (non-ignored) path outside the exclusions has NO fingerprint.
+    It neither reads nor writes a record. A rename is judged by both of its paths. Ignored paths are suite
+    output, not content (`.gitignore` is itself in the fingerprint).
+  - The globs are literal: `.agentq/**` never matches `agentq/x`. A pattern that is absolute or escapes the
+    repo is dropped, so the fingerprint covers MORE, never less.
+- **(b) Only a FULL green run records.**
+  - The writer is `run-all.ps1`, and only for every suite, or for the repo's whole gate list (`-RepoSuites`,
+    which is what `gate.ps1 -LocalOnly` runs when it cannot prove a narrowing).
+  - Nothing may be skipped (no `-Only` subset, no `-Skip`, no `AGENTQ_TEST_SKIP`, no missing suite file), and
+    the content must be unchanged from the first suite to the last. A red run exited before recording.
+  - `gate.ps1` never records, so a narrowed pass never enters the cache.
+- **(c) Every record and every hit is a journal line.**
+  - `gate-cache-record` (key, head, files, suites, source) and `gate-cache-hit` (key, head, the record's time,
+    head and sources) are written with agentq's own journal protocol: the same file and the same mutex as
+    `Write-Journal`.
+  - The line comes FIRST. A record that cannot be journaled is not written, and a hit that cannot be journaled
+    is not used: the gate runs.
+  - `gate.ps1 -DryRun` reports what the cache would do and journals nothing.
 - **Read.** `gate.ps1` checks the record first, before probing or waking any lane. The gate passes and runs nothing
   ("PASS from the gate cache - ...") when three things hold:
   - a record exists for this fingerprint;
   - it is younger than `gateCacheTtlHours` (24) and not stamped in the future;
   - it names every suite of the gate list.
-- **Write.**
-  - A green `gate.ps1` run records the gate list. A narrowed pass records the whole list too: the gate's own
-    verdict already counts a proven skip as passed, and the record only remembers that verdict for these exact
-    inputs.
-  - A FULL green `run-all.ps1` records every suite, so a land after a green full run is a lookup from its first
-    gate.
-  - Both writers re-check the fingerprint at the end: content edited mid-run records nothing.
-  - A red run records nothing.
 - **Trust.** A hit is the decision `install.ps1` already makes with `last-green.json` for the installed tree: the
   same content passed. Two limits bound it:
-  - The TTL bounds an input outside the roots (the installed axiom, a machine tool).
+  - The TTL bounds an input outside the repo (the installed axiom, a machine tool).
   - `AGENTQ_GATE_NO_CACHE=1` turns reading and writing off.
-- **Scope.** Only a repo with `gateCacheRoots` has a cache. `gate.ps1` is agentq's gate, so codai and every other
-  repo run exactly as before.
+- **Scope.** Only a repo with a `gateCacheExclude` entry has a cache. `gate.ps1` is agentq's gate, so codai and
+  every other repo run exactly as before. A codai cache under the same three rules is the next step (approved, after
+  this install).
 - **Activation.** The land runs the TOPIC's own `gate.ps1` (pre-gate and in-queue gate), so the cache works for
   the first topic that contains it, under the installed engine. No engine change is needed.
 
-Effect on the land above: one gate run instead of three; zero after a green full run.
+Effect on the land above: one gate run instead of three; zero after a green full run of the same content.
 
 ### D2 - full runs in parallel
 
@@ -136,16 +147,18 @@ Effect on the land above: one gate run instead of three; zero after a green full
 
 1. **A per-suite result cache for full runs and install.** Each suite is keyed by the content of its declared
    inputs (`agentq-suite-inputs.ps1`, plus the global set), so a change re-runs only the suites whose inputs moved.
-   It needs every suite declared; today the map covers the gate list.
+   It needs every suite declared; today the map covers the gate list. A first cut is PARKED on
+   `perf/agentq-suite-cache` (52c0f11f, not for landing): it lets a narrowed run reuse earlier verdicts, which
+   condition (b) forbids, so it comes back only as a proposal that keeps (b) honest.
 2. **Engine bounds settable in tests.** Fractional `landSlotWaitMin`, and the stall-probe throttle as config, so
    the barrier suites stop sleeping through real minutes. This is the 15-18 min floor.
-3. **`agentq-config.json` stops being an all-suites global.** Only a change to `gateSuites` or `gateCacheRoots`
+3. **`agentq-config.json` stops being an all-suites global.** Only a change to `gateSuites` or `gateCacheExclude`
    should widen to every suite; today adding any unrelated key does.
 4. **Cheaper agentq start-up.** Cache `Register-Agent`'s ancestry walk per shell (~140 ms per mutating call), and
    dot-source the rarely used modules lazily.
 5. **`AGENTQ_GATE_BASE_TREE`.** Either wire it, with a tree-to-HEAD diff (`Get-AqChangedPaths` uses
-   `base...head`, which needs commits), or delete it. Since D1 it only matters when main moved INSIDE the roots
-   between the pre-gate and the land.
+   `base...head`, which needs commits), or delete it. Since D1 it only matters when main moved OUTSIDE the
+   exclusions between the pre-gate and the land.
 
 ## Consequences
 
@@ -155,46 +168,74 @@ Effect on the land above: one gate run instead of three; zero after a green full
   - a retry of a land that failed outside the gate (a push race, a hook).
 - **The first gate of a topic is unchanged in kind**: narrowed by the selection, full when a harness file moved.
   D2 makes it faster, and D3 is the plan to make it short.
-- **A stale verdict is possible** only when something outside the roots changes the result within the TTL. The
+- **A stale verdict is possible** only when something outside the repo changes the result within the TTL. The
   same exposure already exists for `install.ps1`'s last-green skip. `AGENTQ_GATE_NO_CACHE=1` re-judges.
+- **Auditable.** Every record and every hit is on the journal (`gate-cache-record`, `gate-cache-hit`), so "which
+  verdict let this land pass" is one journal query.
 - **Hot-swap.** Nothing installed changes behaviour until a checkout carrying D1 runs its own gate:
   - no state format changes;
   - the records are new files under `~/.codai/coord/gate-green/<repo>/`;
   - deleting that directory is always safe, and the next gate simply runs.
-- **Rollback.** Revert the commit, or set `AGENTQ_GATE_NO_CACHE=1`, or remove `gateCacheRoots.agentq`.
+- **Rollback.** Revert the commit, or set `AGENTQ_GATE_NO_CACHE=1`, or remove `gateCacheExclude.agentq`.
 
 ## Tests
 
-Suite `gate cache` (`ps/tests/test-gate-cache.ps1`, in `gateSuites.agentq`): 28 checks, ~40 s.
+Suite `gate cache` (`ps/tests/test-gate-cache.ps1`, in `gateSuites.agentq`): 43 checks, ~2 min.
 
-- **Fingerprint:**
+- **F, the fingerprint (a):**
   - equal across two clones of one commit;
-  - unchanged by a commit outside the roots;
-  - changed by one byte under a root;
-  - absent for a modified, staged or untracked path under a root;
-  - not disturbed by an ignored suite output or by dirt outside the roots.
-- **Records:**
+  - covers every tracked file outside the exclusions;
+  - unchanged by a commit inside them (the tracker mirror);
+  - changed by a commit ANYWHERE else (README, tools/);
+  - absent for a modified, staged or untracked path outside them, and for a staged rename judged by either path;
+  - not disturbed by an ignored suite output or by dirt inside the exclusions;
+  - `.agentq/**` is literal;
+  - the exclusion list is part of the key.
+- **R, the records (c):**
   - a subset hits, an unknown suite misses;
   - the TTL and a future stamp are honoured;
   - a merge keeps the union, dated by its oldest part;
-  - the kill switch works.
-- **The real `gate.ps1` over a stub `run-all`:**
-  - a miss runs and records;
-  - another clone with the same content runs nothing;
-  - so does a main that moved outside the roots;
-  - a change under a root runs again;
-  - a red run records nothing;
-  - a dirty tree neither reads nor writes;
-  - the kill switch runs;
-  - a repo without roots runs as before.
+  - the kill switch works;
+  - every record is journaled, and an unjournalable record is not written.
+- **W, the REAL `run-all.ps1` as the only recorder (b):**
+  - in a fixture repo named `agentq` with stub suites;
+  - a narrowed gate list, an `-Only` subset, a red suite and a dirty tree record nothing;
+  - the full gate list records exactly what ran, under the key the gate computes, and journals it.
+- **G, the real `gate.ps1` over a stub `run-all`:**
+  - the gate itself never records;
+  - another clone with the same content runs nothing, and the hit is journaled with the record it used;
+  - a main that moved only inside the exclusions is still a lookup;
+  - one that moved anywhere else runs again;
+  - a dirty tree and the kill switch run;
+  - `-DryRun` reports the hit without journaling or running;
+  - an unjournalable hit is not used;
+  - a repo without an exclusion entry runs as before.
 
-With the pre-change `gate.ps1`, G1-G5 fail and the rest of the section cannot run; the module did not exist.
+Red baseline on the pre-condition code (2026-12-25): 19 FAILED. F threw on the missing API; R4 had no journal line;
+W1/W4/W5 showed run-all never recorded the gate list; G1-G11 showed the old gate recording narrowed passes, journaling
+nothing and treating a README change as a lookup.
 
 ## Rollout (measured)
 
+0. First pooled full run, on the pre-condition branch (92e3ca8c, 2026-12-24 22:43-23:39Z, `-Parallel 8`):
+   3377 s for 155 suites, against 10121 s for the last serial green run. 152 green and 3 red, all three in one
+   10-minute window of heavy machine load (23:28-23:39Z):
+   - `jobs` flat-burn: its "CPU-burning" fixture `while($true){1+1}` printed on every turn and ran at the
+     console's pace, ~0.02 core with ~270 consoles on the box. wait-job rightly called that idle, and the case was
+     red alone too. Fixed causally: the fixture is now silent (`$null = 1+1`, measured 0.66-0.96 core).
+   - `build orphan lock` 3a: green alone (17 s).
+   - `runbuild cloud aware`: red alone too, a different case each run. Two causes, both fixed (CHANGELOG):
+     - run-build's tree discovery was an O(N^2) `.Parent` sweep, 3-26 s under churn, during which the watch could
+       not see output. It is now one kernel snapshot (~0.2 s), and output is re-read before every verdict.
+     - h1/h2 timed this box's 10-40 s process start/exit latency. They now judge run-build's own log and the
+       burner's own clock, and a CPU-blind mutant still fails h2.
+   - Under the same load, `jobs` and `agentq reclaim` went red in targeted pooled runs: `jobs` on second-scale
+     bounds (93/93 alone, now serial-only), and `agentq reclaim` on a fixture race (a reused "dead" pid with no
+     `procStart`, fixed).
 1. Full run of this branch on its committed tree (`run-all.ps1 -Parallel 8`): it writes last-green AND the gate
-   verdict. Measured: RUN_RESULT.
+   verdict. Measured: in the follow-up commit. An edit here after the run would void the record, because the
+   fingerprint covers the whole repo.
 2. `agentq land` of the branch, under the installed engine: the pre-gate, any second round and the in-queue gate
-   run the branch's own `gate.ps1`. Measured: LAND_RESULT.
+   run the branch's own `gate.ps1`. Measured: in the follow-up commit.
 3. `ps/install.ps1`: last-green MATCH, so the suites are not run again. Then `-Check`, `agentq doctor` and the
    live smoke.

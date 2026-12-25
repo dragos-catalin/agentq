@@ -28,12 +28,16 @@ land, cloud execution, bounded background jobs, SLO accounting. One clone, many 
 - A full pass writes `.copilot-tmp/last-green.json` ONLY if the hash of `ps/**` is identical at the start AND the
   end of the run. So FREEZE `ps/**` while one runs: a single edit invalidates the record and the whole run.
   That freeze is what makes the next install cost 2 s instead of 95 min.
-- **The gate cache (ADR 0019).** A full green pass on a clean tree also records a GATE VERDICT for its suite
-  inputs: git's content address of `gateCacheRoots.agentq` (`ps`, `tools`, `.gitattributes`) at HEAD.
+- **The gate cache (ADR 0019).** A FULL green pass on a clean tree also records a GATE VERDICT, keyed by the whole
+  repo at HEAD: every tracked file's blob id minus `gateCacheExclude.agentq` (only `.agentq/**`, the tracker mirror),
+  plus that exclusion list and the pwsh/node versions. A dirty or untracked file outside the exclusions means no
+  record and no lookup.
   - The land's pre-gate, its second round when main moved, and its in-queue gate then pass from that record in
     seconds ("PASS from the gate cache").
-  - So: commit, full run, land. A green gate records too, so a land never pays the same verdict twice.
-  - `AGENTQ_GATE_NO_CACHE=1` forces a real gate run.
+  - So: commit, full run, land. Only `run-all.ps1` records, and only for every suite or the repo's whole gate list
+    (`-RepoSuites`): `-Only`, `-Skip` and `AGENTQ_TEST_SKIP` never record. `gate.ps1` only reads.
+  - Every record and every hit is a journal line (`gate-cache-record`, `gate-cache-hit`), written before it takes
+    effect. `AGENTQ_GATE_NO_CACHE=1` forces a real gate run.
 - `-LastGreen` prints the recorded run, both hashes and MATCH/MISMATCH - check it before trusting an install.
 - Never relax an assertion to make a suite pass. Two suites were red on 2026-11-21 only because they asserted
   wall-clock seconds on a machine running 20+ peer agents (40.4 s and 9.5 s of pwsh startup): the fix was to make

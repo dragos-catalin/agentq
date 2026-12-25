@@ -6,20 +6,56 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
-- **A land pays one gate verdict per content, not three (2026-12-24, ADR 0019).** The B1-B6 land ran its gate
+- **A land pays one gate verdict per content, not three (2026-12-24/25, ADR 0019).** The B1-B6 land ran its gate
   three times for one verdict: the pre-gate (52 min), a second round because origin/main had moved (42 min), then
   the in-queue gate (50 min). main had moved only in `.agentq/state.json`, the tracker mirror that commits every
   ~15 min and that no suite reads. The land engine's in-queue narrowing (`AGENTQ_GATE_BASE_TREE`, 2026-12-16) was
   never read by anything.
-  - The gate now records its verdict under a fingerprint of the files its suites read: git's content address of
-    `gateCacheRoots.agentq` (`ps`, `tools`, `.gitattributes`) at HEAD, plus the pwsh and node versions. A later
-    gate of the same content passes from the record without running a suite.
-  - A full green `run-all.ps1` records too, so a land after a green full run is a lookup from its first gate.
-  - A dirty tree has no fingerprint and neither reads nor writes. A record lives `gateCacheTtlHours` (24).
-    `AGENTQ_GATE_NO_CACHE=1` forces a run.
-  - Only agentq's own gate (`ps/devcloud/gate.ps1`) uses it; every other repo's gate is unchanged. It takes
-    effect with the first topic that carries it, because a land runs the topic's own gate.
-  - Suite `gate cache`: 28 checks. With the pre-change gate, G1-G5 fail.
+  - Only a FULL green `run-all.ps1` records a verdict. "Full" means every suite, or the repo's whole gate list with
+    `-RepoSuites`; `-Only`, `-Skip` and `AGENTQ_TEST_SKIP` narrow a run, and the tree must be unchanged from start to
+    end. A narrowed run says so and records nothing. `gate.ps1` only reads.
+  - The record is keyed by a fingerprint of the WHOLE repo at HEAD: every tracked file's blob id (`ls-tree -r
+    --full-tree`), minus the explicit exclusions in `gateCacheExclude.<repo>`, plus the exclusion list itself and
+    the pwsh and node versions. For agentq the only exclusion is `.agentq/**`, the tracker mirror. A dirty or
+    untracked file anywhere else means no fingerprint, so nothing is read or written.
+  - A later gate of the same content (`ps/devcloud/gate.ps1`, pre-gate or in-queue) passes from the record
+    without running a suite.
+  - Every record and every hit is a journal line (`gate-cache-record`, `gate-cache-hit`: fingerprint, HEAD,
+    source), written BEFORE it takes effect. A record the journal cannot take is not written, and a hit that
+    cannot be journaled is not used.
+  - `gate.ps1 -DryRun` reports that the cache WOULD pass, without journaling. A record lives `gateCacheTtlHours`
+    (24). `AGENTQ_GATE_NO_CACHE=1` forces a run. Removing `gateCacheExclude.agentq` turns the cache off.
+  - Only agentq's own gate uses it; every other repo's gate is unchanged. It takes effect with the first topic that
+    carries it, because a land runs the topic's own gate.
+  - Suite `gate cache`: 43 checks, including the real `run-all.ps1` against a fixture repo. 19 fail on the
+    previous design, which keyed on `ps`/`tools` only and let the gate record its own narrowed verdict.
+
+- **run-build's watch sees output it was blind to, and finds the process tree in one snapshot (2026-12-25).** The
+  wedge watch found a build's process tree with a `.Parent` sweep over every process, and `Process.Parent` looks the
+  parent up by enumerating every process again. That is O(N^2): on this 1,100-process box one discovery took 0.26 s at
+  best and 3-26 s under churn, and the watch could not read output meanwhile. A WEDGED marker was written after the
+  child had printed again, and the hard kill could act on a tree whose output had resumed. `runbuild cloud aware` was
+  red even alone, with a different case each run.
+  - Discovery now takes ONE kernel snapshot (`CreateToolhelp32Snapshot`, declared through Reflection.Emit, so no
+    compiler runs at build start): ~0.2 s. A child must have started after its parent, the rule `.Parent` applies to
+    recycled pids. Any failure falls back to the sweep for the rest of the run, and says so once in the build log.
+    The log's `tree discovery took` line names the method.
+  - The output is re-read after every blind probe and before the WEDGED and WEDGED-HARD verdicts. Output that arrived
+    meanwhile clears the marker instead of feeding a kill.
+  - `runbuild cloud aware` h1 and h2 now judge what run-build DID, not the harness's wall clock (AGENTS.md: causal,
+    never a wider bound). On this box a hidden cmd -> pwsh start or exit intermittently takes 10-40 s, and both were
+    red alone with the right behaviour.
+    - h1 reads the hard verdict and run-build's own `=== exit 124` from its log; the wall clock only guards a hang.
+    - h2 keeps its 3 s `-WedgeMin`. The burner records its own burn window and CPU (it must burn at least 25 % of a
+      core). After run-build's own discovery allowance, the marker must never be on inside that window, and no
+      WEDGED line may be written there. A CPU-blind mutant of run-build fails it ("the marker was still ON 7 s into
+      the burn").
+  - `agentq reclaim`: the "dead pid" fixtures recorded no `procStart`, so a pid Windows reused within seconds read
+    as a live pid nobody could date, and the reclaim correctly refused to judge it ("unprovable"). They now record
+    the dead process's real start time, as every lease does, and a reused pid reads as `recycled`.
+  - `jobs`: the flat-burn fixture burned no CPU. `while($true){1+1}` prints every result and was console-bound at
+    ~0.02 core; `$null = 1+1` burns 0.66-0.96 core. The suite is serial-only now: pooled, two runs failed four of
+    its second-scale timing checks, and it was 93/93 green alone.
 
 - **A pooled run no longer idles behind each serial-only suite (2026-12-24, ADR 0019 D2).** Under `-Parallel`,
   every serial-only suite drained the whole pool where it sat in the table: up to n-1 idle workers waiting for the
@@ -52,6 +88,22 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   `agentq-reclaim -Apply`, which follows `status -All -Json` now. `-ForceLive -Reason` stays the deliberate key. The
   holder is told before its record goes. `commit`, `publish` and `run` refuse a caller that does not hold
   the slot. `who`/`status -Json` show `holderAlive` and `sessionIdleMin`. Suite `lease session liveness`.
+
+- **A lease survives an app restart; an app session's slot never goes to a chat (2026-12-25, ADR 0017 addendum).**
+  ~22:28Z the Copilot app restarted. Every app session kept its id but got a new process, so every app lease's owner
+  pid died at once. `since` listed almost every live slot as owner-gone/STALE and "BREAKABLE NOW", and the dead-owner
+  takeover could take any clean one. 00:04Z 9c2f8fb3's plain `lease` took d2fe24a2's codai/task-10 that way while
+  d2fe24a2 was working. 23:03:08Z the D7 chat hand-back gave WS6's live codai/task-3 to the owner's VS Code agent,
+  because every agentq call adopted the VS Code hook's chat id from the machine-wide `chats/.last.json`.
+  - The app's own record of a conversation now counts as its session clock: `<session-state>\<id>\events.jsonl`,
+    which the app writes on every turn, judged like the B1 beat against the lease's own threshold. `status` labels
+    such a lease `session`, and `who`/`status -Json` add `sessionVia` (`beat`, `events`, `restart grace`).
+  - For `leaseRestartGraceMin` (30) after the app host (`appHostProcessNames`: `copilotapphost`) starts, a lease
+    created before that start whose session the app still has is kept whatever its clocks say.
+  - A stable (GUID) session never adopts a chat hint, and its lease is never handed to a chat. Window keys
+    (`term-<pid>`) keep the hand-back after a window reload, as before.
+  - Suite `restart liveness`, incl. the 23:03:08Z hand-back (H1) and the 00:04Z reclaim (L1e). 10 of its first 16
+    checks fail on the engine before the change.
 
 - **A slot holding someone's live work is quarantined, never handed out (2026-12-24, ADR 0017).** 07:15-07:17Z three
   leases died on codai/task-10 ("Your local changes ... translate.ts would be overwritten by checkout") while WS9

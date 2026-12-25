@@ -63,10 +63,11 @@ JSON OUTPUT (-Json / --json; `status --json` is the machine form of the == table
       agents   = the == AGENTS line: { limit, base, state (present|away|night|unknown|off), why,
                  inputIdleSec, sampleAgeSec, night, nightWindow, leased }
       leases   = the == SLOTS rows: { leaseId, repo, slot, role (the kind), state
-                 (ok|chat|owner-gone|STALE), idleMin, chatIdleMin, branch, session (holder
+                 (ok|session|chat|owner-gone|STALE), idleMin, chatIdleMin, branch, session (holder
                  terminal), purpose, path, pid, created, beat, alive, stale, why, holderAlive,
-                 sessionIdleMin } - `alive` is the owner PID only; `holderAlive`/`why` are agentq's
-                 own verdict on the holder (session beat, slot work; ADR 0017)
+                 sessionIdleMin, sessionVia } - `alive` is the owner PID only; `holderAlive`/`why` are
+                 agentq's own verdict on the holder (session beat, the app's session events, the app-restart
+                 grace, slot work; ADR 0017); `session` = owner pid gone but the holder session is alive
       slotQuarantine = the == SLOT QUARANTINE rows: { repo, slot, since, holderSession, leaseId,
                  purpose, cause, ref, dirty, path, unreadable } - slots never handed to a new lease
                  until their holder takes them back (ADR 0017)
