@@ -81,8 +81,13 @@ $tail = if (Test-Path $gi) { @(Get-Content $gi | Select-Object -Last 3) } else {
 if (-not $WhatIf -and (Compare-Object $tail $encUnignore)) { Add-Content $gi (@('# encrypted secrets are committed (sops+age)') + $encUnignore) }
 
 # 2) secrets: encrypt every ignored env/key file into secrets/<relpath>.enc
+# rg is resolved to a binary that RUNS in this process (2026-12-25, ADR 0024 section 3): the bare `rg` was the WinGet
+# link a restricted process cannot execute (os error 448), and both rg calls below are a SECRET scan - an rg that
+# cannot run throws here instead of reading as "no secret files".
+. (Join-Path $PSScriptRoot 'runnable-tool.ps1')
+$rg = Resolve-RunnableTool rg 'BurntSushi.ripgrep'
 $secretGlobs = @('.env*', '*.pem', '*.key', 'local.properties', '.dev.vars', '*credentials*.json', '*-token.json', '*service-account*.json', '*firebase-adminsdk*.json', 'client_secret*.json') | ForEach-Object { '-g', $_ }
-$secretFiles = @(& rg --files --hidden --no-ignore --no-messages @secretGlobs -g '!**/node_modules/**' -g '!**/.git/**' -g '!**/secrets/**' -g '!*.example' -g '!**/.copilot-tmp/**' $Path)
+$secretFiles = @(& $rg --files --hidden --no-ignore --no-messages @secretGlobs -g '!**/node_modules/**' -g '!**/.git/**' -g '!**/secrets/**' -g '!*.example' -g '!**/.copilot-tmp/**' $Path)
 if ($secretFiles) {
   Act "secrets: $($secretFiles.Count) encrypted"
   if (-not $WhatIf) {
@@ -102,7 +107,7 @@ if ($secretFiles) {
 }
 
 # 3) large files: never committed, recorded with hash
-$large = @(& rg --files --hidden --no-messages -g '!.git' $Path | ForEach-Object { Get-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue } | Where-Object { $_ -and $_.Length -gt $MaxMB * 1MB })
+$large = @(& $rg --files --hidden --no-messages -g '!.git' $Path | ForEach-Object { Get-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue } | Where-Object { $_ -and $_.Length -gt $MaxMB * 1MB })
 if ($large) {
   Act "large files excluded: $($large.Count)"
   if (-not $WhatIf) {

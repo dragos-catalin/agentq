@@ -86,6 +86,22 @@ What was missing on the agentq side is twofold:
   would execute outside the app's RedirectionGuard on the agents' behalf. In restricted lands nothing local reads
   node_modules: every such step is 448-blocked and covered by the exact-tree verdict.
 
+### 3. A tool agentq runs is resolved to a binary that RUNS here
+
+- **The defect.** git-publish.ps1 and git-wip-snapshot.ps1 called bare `rg` for their SECRET discovery (the env and
+  key files to encrypt before a publish or into a snapshot). On the fleet's host the first `rg` on PATH is the WinGet
+  `Links\rg.exe` symlink, which a restricted process cannot execute. PowerShell does not even report the 448: it says
+  "StandardOutputEncoding is only supported when standard output is redirected". Both tools died in every restricted
+  process (suite `devbox tools`: 24/31 in the P1 full run, green only with a working rg forced first on PATH).
+- **The rule.** `ps/bin/runnable-tool.ps1` `Resolve-RunnableTool <name> <WinGet package>`:
+  - a candidate counts only when RUNNING it (`--version`) exits 0, never by its name or its error text;
+  - candidates are every match on PATH in order, then the tool's WinGet PACKAGE exe - the file the link points to,
+    which is a plain file and runs;
+  - no candidate runs -> it THROWS ("installed, but no copy of it can run in this process"), and nothing installed
+    -> "not installed". A secret scan must never read "could not run" as "nothing found".
+- This is the agentq twin of codai's gitleaks resolver (codai 1a0ae0bccac4, scripts/hooks/resolve-gitleaks.mjs).
+  Nothing traverses the untrusted link; the mitigation stays in force.
+
 ## Alternatives considered
 
 - **Filter the deferral lines by timestamp.** Rejected: hook and agentq clocks are the same machine's, but a commit
@@ -136,3 +152,6 @@ What was missing on the agentq side is twofold:
   - 9: 448 + undeclared -> exit 10;
   - 10: a non-448 failure in a declared repo -> exit 10.
 - Red first: on the engine before this change, 10 of the F3 checks fail; cases 1-4 of the suite (CS-56) still pass.
+- `devbox tools` (ps/tests/test-devbox-tools.ps1): git-publish and git-wip-snapshot run in a restricted process whose
+  PATH has the 448-blocked WinGet link first. 24/31 before this change (all 7 failures at the rg call), 34/34 after
+  (the 31, plus 3 resolver checks: skip a copy that cannot run; nothing runs -> throws; not installed -> throws).

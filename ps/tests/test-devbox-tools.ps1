@@ -131,5 +131,25 @@ try {
   $o = & pwsh -NoProfile -File $Aq log -Repo $sr -Last 20 2>&1 | Out-String
   Check 'system: log reads the repo journal' ($o -match 'sys store run') $o
   Remove-Item Env:AGENTQ_SYSTEM_HOME
+  # ---- runnable-tool.ps1 (2026-12-25, ADR 0024 section 3): a candidate counts only when RUNNING it succeeds. On the
+  # fleet's host the first `rg` on PATH is the WinGet link a restricted process cannot execute (os error 448), and the
+  # publish/wip secret scans died on it. Fakes: an rg.cmd that cannot run (exit 1) ahead of one that runs.
+  . (Join-Path $Bin 'runnable-tool.ps1')
+  $rtA = Join-Path $tmp 'rt-blocked'; $rtB = Join-Path $tmp 'rt-ok'; $rtE = Join-Path $tmp 'rt-empty'
+  foreach ($x in $rtA, $rtB, $rtE) { New-Item -ItemType Directory -Force $x | Out-Null }
+  [IO.File]::WriteAllLines((Join-Path $rtA 'rgfake.cmd'), @('@echo off', 'exit /b 1'))
+  [IO.File]::WriteAllLines((Join-Path $rtB 'rgfake.cmd'), @('@echo off', 'echo rgfake 1.0', 'exit /b 0'))
+  $pathWas = $env:PATH
+  try {
+    $env:PATH = "$rtA;$rtB;$env:SystemRoot\System32"
+    $got = Resolve-RunnableTool 'rgfake'
+    Check 'runnable-tool: skips a copy that cannot run, takes the next one on PATH' ($got -eq (Join-Path $rtB 'rgfake.cmd')) "got=$got"
+    $env:PATH = "$rtA;$env:SystemRoot\System32"
+    $msg = try { Resolve-RunnableTool 'rgfake'; '' } catch { "$_" }
+    Check 'runnable-tool: installed but nothing runs -> THROWS (an environment block, never an empty result)' ($msg -match 'no copy of it can run in this process' -and $msg -match [regex]::Escape($rtA)) $msg
+    $env:PATH = "$rtE;$env:SystemRoot\System32"
+    $msg = try { Resolve-RunnableTool 'rgfake'; '' } catch { "$_" }
+    Check 'runnable-tool: not installed -> THROWS "not installed"' ($msg -match 'not installed') $msg
+  } finally { $env:PATH = $pathWas }
 } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }
