@@ -201,6 +201,8 @@ $map = [ordered]@{
   # 2026-11-30: the red-vs-infra classifier for a failed gate/cloud run. Paired with the run-all.ps1 and
   # gateSuites entries - 'install wiring' pins the maps against each other.
   'tests\test-land-failure-kind.ps1' = 'bin\test-land-failure-kind.ps1'
+  # 2026-12-25 (P1, ADR 0023): gate verdicts bound to the attested tree. Paired with the run-all.ps1 and gateSuites entries.
+  'tests\test-land-gate-attest.ps1' = 'bin\test-land-gate-attest.ps1'
   # 2026-11-24: reap the auto-generated `publish/*` source branch after a successful land. Paired with the
   # run-all.ps1 entry - 'install wiring' pins the two.
   'tests\test-land-reap-branch.ps1' = 'bin\test-land-reap-branch.ps1'
