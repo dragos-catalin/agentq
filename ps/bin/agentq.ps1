@@ -2485,6 +2485,10 @@ function Resolve-Placement($repo, [string]$res, [string]$cmdLine) {
   }
   $down = Get-CloudDown $ws
   $strict = Test-CloudStrict $cfg
+  # A down workspace whose work may not run here (an explicit -Where cloud, or cloudStrict) fails at once: no tool call,
+  # no local run, and no bounce between cloud and local while the record lasts (coordinator ba444d3f, 2026-12-25).
+  # Only a placement that WANTS cloud: `auto` may still choose local on its own merits below.
+  if ($down -and $want -eq 'cloud' -and ($strict -or $explicit)) { return @{ where = 'refused'; ws = $ws; why = "cloud:$ws down until $($down.until) ($($down.reason))" } }
   if ($down -and -not $strict) { return @{ where = 'local'; ws = $ws; why = "cloud:$ws down until $($down.until) ($($down.reason))" } }
   # The pool is LINUX; a Windows-only command can never run there and the runner answers 64 in ~10 s
   # having executed nothing (measured 2026-12-01: a `cargo tauri build` of the Windows NSIS bundle was
@@ -2545,6 +2549,25 @@ function Test-CloudStrict($cfg) {
   if ($env:AGENTQ_CLOUD_STRICT -eq '1') { return $true }
   if ($null -eq $cfg) { $cfg = Get-Config }
   [bool]($cfg.ContainsKey('cloudStrict') -and $cfg['cloudStrict'])
+}
+# The one line a strict refusal prints (config `cloudStrictReason`): during the 2026-12-25 GCP billing outage, "GCP
+# billing account closed - no cloud runs; do not run locally". '' when none is set.
+function Get-CloudStrictReason($cfg) {
+  if ($null -eq $cfg) { $cfg = Get-Config }
+  if ($cfg.ContainsKey('cloudStrictReason') -and "$($cfg['cloudStrictReason'])".Trim()) { return "$($cfg['cloudStrictReason'])".Trim() }
+  ''
+}
+# An EXPLICIT cloud placement (-Where cloud, or AGENTQ_WHERE=cloud when -Where is not given) never runs the work on this
+# machine, whatever cloudStrict says (coordinator ba444d3f, 2026-12-25): b0b362b5's explicit -Where cloud ran LOCALLY
+# while the workspace was marked down, and the cloud script's own `git commit -qm pre` landed in its slot. -Where auto
+# and the config default (cloudDefaultWhere) keep the local fallback unless cloudStrict is on.
+function Test-ExplicitCloud { ("$Where" -eq 'cloud') -or (-not $Where -and "$env:AGENTQ_WHERE".ToLowerInvariant() -eq 'cloud') }
+# A cloud run that may not fall back: say why on stderr (with the configured reason) and journal it, once.
+function Write-CloudFailClosed([string]$ws, [int]$rc, [bool]$explicit, [bool]$strict, [string]$what) {
+  $why = if ($explicit) { 'an explicit -Where cloud never runs locally' } else { 'cloudStrict is on' }
+  $reason = Get-CloudStrictReason $null
+  [Console]::Error.WriteLine("agentq: cloud:$ws $what (exit $rc) - NOT run locally: $why$(if ($reason) { ". $reason" })")
+  Write-Journal @{ event = 'cloud-failclosed'; resource = "cloud:$ws"; repo = $(if ($repo) { "$($repo.Name)" } else { '' }); ws = $ws; exit = $rc; explicit = $explicit; strict = $strict; reason = "$what$(if ($reason) { " - $reason" })"; purpose = $Purpose }
 }
 
 # cloud-down/<ws>.json is written by agentq-cloud when a run could not even be submitted (VM gone,
@@ -2611,11 +2634,18 @@ function Invoke-CloudRun($repo, [string[]]$cmdArgs, $placement) {
   # None is a verdict about the WORK, so run it here instead of failing the caller's hook/commit.
   # 64 is the same family the land already treats as INFRA (agentq-v2 `$infraCodes[64]`, and 65 beside it).
   # Only 64 is remembered (Set-CloudRefused): it is about the COMMAND; a 65 is about that one submission.
-  if ($rc -in 4, 64, 65 -and -not (Test-CloudStrict)) {
-    [Console]::Error.WriteLine("agentq: cloud:$($placement.ws) did not run the work (exit $rc), running locally")
+  if ($rc -in 4, 64, 65) {
+    $explicitCloud = Test-ExplicitCloud
+    $strictCloud = Test-CloudStrict $null
+    if (-not $strictCloud -and -not $explicitCloud) {
+      [Console]::Error.WriteLine("agentq: cloud:$($placement.ws) did not run the work (exit $rc), running locally")
+      if ($rc -eq 64) { Set-CloudRefused "$($placement.ws)" $repo ($cmdArgs -join ' ') $rc }
+      Write-Journal @{ event = 'placement'; resource = 'cloud-fallback'; repo = $(if ($repo) { $repo.Name } else { '' }); where = 'local'; ws = "$($placement.ws)"; reason = "cloud did not run the work (exit $rc), fell back to local"; purpose = $Purpose }
+      return
+    }
+    # 64 is about the COMMAND (the pool cannot execute it): remembered for the default placement either way.
     if ($rc -eq 64) { Set-CloudRefused "$($placement.ws)" $repo ($cmdArgs -join ' ') $rc }
-    Write-Journal @{ event = 'placement'; resource = 'cloud-fallback'; repo = $(if ($repo) { $repo.Name } else { '' }); where = 'local'; ws = "$($placement.ws)"; reason = "cloud did not run the work (exit $rc), fell back to local"; purpose = $Purpose }
-    return
+    Write-CloudFailClosed "$($placement.ws)" $rc $explicitCloud $strictCloud 'did not run the work'
   }
   exit $rc
 }
@@ -2640,6 +2670,7 @@ function Invoke-Run {
   $env:AGENTQ_PLACEMENT = "$($pl.where)"
   if ($Where -or $env:AGENTQ_WHERE) { Write-Journal @{ event = 'placement'; resource = $resList[0]; repo = $(if ($repo) { $repo.Name } else { '' }); where = $pl.where; ws = "$($pl.ws)"; reason = $pl.why; purpose = $Purpose; cmd = $cmdLine } }
   if ($pl.where -eq 'cloud') { [Console]::Error.WriteLine("agentq: placement cloud:$($pl.ws) ($($pl.why))"); Invoke-CloudRun $repo $cmdArgs $pl }
+  if ($pl.where -eq 'refused') { Write-CloudFailClosed "$($pl.ws)" 4 (Test-ExplicitCloud) (Test-CloudStrict $null) "is down ($($pl.why)), nothing submitted"; exit 4 }
   $tickets = @()
   $started = Now
   try {
