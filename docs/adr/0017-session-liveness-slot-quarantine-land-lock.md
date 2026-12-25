@@ -447,3 +447,97 @@ Suite `slot quarantine`:
 - On the previous engine 6 checks fail (Q12a, Q12c, Q14a-d): the named lease fails inside setup, and the unnamed leases
   are handed the broken trees and fail - the second one on the standalone clone the release never quarantined. With the
   lift guard removed (mutant) Q14c fails: the clean clone is lifted.
+
+## Addendum 2026-12-25 (release-slot-at-land-queue): a queued land gives back a clean task slot whose topic is on origin
+
+### Context
+
+- A land queues for minutes to hours: behind the land lock, behind the verify queue, behind a wave the coordinator
+  orders. Its source slot stayed leased through the whole wait, though the land no longer needs it once the ticket is
+  queued: the pre-gate ran before the ticket (post-install #1), and the in-lock gate and the merge run in the `land`
+  slot.
+- So every queued land held one task slot idle. A lease asked for meanwhile waited for a slot nobody was using.
+- The coordinator approved the release (ba444d3f, 2026-12-25) under four conditions:
+  - HEAD == origin/<topic> after a one-ref fetch;
+  - a clean tree, untracked files included;
+  - task leases only, never pinned or scratch;
+  - off by default, ON for codai at install.
+- Two additions from the coordinator: the install fleet note and the release message must call out stacking
+  (`-KeepSlot`), and the releases and any B1 refusals that follow them must be countable.
+
+### Decision
+
+- **Config `landReleaseSlot`**: `true` for every repo, or a per-repo map. Only a JSON boolean `true` turns it on.
+  Absent, `false`, a string or a number is off (`Get-LandReleaseSlotOn` fails closed; `[bool]'false'` is `$true` in
+  PowerShell). The shipped config sets `{"codai": true}` with its `_why_`; every other repo stays off.
+- **When it is on, `agentq land` releases the caller's own source lease right after its ticket is queued** (the `queued`
+  journal line), and only when ALL of these hold:
+  - no `-KeepSlot`;
+  - a TASK lease (Test-LeaseMine) of this session. Pinned is refused by role. Scratch, pre-gate, land and release
+    leases are never a land's source lease, so they are never released;
+  - the slot is ON `refs/heads/<topic>`;
+  - a one-ref fetch (`+refs/heads/<topic>:refs/remotes/origin/<topic>`, 60 s cap) succeeds and HEAD == origin/<topic>,
+    so every commit is on origin;
+  - the tree is clean, untracked files included (Test-GitClean).
+- **The release is the unlease path.**
+  - Backup-Slot runs first. There is nothing to save on a clean tree; if it throws, the lease is kept.
+  - Then Remove-LeaseRecord: it detaches the slot, writes slot history and journals the unlease.
+  - A side file `<slot>.landreleased` {session, at, ticket, branch, sha, leaseId} goes beside the lease file.
+  - It is journalled `land-slot-released` {slot, branch, sha, ticket, leaseId}.
+  - With the config on, a failed condition is journalled `land-slot-kept` {slot, branch, ticket, why}. With it off,
+    nothing is written.
+- **The caller gets one line**: the release, the re-lease command (`agentq lease -Repo <repo> -Branch <topic>
+  -Purpose '<why>'`) and the hint "Stacking another branch on this one in the same slot? Pass -KeepSlot to agentq land."
+- **`-KeepSlot`** (new `land` switch) keeps the lease. It is for an agent that keeps building in the same slot after
+  `agentq land`, such as a stacked branch on top of the one it lands (EB2 and EB3 do this).
+- The post-land reap reads the working slots' branches AFTER the release. A released slot is detached, so it no longer
+  shields the topic, which is on origin and in the land.
+- If the land then fails (a conflict, a red gate), the conflict note names the release and the re-lease command instead
+  of the released slot's path.
+- **B1 counts the cost.** A slot-writing verb that the SAME session tries within 30 min in a slot its land released is
+  still refused (exit 3).
+  - The message names the release and the `-KeepSlot` hint.
+  - `slot-write-refused` carries `afterLandRelease=true` and `releasedMinAgo`.
+  - The coordinator counts `land-slot-released` per land window. If more than a handful of such refusals follow a
+    release within 30 min, the codai default is revisited.
+
+Rejected:
+- Releasing at land success instead of at queue time: the slot would idle through the whole wait, which is the cost
+  this removes.
+- Releasing without the origin check (trusting the pre-gate's tree): commits only in the slot would then live only in
+  a slot the next lease is handed. The coordinator's condition is that nothing can be lost.
+- On for every repo: the cost shows only where the land queue is long (codai). Elsewhere a stacking agent would pay for
+  it with nothing gained.
+
+### Consequences
+
+- A codai session that lands a published topic from a clean task slot gives the slot back at queue time. If it needs
+  the topic again, it re-leases any free slot with `-Branch <topic>`.
+- Contract change: with `landReleaseSlot` on, `agentq land` can end the caller's task lease. Agents that stack in the
+  same slot must pass `-KeepSlot`; the install fleet note says so.
+- No format change.
+  - Lease, ticket and quarantine records are unchanged.
+  - `.landreleased` is a new side file that older engines ignore.
+  - `land-slot-released` and `land-slot-kept` are new journal events.
+  - `slot-write-refused` gains two optional fields.
+- Hot swap: a land started by the previous engine never releases. The release happens at queue time, in the new engine
+  only.
+
+### Tests
+
+Suite `land release slot` (new, R1-R8; one shared clone `rs` with a bare origin, one session per case):
+- R1: every condition holds. The land lands, the lease is released, `land-slot-released` carries {slot, branch, sha,
+  ticket}, and the one-line message carries the re-lease command and the `-KeepSlot` hint.
+- R2: `-KeepSlot` lands and keeps the lease, journalled `land-slot-kept` (KeepSlot).
+- R3: HEAD one commit ahead of origin/<topic>. Kept, and the reason is journalled.
+- R4: an untracked file in the slot. Kept, and the reason is journalled.
+- R5: config off (the default). The land lands, the lease is kept, and no `land-slot-*` line is written.
+- R6: a commit that the same session then tries in the released slot is refused by B1 (exit 3). The refusal names the
+  release and `-KeepSlot`, and `slot-write-refused` carries `afterLandRelease`/`releasedMinAgo`.
+- R7: a pinned slot is kept even though every other condition holds, journalled "task leases only".
+- R8: a land started from a scratch slot never releases it.
+- Red first: the same suite against the previous engine (53b91b4413, which has no release and no `-KeepSlot`) fails
+  11 of its 22 checks: R1 3, R2 2 (`-KeepSlot` is an unknown argument there), R3 1, R4 1, R6 3 (the late commit
+  succeeds), R7 1. R5 and R8 pass on both engines by design, because they pin what must NOT change: config off, and a
+  scratch slot is never released.
+- Mutant (the role check removed, scratch admitted as a source lease): R7 and R8 fail (4 checks), R1-R6 pass.
