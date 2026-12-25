@@ -52,7 +52,9 @@ EXIT CODES
 param(
   [string]$Log, [string]$Done, [string]$Fail, [Alias('Pid')][int]$ProcId = 0, [string]$JobId,
   # A fan-out: one wait for a whole set. Default: return when the FIRST of them reaches a terminal
-  # state; -All: when every one has. No per-job stall/CPU probing in this mode (documented).
+  # state; -All: when every one has. No per-job stall/CPU probing in this mode (documented). A member
+  # whose runner process is gone is terminal, judged like the single-job path (its final registry state,
+  # else the EXIT line in its log, else DEAD).
   [string[]]$JobIds, [switch]$All,
   # Placement of the run: `cloud:<ws>` (the work is on a VM, so a silent LOCAL log is EXPECTED, not a
   # stall), `local`, or '' (unknown). For -JobId it defaults to the job record's own `placement`.
@@ -95,30 +97,61 @@ function Get-WaitEndedUtc {
 if ($JobIds -and @($JobIds).Count -gt 0) {
   $ids = @($JobIds | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
   if ($ids.Count -eq 0) { [Console]::Error.WriteLine('wait-job: -JobIds needs at least one id'); exit 2 }
-  $maxS = [math]::Min([math]::Max($MaxMin, 0), 30) * 60
+  # The same bound as the single-job path. Taking -MaxMin alone made a -MaxSec 40 fan-out wait 600.6 s
+  # (release full run #1, 2026-12-25).
+  $maxS = if ($MaxSec -gt 0) { [math]::Min($MaxSec, 1800) } else { [math]::Min([math]::Max($MaxMin, 0), 30) * 60 }
   $sw = [Diagnostics.Stopwatch]::StartNew()
   Say "waiting on $($ids.Count) jobs (max $([math]::Round($maxS / 60, 2)) min, until $(if ($All) { 'ALL' } else { 'the FIRST' })): $($ids -join ', ')"
-  $wakeFiles = @(foreach ($id in $ids) { $f = Get-JobFile $id; $j = Read-Job $id; if (-not $j) { [Console]::Error.WriteLine("wait-job: no job '$id' in $(Get-JobDir)"); exit 2 }; @{ id = $id; file = $f; log = "$($j['log'])" } })
+  $wakeFiles = @(foreach ($id in $ids) {
+      $f = Get-JobFile $id; $j = Read-Job $id
+      if (-not $j) { [Console]::Error.WriteLine("wait-job: no job '$id' in $(Get-JobDir)"); exit 2 }
+      # A handle on a live runner lets the wait wake the moment it exits, like the single-job path.
+      $p = $null; $pidN = 0; try { $pidN = [int]$j['pid'] } catch { }
+      if ($pidN -gt 0 -and (Test-JobPidAlive $pidN $j['pidStart'])) { try { $p = Get-Process -Id $pidN -ErrorAction Stop; $null = $p.Handle } catch { $p = $null } }
+      @{ id = $id; file = $f; log = "$($j['log'])"; proc = $p }
+    })
   function Get-MultiStamp {
     @(foreach ($w in $wakeFiles) {
         $s = ''
         try { $fi = [IO.FileInfo]::new($w.file); if ($fi.Exists) { $s = "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)" } else { $s = 'gone' } } catch { }
         if ($w.log) { $s += '/' + (Get-JobLogSize $w.log) }
+        if ($w.proc) { $s += '/' + $(try { "$($w.proc.HasExited)" } catch { '?' }) }
         $s
       }) -join '|'
   }
+  # A member's state, with its runner's liveness read the way the single-job path reads it: a member still
+  # 'running' whose runner pid is gone gets one 300 ms grace for the runner's last registry write, then the
+  # EXIT line in its log decides, else it is DEAD. Reading the registry alone kept a member whose runner
+  # had died 'running' until the bound. A pid of 0 (not recorded yet) is no evidence either way.
+  $runnerGone = @{}
+  function Get-FanMember([string]$id) {
+    $j = Read-Job $id
+    $st = "$($j['state'])"; $ex = $j['exitCode']
+    if ($st -notin 'done', 'failed', 'killed') {
+      $pidN = 0; try { $pidN = [int]$j['pid'] } catch { }
+      if ($pidN -gt 0 -and ($runnerGone.ContainsKey($id) -or -not (Test-JobPidAlive $pidN $j['pidStart']))) {
+        if (-not $runnerGone.ContainsKey($id)) {
+          $runnerGone[$id] = $true
+          Start-Sleep -Milliseconds 300
+          $j = Read-Job $id; $st = "$($j['state'])"; $ex = $j['exitCode']
+        }
+        if ($st -notin 'done', 'failed', 'killed') {
+          $le = Get-JobLogExit "$($j['log'])"
+          if ($null -ne $le) { $ex = $le; $st = $(if ($le -eq 0) { 'done' } else { 'failed' }) } else { $st = 'dead' }
+        }
+      }
+    }
+    [pscustomobject]@{ id = $id; label = "$($j['label'])"; state = $st; exit = $ex; endedAt = (ConvertTo-JobUtc $j['endedAt']) }
+  }
   while ($true) {
-    $rows = @(foreach ($id in $ids) {
-        $j = Read-Job $id
-        [pscustomobject]@{ id = $id; label = "$($j['label'])"; state = "$($j['state'])"; exit = $j['exitCode']; endedAt = (ConvertTo-JobUtc $j['endedAt']) }
-      })
-    $terminal = @($rows | Where-Object { $_.state -in 'done', 'failed', 'killed' })
+    $rows = @(foreach ($id in $ids) { Get-FanMember $id })
+    $terminal = @($rows | Where-Object { $_.state -in 'done', 'failed', 'killed', 'dead' })
     $ready = if ($All) { $terminal.Count -eq $rows.Count } else { $terminal.Count -gt 0 }
     if ($ready) {
       foreach ($r in $rows) { Say ("  {0} {1}{2} ({3})" -f $r.id, $r.state, $(if ($null -ne $r.exit) { "($($r.exit))" } else { '' }), $r.label) }
       # Only a TERMINAL non-clean member fails the fan-out. In the default (first-to-finish) mode the
       # still-running siblings are the EXPECTED state, not a fault (they print as `running` above).
-      $bad = @($rows | Where-Object { $_.state -in 'failed', 'killed' -or ($_.state -eq 'done' -and $null -ne $_.exit -and [int]$_.exit -ne 0) })
+      $bad = @($rows | Where-Object { $_.state -in 'failed', 'killed', 'dead' -or ($_.state -eq 'done' -and $null -ne $_.exit -and [int]$_.exit -ne 0) })
       Add-WakeRecord ($ids -join ',') $(if ($bad.Count) { 'multi-failed' } else { 'multi-done' }) $sw.Elapsed.TotalSeconds $maxS $null
       if ($bad.Count) { Say "FAILED: $($bad.Count) of $($rows.Count) job(s) not clean"; exit 1 }
       if ($All) { Say "DONE: all $($rows.Count) job(s) finished clean"; exit 0 }

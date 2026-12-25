@@ -38,6 +38,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     closure now captures its function (`${function:...}`).
   - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
 
+- **A `wait-job -JobIds` fan-out keeps its bound and sees a dead runner (2026-12-25).** Release full run #1
+  (9ab1f54b): the `jobs` case "fan-out -All waits for EVERY member" waited 600.6 s under `-MaxSec 40`.
+  - The fan-out took its bound from `-MaxMin` only. It now takes the same bound as a single wait: `-MaxSec` when
+    given, else `-MaxMin`, with the 30 min cap.
+  - It read nothing but each member's registry state, so a member whose runner had died stayed `running` until the
+    bound. A member whose runner pid is gone is now terminal, judged like the single-job path: its final registry
+    state after a 300 ms grace, else the `EXIT=` line in its log, else `dead` (not clean, the fan-out fails). A pid
+    not recorded yet (0) is no evidence either way. The wait also wakes the moment a member's runner exits.
+  - Suite `jobs`: three fan-out cases on planted registry rows, each wait under a hard cap. `-MaxSec 2` on a member
+    that never ends times out at 2 s; `-All` with a member whose runner is gone without an EXIT line fails (`dead`);
+    a runner gone after `EXIT=0` counts as done. The released tool fails all three (killed at the cap). The existing
+    `-All` case's `-MaxSec 40`, never applied before, becomes an explicit 120 s hang guard (two pwsh starts per
+    member, 10-40 s each on a loaded box). Its checks are unchanged.
+
 - **`agentq run` no longer dies after its command's work when its heartbeat is torn down (pwsh 7.6 #28299,
   2026-12-25).** The run heartbeat - every gate and build holds one - slept in a loop with an inner `Get-Process`
   sweep (the idle-yield watchdog), and its teardown was a raw `Stop-Job`. Stop-Job stops a ThreadJob on a new thread,

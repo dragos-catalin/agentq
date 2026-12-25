@@ -189,7 +189,9 @@ Check 'fan-out: lists every member state' ($r.out -match [regex]::Escape($j3.id)
 $j5 = (& pwsh -NoProfile -File $start -Label 'fan all a' -Command '"f"; Start-Sleep 2; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
 $j6 = (& pwsh -NoProfile -File $start -Label 'fan all b' -Command '"f"; Start-Sleep 6; "done"' -Cwd $abCwd -ExpectedMin 1 -Json) | ConvertFrom-Json
 $t0 = [Diagnostics.Stopwatch]::StartNew()
-$r = Run-Wait @('-JobIds', ("$($j5.id),$($j6.id)"), '-All', '-EveryS', '0.3', '-MaxSec', '40')
+# 120 s is a hang guard, not a timing claim: until 2026-12-25 the fan-out ignored -MaxSec (this case ran under the
+# 10 min -MaxMin), and each member is two pwsh starts plus its command, 10-40 s per start on a loaded box.
+$r = Run-Wait @('-JobIds', ("$($j5.id),$($j6.id)"), '-All', '-EveryS', '0.3', '-MaxSec', '120')
 $allSec = [math]::Round($t0.Elapsed.TotalSeconds, 1)
 Check 'fan-out -All waits for EVERY member (the 6 s one included)' ($r.code -eq 0 -and $allSec -ge 6 -and $r.out -match 'all 2 job') "code=$($r.code) ${allSec}s $($r.out)"
 $wakeFile = Join-Path $env:AGENTQ_HOME 'jobs\wake.jsonl'
@@ -201,6 +203,47 @@ Check 'wake metric: the fan-out jobs left records' (@($mine | Where-Object { "$(
 $late = @($mine | Where-Object { $null -ne $_.wokeAfterMs -and [int]$_.wokeAfterMs -gt 10000 })
 Check 'wake metric: no verdict landed more than 10 s after the job end' ($late.Count -eq 0) (($mine | ConvertTo-Json -Compress))
 & pwsh -NoProfile -File $jobs kill $j1.id, $j4.id, $jDecoy.id | Out-Null
+
+# --- fan-out: the bound and the members' runners (2026-12-25) -----------------------------------------
+# Release full run #1 (9ab1f54b): 'fan-out -All waits for EVERY member' waited 600.6 s under -MaxSec 40. The fan-out
+# path took its bound from -MaxMin only, and it read nothing but each member's registry state, so a member whose
+# runner had died stayed 'running' until the bound. Planted registry rows keep these cases free of process-start
+# races. Each wait runs under a hard cap: a wait that ignores its bound is killed there and fails the check instead
+# of hanging the suite.
+function Run-WaitCapped([string[]]$a, [int]$capSec) {
+  $o = Join-Path $tmp ('wc-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.out')
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $p = Start-Process pwsh -ArgumentList (@('-NoProfile', '-File', "`"$wait`"") + $a) -RedirectStandardOutput $o -RedirectStandardError "$o.err" -WindowStyle Hidden -PassThru
+  $done = $p.WaitForExit($capSec * 1000)
+  if (-not $done) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+  $text = (@(Get-Content -LiteralPath $o -ErrorAction SilentlyContinue) + @(Get-Content -LiteralPath "$o.err" -ErrorAction SilentlyContinue)) -join "`n"
+  @{ done = $done; code = $(if ($done) { $p.ExitCode } else { $null }); out = $text; sec = [int]$sw.Elapsed.TotalSeconds }
+}
+$fanDir = Join-Path $env:AGENTQ_HOME 'jobs'; New-Item -ItemType Directory -Force $fanDir | Out-Null
+$fanPlanted = [Collections.Generic.List[string]]::new()
+function Plant-FanJob([string]$id, [hashtable]$set) {
+  $log = Join-Path $tmp "$id.log"; Set-Content -LiteralPath $log -Value 'started'
+  $row = @{ id = $id; label = $id; command = 'x'; cwd = $tmp; pid = 0; pidStart = $null; log = $log; expectedMin = 1; startedAt = [DateTime]::UtcNow.AddMinutes(-1).ToString('o'); state = 'running'; ownerPid = $PID; host = 'h' }
+  foreach ($k in $set.Keys) { $row[$k] = $set[$k] }
+  $row | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $fanDir "$id.json")
+  $script:fanPlanted.Add($id)
+}
+# A member that never ends: its "runner" is this live test process.
+Plant-FanJob 'fan-live' @{ pid = $PID; pidStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks }
+$r = Run-WaitCapped @('-JobIds', 'fan-live', '-EveryS', '0.2', '-MaxSec', '2') 120
+$fanBound = if ($r.out -match 'max ([\d.]+) min') { [double]$Matches[1] } else { -1 }
+Check 'fan-out: -MaxSec bounds the wait like the single-job path (TIMEOUT exit 3 at 2 s, not -MaxMin''s 10 min)' ($r.done -and $r.code -eq 3 -and $fanBound -ge 0 -and $fanBound -le 0.05) "done=$($r.done) code=$($r.code) bound=${fanBound}min wall=$($r.sec)s :: $($r.out)"
+# -All with one member finished clean and one whose runner is gone without an EXIT line: the gone one is DEAD.
+Plant-FanJob 'fan-ok' @{ state = 'done'; exitCode = 0; endedAt = [DateTime]::UtcNow.ToString('o'); pid = 999999; pidStart = 1 }
+Plant-FanJob 'fan-dead' @{ pid = 999999; pidStart = 1 }
+$r = Run-WaitCapped @('-JobIds', 'fan-ok,fan-dead', '-All', '-EveryS', '0.2', '-MaxSec', '60') 120
+Check 'fan-out -All: a member whose runner is gone without an EXIT line ends the wait as FAILED (dead), not at the bound' ($r.done -and $r.code -eq 1 -and $r.out -match 'fan-dead dead') "done=$($r.done) code=$($r.code) wall=$($r.sec)s :: $($r.out)"
+# The same evidence as the single-job path: a runner gone after its log says EXIT=0 finished clean.
+Plant-FanJob 'fan-exit0' @{ pid = 999999; pidStart = 1 }
+Add-Content -LiteralPath (Join-Path $tmp 'fan-exit0.log') -Value 'EXIT=0'
+$r = Run-WaitCapped @('-JobIds', 'fan-exit0', '-EveryS', '0.2', '-MaxSec', '60') 120
+Check 'fan-out: a runner gone after its log says EXIT=0 counts as done' ($r.done -and $r.code -eq 0 -and $r.out -match 'fan-exit0 done') "done=$($r.done) code=$($r.code) wall=$($r.sec)s :: $($r.out)"
+foreach ($id in $fanPlanted) { Remove-Item -LiteralPath (Join-Path $fanDir "$id.json") -Force -ErrorAction SilentlyContinue }
 
 # --- EARLY WAKE: the verdict lands on the job's own end, not on the next tick -------------------------
 # Measured on the real MCP path 2026-12-16: a job that ended at 21:57:21.77Z got its verdict 14.2 s
