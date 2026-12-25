@@ -245,6 +245,9 @@ $suites = [ordered]@{
   # half pins the contract that makes case 5 meaningful either way. Paired with the install.ps1 map entry
   # in this same slice - 'install wiring' pins the two lists together.
   'resident deadline' = @('-File', (Join-Path $PSScriptRoot 'test-resident-deadline.ps1'))
+  # 2026-12-25: hookc's infrastructure errors (and a crashed guard) fail OPEN with a hook-infra-error journal
+  # line, while a deliberate deny (exit 2) still denies. Compiles hookc4.c with gcc; SKIPPED without it.
+  'hookc infra' = @('-File', (Join-Path $PSScriptRoot 'test-hookc-infra.ps1'))
   # 2026-12-20: the two serial-only suites below sit HERE, ahead of `land pregate`, on purpose. They used
   # to follow it (`lease spawns` after `slot budget`, `install` after `hook reachability`), and a barrier
   # drains the pool first - so the gate sat on `land pregate` (338 s) with 3 of 4 slots empty (measured:

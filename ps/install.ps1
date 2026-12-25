@@ -262,6 +262,10 @@ $map = [ordered]@{
   # so it can be trusted while another chat is running a gate. Paired with the run-all.ps1 entry in this
   # same slice; 'install wiring' pins the two lists together.
   'tests\test-resident-deadline.ps1' = 'bin\test-resident-deadline.ps1'
+  # 2026-12-25: hookc's infrastructure errors fail OPEN, a deliberate deny still denies (coordinator ba444d3f;
+  # the app runtime turns a hook ERROR into a deny). Compiles hooks\resident\hookc4.c with gcc when present.
+  # Paired with the run-all.ps1 entry in this same slice; 'install wiring' pins the two lists together.
+  'tests\test-hookc-infra.ps1' = 'bin\test-hookc-infra.ps1'
   # 2026-11-28 (hook reachability slice): every top-level ps/hooks/*.ps1 must be REACHED - named in the
   # dispatcher (hook-pre.ps1), the harness registration or this map. A hook added to ps/hooks/ and wired
   # nowhere (the reported nudge-parallel.ps1) shipped unreached for months because nothing checked.

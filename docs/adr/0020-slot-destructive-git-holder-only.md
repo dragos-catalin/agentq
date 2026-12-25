@@ -160,3 +160,24 @@ Out of scope, documented:
   - the owner ticket covers a refusal.
 - On the previous guard, 30 of these checks fail. Mutants: D2's refusal disabled lets every D2-only case through;
   B's approval disabled refuses the holder's own reset again.
+
+## Addendum (2026-12-25): hook infrastructure errors fail OPEN
+
+Decision (coordinator ba444d3f; the coordinator's recommendation to the owner for A18): the resident client
+`hookc` keeps only the guard's own answers, 0 (allow, or a JSON decision on stdout) and 2 (its deny).
+- Any other outcome becomes exit 0, a stderr warning and ONE journal line `hook-infra-error` (agentq's journal,
+  under agentq's journal mutex). The cases:
+  - the client's own infrastructure errors: guard missing, no temp path or file, USERPROFILE unset, out of memory;
+  - a classic guard that crashed (powershell `-File` exits 1);
+  - a script that crashed in the resident host, which now reports exit 1 instead of the deny code 2.
+- A reply without a decision never reaches stdout: the app runtime parses a hook's stdout as its JSON answer, and
+  stray text there would itself be an error.
+- Why: the Copilot app runtime denies the call on a preToolUse hook's ERROR exit (copilot 1.0.57, "preToolUse hook
+  errors now deny the tool call instead of silently allowing execution"). The resident's old crash code 2 is a
+  DENY there (1.0.70). Registered for app sessions, one broken install would stop every app session at once,
+  the coordinator included. The guard catches agent mistakes, not adversaries.
+- VS Code is unchanged: there every one of those exits was already a non-blocking error and the tool ran. App
+  sessions are unaffected until A18 registers the guard for them.
+- Tests: suite `hookc infra` builds hookc4.c with gcc and drives it with no server, classic guards (missing,
+  crashing, denying, allowing) and a real resident host running a crashing script. On the previous client, 12 of
+  16 checks fail; the deliberate deny and the allow pass before and after.

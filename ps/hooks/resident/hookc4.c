@@ -46,6 +46,91 @@ static HANDLE          g_stop = NULL;
 static HANDLE          g_main = NULL;
 static DWORD           g_budget = 6000;
 static volatile LONG   g_aborted = 0;
+static int             g_post = 0;
+
+/* INFRASTRUCTURE ERRORS FAIL OPEN (2026-12-25, coordinator ba444d3f). The Copilot app runtime (copilot
+   1.0.57+: "preToolUse hook errors now deny the tool call instead of silently allowing execution") turns a
+   hook's ERROR exit into a DENY. hookc used to return 3 on its own infrastructure errors, a crashed classic
+   guard came back as powershell's 1, and the resident answered a crashed script with 2 - the deny code. In
+   VS Code every one of those was a non-blocking error and the tool ran; registered for app sessions they
+   would deny every tool call of every session at once after one broken install. So: only the guard's own
+   answers pass - 0 (allow, or a JSON decision on stdout) and 2 (its deny). Anything else is exit 0, a
+   stderr warning and ONE journal line `hook-infra-error` (agentq's journal, its own mutex), so a broken
+   install shows up instead of silently disabling the guard. */
+static void json_escape(const char* s, char* dst, size_t cap) {
+    size_t o = 0;
+    for (; *s && o + 7 < cap; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { dst[o++] = '\\'; dst[o++] = (char)c; }
+        else if (c < 0x20) { int k = _snprintf(dst + o, cap - o, "\\u%04x", c); if (k > 0) o += (size_t)k; }
+        else dst[o++] = (char)c;
+    }
+    dst[o] = 0;
+}
+static void journal_infra(const char* why) {
+    wchar_t home[MAX_PATH], path[MAX_PATH + 32], mname[MAX_PATH + 64];
+    int custom = 0;
+    DWORD n = GetEnvironmentVariableW(L"AGENTQ_HOME", home, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) custom = 1;
+    else {
+        DWORD m = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+        if (m == 0 || m + 14 >= MAX_PATH) return;      /* nowhere to write: the stderr line is the record */
+        wcscat(home, L"\\.codai\\coord");
+    }
+    _snwprintf(path, MAX_PATH + 32, L"%ls\\journal.jsonl", home);
+    path[MAX_PATH + 31] = 0;
+    /* agentq's journal mutex: Global\agentq-journal, plus '-' + AGENTQ_HOME lowercased with every
+       character outside [a-z0-9] as '_' when AGENTQ_HOME is set (agentq.ps1 Write-Journal). */
+    wcscpy(mname, L"Global\\agentq-journal");
+    if (custom) {
+        size_t k = wcslen(mname);
+        mname[k++] = L'-';
+        for (const wchar_t* c = home; *c && k + 1 < MAX_PATH + 64; c++) {
+            wchar_t ch = *c;
+            if (ch >= L'A' && ch <= L'Z') ch = (wchar_t)(ch - L'A' + L'a');
+            mname[k++] = ((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9')) ? ch : L'_';
+        }
+        mname[k] = 0;
+    }
+    char esc[1024];
+    json_escape(why, esc, sizeof esc);
+    SYSTEMTIME st; GetSystemTime(&st);
+    char line[1400];
+    int len = _snprintf(line, sizeof line,
+        "{\"ts\":\"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ\",\"event\":\"hook-infra-error\",\"source\":\"hookc\",\"hook\":\"%s\",\"why\":\"%s\",\"pid\":%lu}\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        g_post ? "postToolUse" : "preToolUse", esc, (unsigned long)GetCurrentProcessId());
+    if (len <= 0 || (size_t)len >= sizeof line) return;
+    HANDLE mx = CreateMutexW(NULL, FALSE, mname);
+    DWORD w = mx ? WaitForSingleObject(mx, 2000) : WAIT_FAILED;
+    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) { DWORD put = 0; WriteFile(f, line, (DWORD)len, &put, NULL); CloseHandle(f); }
+    if (mx) { if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) ReleaseMutex(mx); CloseHandle(mx); }
+}
+static int infra_fail_open(const char* why) {
+    fprintf(stderr, "hookc: infrastructure error: %s - FAILING OPEN, this tool call is NOT guarded (journal: hook-infra-error)\n", why);
+    fflush(stderr);
+    journal_infra(why);
+    return 0;
+}
+static int infra_fail_open_w(const char* what, const wchar_t* p) {
+    char u8[MAX_PATH * 3 + 1];
+    if (WideCharToMultiByte(CP_UTF8, 0, p, -1, u8, (int)sizeof u8, NULL, NULL) <= 0) u8[0] = 0;
+    char why[MAX_PATH * 3 + 64];
+    _snprintf(why, sizeof why, "%s: %s", what, u8);
+    why[sizeof why - 1] = 0;
+    return infra_fail_open(why);
+}
+/* 0 and 2 are the guard's own answers; anything else is a host that did not decide. */
+static int decided(int rc) { return rc == 0 || rc == 2; }
+static int decision_or_fail_open(int rc) {
+    if (decided(rc)) return rc;
+    char why[128];
+    _snprintf(why, sizeof why, "the guard host exited %d without a decision (a crash or a broken install)", rc);
+    why[sizeof why - 1] = 0;
+    return infra_fail_open(why);
+}
 
 static int  fallback(const wchar_t* guard, const unsigned char* payload, size_t len, const char* why);
 static void note_err(const char* what, DWORD err) {
@@ -107,16 +192,17 @@ static BOOL write_all(HANDLE h, const void* src, DWORD total) {
 static int fallback(const wchar_t* guard, const unsigned char* payload, size_t len, const char* why) {
     note(why);
     /* A missing guard must be LOUD: "no decision" and "allow" look the same to the harness, so
-       failing silently here would quietly disable every guard. */
+       failing silently here would quietly disable every guard. Loud, journalled, and OPEN (see above). */
     if (GetFileAttributesW(guard) == INVALID_FILE_ATTRIBUTES) {
-        fwprintf(stderr, L"hookc: guard not found: %ls\n", guard); fflush(stderr); return 3;
+        fwprintf(stderr, L"hookc: guard not found: %ls\n", guard); fflush(stderr);
+        return infra_fail_open_w("guard not found", guard);
     }
     wchar_t tmpPath[MAX_PATH], tmpFile[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, tmpPath);
-    if (n == 0 || n > MAX_PATH) { fputs("hookc: no temp path\n", stderr); return 3; }
-    if (GetTempFileNameW(tmpPath, L"hkc", 0, tmpFile) == 0) { fputs("hookc: no temp file\n", stderr); return 3; }
+    if (n == 0 || n > MAX_PATH) return infra_fail_open("no temp path");
+    if (GetTempFileNameW(tmpPath, L"hkc", 0, tmpFile) == 0) return infra_fail_open("no temp file");
     HANDLE h = CreateFileW(tmpFile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
-    if (h == INVALID_HANDLE_VALUE) { fputs("hookc: temp file not writable\n", stderr); return 3; }
+    if (h == INVALID_HANDLE_VALUE) return infra_fail_open("temp file not writable");
     DWORD put = 0;
     WriteFile(h, payload, (DWORD)len, &put, NULL);
     CloseHandle(h);
@@ -192,12 +278,13 @@ int wmain(int argc, wchar_t** argv) {
     static wchar_t guardBuf[MAX_PATH * 2];
     const wchar_t* guard;
     const int post = is_post_mode(argc, argv);
+    g_post = post;
     if (argc > 1 && argv[1][0]) {
         guard = argv[1];                                  /* explicit override (rigs, tests) */
     } else {
         wchar_t prof[MAX_PATH];
         DWORD n = GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
-        if (n == 0 || n >= MAX_PATH) { fputs("hookc: USERPROFILE not set\n", stderr); return 3; }
+        if (n == 0 || n >= MAX_PATH) { fputs("hookc: USERPROFILE not set\n", stderr); return infra_fail_open("USERPROFILE not set"); }
         _snwprintf(guardBuf, MAX_PATH * 2, L"%ls\\.copilot\\hooks\\%ls", prof, post ? L"hook-post.ps1" : L"hook-pre.ps1");
         guard = guardBuf;
     }
@@ -209,9 +296,9 @@ int wmain(int argc, wchar_t** argv) {
        the terminator the post prefilter's string search needs. */
     size_t cap = 65536, len = 0;
     unsigned char* buf = (unsigned char*)malloc(cap);
-    if (!buf) { fputs("hookc: out of memory\n", stderr); return 3; }
+    if (!buf) return infra_fail_open("out of memory");
     for (;;) {
-        if (len + 1 >= cap) { cap *= 2; unsigned char* nb = (unsigned char*)realloc(buf, cap); if (!nb) { free(buf); return 3; } buf = nb; }
+        if (len + 1 >= cap) { cap *= 2; unsigned char* nb = (unsigned char*)realloc(buf, cap); if (!nb) { free(buf); return infra_fail_open("out of memory"); } buf = nb; }
         DWORD got = 0;
         if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf + len, (DWORD)(cap - len - 1), &got, NULL)) break;
         if (got == 0) break;
@@ -246,7 +333,7 @@ int wmain(int argc, wchar_t** argv) {
         note_err("pipe not openable", e);
         break;
     }
-    if (p == INVALID_HANDLE_VALUE) { int rc = fallback(guard, buf, len, NULL); free(buf); return rc; }
+    if (p == INVALID_HANDLE_VALUE) { int rc = fallback(guard, buf, len, NULL); free(buf); return decision_or_fail_open(rc); }
     g_pipe = p;
     g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main,
@@ -275,9 +362,13 @@ int wmain(int argc, wchar_t** argv) {
                 note(InterlockedCompareExchange(&g_aborted, 0, 0) ? "deadline hit reading the reply" : "reply body incomplete");
                 rc = fallback(guard, buf, len, NULL);
             } else {
-                if (rh[1] > 0) { fwrite(body, 1, (size_t)rh[1], stdout); fflush(stdout); }
-                if (rh[2] > 0) { fwrite(body + rh[1], 1, (size_t)rh[2], stderr); fflush(stderr); }
                 rc = (int)rh[0];
+                /* A reply without a decision (the host reports a crashed script as 1) must not hand its
+                   stdout to the harness: the app runtime parses a hook's stdout as its JSON answer, and
+                   text there would itself be an error, i.e. a deny. Both bodies go to stderr instead. */
+                FILE* outTo = decided(rc) ? stdout : stderr;
+                if (rh[1] > 0) { fwrite(body, 1, (size_t)rh[1], outTo); fflush(outTo); }
+                if (rh[2] > 0) { fwrite(body + rh[1], 1, (size_t)rh[2], stderr); fflush(stderr); }
             }
         }
     }
@@ -288,5 +379,5 @@ int wmain(int argc, wchar_t** argv) {
     if (g_stop) CloseHandle(g_stop);
     if (g_main) CloseHandle(g_main);
     free(body); free(buf);
-    return rc;
+    return decision_or_fail_open(rc);
 }
