@@ -38,6 +38,22 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     closure now captures its function (`${function:...}`).
   - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
 
+- **A slot tree no lease can set up is skipped and reported as BROKEN before any lease fails on it (2026-12-25,
+  coordinator ba444d3f, cb77b29d's report; ADR 0017 addendum).** B2 quarantined such a slot only after the first lease
+  handed it had failed, and a slot directory holding its own clone was never quarantined at all: it reads as a clean
+  tree, so every lease handed it failed ("not a worktree of <main>").
+  - `Get-SlotBrokenReason`, from the file system alone, names a tree with entries but no `.git`, a `.git` DIRECTORY,
+    or a `.git` file naming no gitdir, a gone one or one without HEAD. An empty directory is still set up (Q7).
+  - The allocator quarantines such a task/pinned/scratch slot for its last holder with the cause `BROKEN: <why>` (files
+    kept, journal `slot-broken`). An unnamed lease skips it; a lease that names it is refused at once (exit 3, with
+    the reason); its holder gets it back as it is only by naming it.
+  - A BROKEN quarantine is not lifted automatically while the tree is still broken (a clean standalone clone used to
+    be lifted as "clean"). `status` caps the quarantine cause at 110 characters so the column, and the label, always
+    fit.
+  - Suite `slot quarantine`: Q12 now pins the refusal before setup (exit 3, no `lease-failed`); Q14 (new) pins the
+    unnamed skip of both kinds, the clone staying quarantined and status showing BROKEN. On the previous engine 6
+    checks fail; a mutant without the lift guard fails Q14c.
+
 - **A `wait-job -JobIds` fan-out keeps its bound and sees a dead runner (2026-12-25).** Release full run #1
   (9ab1f54b): the `jobs` case "fan-out -All waits for EVERY member" waited 600.6 s under `-MaxSec 40`.
   - The fan-out took its bound from `-MaxMin` only. It now takes the same bound as a single wait: `-MaxSec` when
