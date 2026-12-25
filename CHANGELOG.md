@@ -77,6 +77,10 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   - `jobs`: the flat-burn fixture burned no CPU. `while($true){1+1}` prints every result and was console-bound at
     ~0.02 core; `$null = 1+1` burns 0.66-0.96 core. The suite is serial-only now: pooled, two runs failed four of
     its second-scale timing checks, and it was 93/93 green alone.
+  - `jobs` flat-burn (release full run #6, serial): the case slept 400 ms after starting its burner and judged a tree
+    whose pwsh had not reached its loop yet. The tree held only the burner's conhost (0.1 s CPU), so wait-job
+    rightly said STALLED. The burner now writes a start marker as its first statement, and the check begins only
+    once it exists; that precondition is checked, never assumed. No bound moves (stall 1.5 s, max 6 s).
 
 - **A pooled run no longer idles behind each serial-only suite (2026-12-24, ADR 0019 D2).** Under `-Parallel`,
   every serial-only suite drained the whole pool where it sat in the table: up to n-1 idle workers waiting for the
