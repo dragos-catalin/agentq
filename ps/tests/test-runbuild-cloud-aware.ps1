@@ -84,6 +84,11 @@ $s = [DateTime]::UtcNow
 # FIRST statement: the burn has begun. A tree killed before this line existed was idle and silent (a process start on
 # this box takes 10-40 s at times), which run-build is right to kill; one killed after it was killed while BURNING.
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'burn-start.json'), (@{ start = $s.ToString('o') } | ConvertTo-Json -Compress))
+# The fixture must BURN to prove anything, so it takes Normal priority for ITSELF: run-build runs its child - and so
+# this process - BelowNormal, and on a box at 100 % CPU (release full run #7, serial; a WSL VM alone took ~6 cores)
+# the BelowNormal burner got 4.2 s CPU in a 30.5 s burn, which judges nothing. run-build and its watch keep the
+# priority the product gives them; only the fixture's own share of the box changes.
+try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::Normal } catch { }
 $t = $s.AddSeconds(30)
 $x = 0.0
 # The burner's OWN CPU trace, every ~250 ms (its clock, its CPU): h2 asks it whether it really burned in the seconds
@@ -115,6 +120,9 @@ $resumeShort = Join-Path $tmp 'resumeshort.ps1'
 $tl = Join-Path $PSScriptRoot 'resume-times.txt'
 function Mark([string]$e) { [IO.File]::AppendAllText($tl, "$e $([DateTime]::UtcNow.ToString('o'))`n") }
 function Quiet([double]$sec) { $until = [DateTime]::UtcNow.AddSeconds($sec); while ([DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500; Mark 'hb' } }
+# Normal priority for ITSELF, like the h2 burner: the child must keep its own schedule to be judged, and a BelowNormal
+# child (run-build's priority, inherited) overran its silences in all 3 attempts on a box at 100 % CPU (2026-12-25).
+try { [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::Normal } catch { }
 Mark 'start'
 Write-Output 'started'
 Quiet 8
@@ -269,8 +277,10 @@ function Get-BurnVerdict($bt, $timeline, [string]$raw, [datetime]$pollEnd, [doub
   $s = [DateTime]::Parse("$($bt.start)", $inv, $rt).ToUniversalTime()
   $e = [DateTime]::Parse("$($bt.end)", $inv, $rt).ToUniversalTime()
   $burnSec = ($e - $s).TotalSeconds
-  # A fixture that does not burn proves nothing: the `jobs` flat-burn fixture burned 0.02 core for weeks.
-  if ([double]$bt.cpu -lt 0.25 * $burnSec) { return @{ ok = $false; why = "not a burn: $([math]::Round([double]$bt.cpu, 1)) s CPU in a $([math]::Round($burnSec, 1)) s burn (under 25 % of a core)" } }
+  # A fixture that does not burn proves nothing: the `jobs` flat-burn fixture burned 0.02 core for weeks. Such an
+  # attempt cannot judge run-build, so it is not judged and is re-run - a precondition, like the others here; a burner
+  # that never burns still FAILS after 3 attempts ("precondition never held").
+  if ([double]$bt.cpu -lt 0.25 * $burnSec) { return @{ ok = $false; inconclusive = $true; why = "not a burn: $([math]::Round([double]$bt.cpu, 1)) s CPU in a $([math]::Round($burnSec, 1)) s burn (under 25 % of a core)" } }
   $win = $wedgeMin * 60.0 / 3.0
   $discs = @([regex]::Matches($raw, 'tree discovery took (\d+) ms') | ForEach-Object { [int]$_.Groups[1].Value })
   $disc = if ($discs.Count) { ($discs | Measure-Object -Maximum).Maximum / 1000.0 } else { 0.0 }
@@ -432,6 +442,8 @@ try {
   # marker after 3 s with none, a kill 9 s later if the tree burned < 0.5 s. So:
   #   - the burn must have BEGUN: the burner writes burn-start.json first. Killed before it = its start outlasted the
   #     3 s + 9 s window (a process start takes 10-40 s here at times) - not judged;
+  #   - it must BURN: a burn under 25 % of a core over its whole run judges nothing - not judged. The burner takes Normal
+  #     priority for itself, so a saturated box still gives it a share (release full run #7: 4.2 s CPU in 30.5 s at 100 %);
   #   - it must have BURNED when run-build judged it: the burner appends its own CPU every ~250 ms (burn-trace.txt). A
   #     marker or a WEDGED line at M counts against run-build only if the burner had >= 50 % of a core over the 3.5 s
   #     before M, a kill only if it had that over the 9.5 s before its last trace point. Below that it was starved -
