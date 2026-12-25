@@ -312,6 +312,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   that cannot read the toolchain does not batch `landHookToolchainPaths` topics. agentq never bypasses the
   mitigation. One stale-base member refuses only itself (exit 7), and the rest of the batch lands. Suite
   `land batch faults`.
+  - REGRESSION when installed (2026-12-25, release 30eded03f36e, installed 11:03:43Z): the install merge added
+    `landHookToolchainPaths.codai = ["apps/**","packages/**"]` to the live config, and the caller's pre-queue
+    refusal (exit 12) then refused every codai land touching apps/ or packages/ from a restricted-token process -
+    every agent on this host. Five lands were refused 11:10-11:13Z (`land-push-env-refused`). The live key was
+    set to `[]` at 11:15:42Z (backup `agentq-config.json.bak-20261225-111541-b5-neutralize`). The push had
+    failed in the hook before this release as well (codai's pre-push refused build-perf's exit 3); codai
+    67b9d97d accepts it on a cloud gate:land PASS recorded for the exact pushed tree, and B5 is to refuse only
+    when no such verdict exists (post-install). Do not reinstall before that: the install merge unions arrays
+    and would re-add both globs.
 
 - **Suite `worktree v2` was red on main from 2026-12-20; its last check now pins the current lease contract
   (2026-12-24).** The check asserted that a lease REFUSES an unavailable origin: the `throw` of a3436582
