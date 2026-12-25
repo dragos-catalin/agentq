@@ -6,6 +6,35 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **Admission by load requires a real shortage, not only slow process starts (2026-12-25, ADR 0009 addendum,
+  coordinator ba444d3f).**
+  - At 23:45Z the start probe said SATURATED (median ~985 ms) on a 32-core box with its busiest process at 3.9 % CPU
+    and 96.6 GB of RAM free. ~1,100 live processes make every start slow, and the hold blocked slots and gates for
+    nothing. The interim fix was `probeMs` 1500.
+  - Each sample now also records CPU busy since the previous sample (GetSystemTimes deltas), available RAM and
+    available commit (GlobalMemoryStatusEx), through Reflection.Emit stubs.
+  - Saturated means slow starts AND, in the same window, CPU >= `admission.cpuBusyPct` (85), RAM <
+    `admission.minFreeRamGB` (8) or commit < `admission.minFreeCommitGB` (8).
+  - Samples without pressure fields keep the latency-only verdict (fail closed). `admission.requirePressure=false`
+    restores the old rule.
+  - `status` and `probe` print the pressure and which shortage held admission.
+  - Suite `admission` case 9.
+
+- **The shared-clone janitor no longer re-salvages the same bytes every tick (2026-12-25, cb77b29d via coordinator
+  ba444d3f).**
+  - Under the owner rule (2026-12-16), salvaged paths stay in the tree. So every later pass found the same dirty set
+    and salvaged it again: 63 salvages on 2026-12-24 covered only 13 distinct contents, and each one meant a backup
+    dir, a publish topic, a `salvage/<repo>/<ts>` ref and a SALVAGE.json.
+  - A dirty set now gets a content fingerprint: each path plus the SHA-256 of its working bytes, or `deleted`.
+  - If the bytes equal the repo's last good salvage (its ref or topic pushed, its backup still on disk), they are not
+    salvaged again. The first repeat journals `salvage-dedup`, naming the salvage that holds the bytes.
+  - New bytes are new work and are salvaged as before. `-CleanDirty` is unchanged.
+  - The fingerprint is recorded in SALVAGE.json and in `<park>\<repo>\last-salvage.json`.
+  - Suite `shared janitor` A3.
+  - Operational change, made live and journaled with an XML backup: the `shared-clone-janitor` scheduled task's
+    `hidden-run.vbs` now runs with `--wait`. Task Scheduler records the janitor's own exit code; it always read 0
+    before.
+
 - **Cloud land gates get their own `verify:<repo>` pool, sized by the live devcloud fleet (2026-12-25, ADR 0021,
   coordinator ba444d3f option (a)).** Every codai land gate, cloud or local, shared `verify:codai` capacity 1. Cloud
   gates ran one at a time while devcloud members idled, pre-gates queued 11-14 deep, and the fleet lived on hand bursts
