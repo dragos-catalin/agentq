@@ -264,10 +264,41 @@ try {
   $p = AQ probe -Force -Json | ConvertFrom-Json
   Check '8 the real idle reading does not fail (seconds >= 0, or unknown)' ($code -eq 0 -and ($null -eq $p.inputIdleSec -or $p.inputIdleSec -ge 0)) ($p | ConvertTo-Json -Compress)
   Write-Host ("     real input idle on this machine: {0}" -f $(if ($null -ne $p.inputIdleSec) { "$($p.inputIdleSec) s" } else { 'unknown' }))
+
+  # 9. REAL PRESSURE (2026-12-25, coordinator ba444d3f): a slow process start alone no longer saturates. Measured 23:45Z:
+  #    the probe said SATURATED (median ~985 ms) on a 32-core box whose busiest process used 3.9 % CPU with 96.6 GB of
+  #    RAM free, and slots and gates were held for nothing. Pressure is faked (AGENTQ_PRESSURE_FAKE) like the latency.
+  Remove-Item Env:AGENTQ_IDLE_FAKE -ErrorAction SilentlyContinue
+  Cfg 60
+  $pfake = Join-Path $tmp 'pressure.json'
+  $env:AGENTQ_PRESSURE_FAKE = $pfake
+  function Pressure([double]$cpu, [double]$ram, [double]$commit, [int]$ms) { [IO.File]::WriteAllText($pfake, (@{ cpuBusyPct = $cpu; availPhysGB = $ram; availCommitGB = $commit } | ConvertTo-Json -Compress)); Load $ms }
+  Pressure 4 96 120 2000
+  $p = AQ probe -Json | ConvertFrom-Json
+  Check '9a slow starts with nothing short: NOT saturated (latency high, pressure known, no shortage)' ($p.saturated -eq $false -and $p.latencyHigh -eq $true -and $p.pressure.known -and @($p.pressure.reasons).Count -eq 0) ($p | ConvertTo-Json -Compress -Depth 4)
+  $o = AQ status
+  Check '9a status says OPEN and why' ($o -match 'pressure: CPU 4 % busy, RAM 96 GB free, commit 120 GB free -> admission OPEN \(process starts are slow, but the machine is short of nothing') $o
+  foreach ($pc in @(@{ n = 'CPU'; a = @(95, 96, 120); m = 'CPU 95 % busy' }, @{ n = 'RAM'; a = @(4, 2, 120); m = 'RAM 2 GB free' }, @{ n = 'commit'; a = @(4, 96, 3); m = 'commit 3 GB free' })) {
+    Pressure $pc.a[0] $pc.a[1] $pc.a[2] 2000
+    $o = AQ status
+    Check "9b slow starts AND short of $($pc.n): SATURATED, naming the shortage" ($o -match 'admission SATURATED \(' -and $o -match [regex]::Escape($pc.m)) $o
+  }
+  Pressure 95 96 120 50
+  $p = AQ probe -Json | ConvertFrom-Json
+  Check '9c a busy CPU with fast starts is NOT saturated (the slow start is still required)' ($p.saturated -eq $false -and $p.latencyHigh -eq $false) ($p | ConvertTo-Json -Compress -Depth 4)
+  $h9 = Get-Content $cfg -Raw | ConvertFrom-Json -AsHashtable; $h9.admission.requirePressure = $false; $h9 | ConvertTo-Json -Depth 5 | Set-Content $cfg
+  Pressure 4 96 120 2000
+  $p = AQ probe -Json | ConvertFrom-Json
+  Check '9d admission.requirePressure=false restores the latency-only rule (SATURATED with nothing short)' ($p.saturated -eq $true) ($p | ConvertTo-Json -Compress -Depth 4)
+  $h9.admission.requirePressure = $true; $h9 | ConvertTo-Json -Depth 5 | Set-Content $cfg
+  Remove-Item Env:AGENTQ_PRESSURE_FAKE
+  Load 2000
+  $p = AQ probe -Json | ConvertFrom-Json
+  Check '9e pressure unknown (a latency fake, no pressure fake): the latency-only verdict stands - fail closed' ($p.saturated -eq $true -and -not ($p.pressure -and $p.pressure.known)) ($p | ConvertTo-Json -Compress -Depth 4)
 } finally {
   Pop-Location
   foreach ($pr in $holder, $wHigh) { if ($pr) { & taskkill.exe /T /F /PID $pr.Id 2>&1 | Out-Null } }
-  foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_PROBE_FAKE', 'AGENTQ_IDLE_FAKE', 'AGENTQ_FAKE_LOCALTIME', 'AGENTQ_NO_AGENT_LIMIT', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_JOBOBJ', 'AGENTQ_NO_ADMISSION') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+  foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_PROBE_FAKE', 'AGENTQ_PRESSURE_FAKE', 'AGENTQ_IDLE_FAKE', 'AGENTQ_FAKE_LOCALTIME', 'AGENTQ_NO_AGENT_LIMIT', 'AGENTQ_NO_SIGNAL', 'AGENTQ_NO_REGISTRY', 'AGENTQ_NO_ENV_COPY', 'AGENTQ_NO_PREP', 'AGENTQ_NO_JOBOBJ', 'AGENTQ_NO_ADMISSION') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASS'; exit 0 }

@@ -226,6 +226,22 @@ function Format-Age($sec) {
   return "$([math]::Round($s / 3600, 1))h"
 }
 
+# Content identity of a dirty set (2026-12-25): every path with the SHA-256 of its working bytes ('deleted' for a removed
+# one), sorted. The same bytes give the same fingerprint whatever origin/main did meanwhile: recovering salvaged work
+# needs the bytes, never the base the salvage commit sat on. '' when a file cannot be read (no fingerprint, no dedupe).
+function Get-DirtyFingerprint([string]$top, [object[]]$rows) {
+  $lines = [Collections.Generic.List[string]]::new()
+  foreach ($row in @($rows | Sort-Object { "$($_.path)" } -Unique)) {
+    $src = Join-Path $top ("$($row.path)".Replace('/', $sep))
+    $id = 'deleted'
+    if (Test-Path -LiteralPath $src -PathType Leaf) { try { $id = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() } catch { return '' } }
+    $lines.Add("$($row.path)`t$id")
+  }
+  if (-not $lines.Count) { return '' }
+  $h = [Security.Cryptography.SHA256]::Create()
+  try { -join @($h.ComputeHash([Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))) | ForEach-Object { $_.ToString('x2') }) } finally { $h.Dispose() }
+}
+
 # Step 3: copy every dirty path, path preserving, and write manifest.json next to it.
 function New-Backup([string]$top, [string]$name, [string]$ts, [object[]]$rows) {
   $dest = Join-Path (Join-Path $BackupRoot $name) $ts
@@ -402,6 +418,35 @@ function Invoke-Repo([string]$top) {
     $r.lines = $L.ToArray(); return $r
   }
   $msg = if ($Message) { $Message } else { "chore(shared-clone): salvage unowned edits in $name ($($paths.Count) path(s))" }
+  # ---- 2b. DEDUPE (2026-12-25, cb77b29d via coordinator ba444d3f). The owner rule keeps salvaged paths in the tree, so
+  # every later tick found the SAME dirty set and salvaged it again: 63 salvages on 2026-12-24 for 13 distinct contents,
+  # each a backup dir, a publish topic, a salvage ref and a SALVAGE.json. A dirty set whose bytes equal the last good
+  # salvage of this repo (its ref or topic pushed, its backup still on disk) is not salvaged again; the first repeat is
+  # journaled `salvage-dedup`, naming the salvage that holds those bytes. Keep mode only: -CleanDirty runs as before.
+  $fp = Get-DirtyFingerprint $top $rows
+  $lastFile = Join-Path (Join-Path $ParkRoot $name) 'last-salvage.json'
+  if ($fp -and -not $CleanDirty -and $env:SHARED_CLONE_JANITOR_CLEAN -ne 'on' -and (Test-Path -LiteralPath $lastFile)) {
+    $last = $null
+    try { $last = Get-Content -LiteralPath $lastFile -Raw | ConvertFrom-Json } catch { $last = $null }
+    $lastRef = if ($last -and $last.PSObject.Properties['salvageRef']) { "$($last.salvageRef)" } else { '' }
+    $lastTopic = if ($last -and $last.PSObject.Properties['topic']) { "$($last.topic)" } else { '' }
+    $lastBk = if ($last -and $last.PSObject.Properties['backup']) { "$($last.backup)" } else { '' }
+    $lastFp = if ($last -and $last.PSObject.Properties['fingerprint']) { "$($last.fingerprint)" } else { '' }
+    $lastAt = if ($last -and $last.PSObject.Properties['at']) { "$($last.at)" } else { '?' }
+    if ($lastFp -eq $fp -and ($lastRef -or $lastTopic) -and $lastBk -and (Test-Path -LiteralPath $lastBk)) {
+      $heldBy = if ($lastRef) { $lastRef } else { "origin/$lastTopic" }
+      $r.decision = 'already-salvaged'; $r.reason = "these exact bytes were salvaged at $lastAt ($heldBy)"; $r.code = 0
+      $L.Add("   already salvaged: the same $($paths.Count) path(s), byte for byte, were salvaged at $lastAt to $heldBy (backup $lastBk) - not salvaged again; they stay in the tree (owner rule)")
+      if (-not $dry) {
+        $n = 1 + $(if ($last.PSObject.Properties['dedupCount']) { [int]$last.dedupCount } else { 0 })
+        if ($n -eq 1) { Write-Journal @{ event = 'salvage-dedup'; repo = $name; paths = $paths; fingerprint = $fp; salvageRef = $lastRef; topic = $lastTopic; salvagedAt = $lastAt; backup = $lastBk; tool = 'shared-clone-janitor'; reason = 'the dirty set is byte for byte the last salvage: not salvaged again (journaled once per content)' } }
+        $last | Add-Member -NotePropertyName dedupCount -NotePropertyValue $n -Force
+        $last | Add-Member -NotePropertyName lastDedupAt -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+        try { [IO.File]::WriteAllText($lastFile, ($last | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false)) } catch { }
+      }
+      $r.lines = $L.ToArray(); return $r
+    }
+  }
   $purp = if ($Purpose) { $Purpose } else { "shared-clone-janitor $name ${ts}: publish the debris nobody owned so git-autosync can fast-forward" }
   $stashMsg = "shared-clone-janitor $name ${ts}: published by $Session"
   $dest = Join-Path (Join-Path $BackupRoot $name) $ts
@@ -485,11 +530,13 @@ function Invoke-Repo([string]$top) {
       New-Item -ItemType Directory -Force $pdir | Out-Null
       $man = [ordered]@{
         repo = $name; at = $ts; session = $Session; tree = $top; head = "$($script:HeadSha)"
-        topic = "refs/heads/$topic"; salvageRef = $salvageRef; sha = $sha; paths = @($paths)
+        topic = "refs/heads/$topic"; salvageRef = $salvageRef; sha = $sha; paths = @($paths); fingerprint = $fp
         reason = 'shared-clone-janitor salvaged unowned edits so the shared clone could fast-forward'
         backup = $backupDir; restored_with = "agentq recover -Repo $name"
       }
       [IO.File]::WriteAllText((Join-Path $pdir 'SALVAGE.json'), ($man | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+      # 2b: the dedupe index - the next pass over the same bytes reads this instead of salvaging them again.
+      if ($fp) { try { [IO.File]::WriteAllText($lastFile, ([ordered]@{ fingerprint = $fp; at = $ts; salvageRef = $salvageRef; topic = $topic; sha = $sha; backup = $backupDir; paths = @($paths); manifest = (Join-Path $pdir 'SALVAGE.json') } | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false)) } catch { } }
       Write-Journal @{ event = 'salvaged'; repo = $name; paths = $paths; topic = $topic; salvageRef = $salvageRef; sha = $sha; backup = $backupDir; manifest = (Join-Path $pdir 'SALVAGE.json'); tool = 'shared-clone-janitor' }
       $short = if ($sha.Length -gt 10) { $sha.Substring(0, 10) } else { $sha }
       $L.Add("   salvaged: $(if ($salvageRef) { $salvageRef } else { "origin/$topic" }) ($short) - find it later with: agentq recover -Repo $name")
@@ -676,7 +723,7 @@ $targets = @($selected | Where-Object { $_ } | Select-Object -Unique)
 
 "shared-clone-janitor: $(if ($dry) { 'DRY RUN (nothing will be touched)' } else { 'APPLY' }) - $($targets.Count) repo(s) selected, config $CfgPath"
 ''
-$rc = 0; $nClean = 0; $nSkip = 0; $nAct = 0; $nErr = 0
+$rc = 0; $nClean = 0; $nSkip = 0; $nAct = 0; $nErr = 0; $nDedup = 0
 $nPruned = 0
 foreach ($t in $targets) {
   $res = if ($Prune) { Invoke-Prune $t } else { Invoke-Repo $t }
@@ -686,6 +733,7 @@ foreach ($t in $targets) {
     'clean' { $nClean++ }
     'skip' { $nSkip++ }
     'act' { if ($res.acted) { $nAct++ } else { $nSkip++ } }
+    'already-salvaged' { $nDedup++ }
     'prune' { $nPruned += $res.dropped; if ($res.kept) { $nSkip++ } }
     'error' { $nErr++; Write-Log $t "error: $($res.reason)" }
   }
@@ -694,6 +742,7 @@ foreach ($t in $targets) {
 }
 $parts = if ($Prune) { @("$nPruned stash(es) dropped", "$($nSkip) kept/skipped$(if ($dry) { ' (dry run)' })") }
 else { @("$nClean clean", "$nAct acted", "$($nSkip) skipped$(if ($dry) { ' (or would act)' })") }
+if ($nDedup) { $parts += "$nDedup already salvaged" }
 if ($nErr) { $parts += "$nErr error" }
 "shared-clone-janitor: $($targets.Count) repo(s) - $($parts -join ', ')"
 exit $rc
