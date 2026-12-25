@@ -1461,24 +1461,28 @@ function Update-Ticket($t, [hashtable]$set) {
 # build already holds build:machine, and a new task lease waits. Progress is guaranteed: with no
 # holder a build still starts, quick/interactive lanes are never gated, and a waiter held back only by
 # load for `admission.maxHoldMin` is admitted anyway (journal `admission-override`).
-# Config `admission`: { enabled, probeMs 400, window 5, everySec 20, staleSec 300, maxHoldMin 20 }.
+# Config `admission`: { enabled, probeMs 400, window 5, everySec 20, staleSec 300, maxHoldMin 20, requirePressure true,
+# cpuBusyPct 85, minFreeRamGB 8, minFreeCommitGB 8 }: saturated = a slow start AND a real shortage (2026-12-25).
 # AGENTQ_NO_ADMISSION=1 turns it off for one call.
 . (Join-Path $PSScriptRoot 'agentq-probe.ps1')
 function Get-AdmissionConfig {
   if ($script:AdmCfg) { return $script:AdmCfg }
-  $d = @{ enabled = $true; probeMs = 400; window = 5; everySec = 20; staleSec = 300; maxHoldMin = 20 }
+  # requirePressure + the three floors (2026-12-25, coordinator ba444d3f): a slow process start alone no longer
+  # saturates admission; see Get-LoadVerdict in agentq-probe.ps1. requirePressure=false restores the latency-only rule.
+  $d = @{ enabled = $true; probeMs = 400; window = 5; everySec = 20; staleSec = 300; maxHoldMin = 20; requirePressure = $true; cpuBusyPct = 85; minFreeRamGB = 8; minFreeCommitGB = 8 }
   $c = Get-Config
   if ($c.ContainsKey('admission') -and $c['admission'] -is [Collections.IDictionary]) { foreach ($k in @($c['admission'].Keys)) { $d["$k"] = $c['admission'][$k] } }
   if ($env:AGENTQ_NO_ADMISSION -eq '1') { $d.enabled = $false }
   $script:AdmCfg = $d
   $d
 }
+function Get-AdmissionPressureCfg($a) { @{ require = [bool]$a.requirePressure; cpuBusyPct = [double]$a.cpuBusyPct; minFreeRamGB = [double]$a.minFreeRamGB; minFreeCommitGB = [double]$a.minFreeCommitGB } }
 # -NoSample (and every read-only verb): judge the shared record, never take a sample.
 function Get-AdmissionLoad([switch]$NoSample) {
   $a = Get-AdmissionConfig
   if (-not $a.enabled) { return @{ enabled = $false; saturated = $false; median = $null; last = $null; ageSec = $null; n = 0; thresholdMs = [double]$a.probeMs; src = '' } }
   $p = if ($NoSample -or $script:ReadOnly) { Read-LoadProbe $Root } else { Invoke-LoadProbe $Root ([double]$a.everySec) 12 'agentq' }
-  $v = Get-LoadVerdict $p ([double]$a.probeMs) ([int]$a.window) ([double]$a.staleSec)
+  $v = Get-LoadVerdict $p ([double]$a.probeMs) ([int]$a.window) ([double]$a.staleSec) (Get-AdmissionPressureCfg $a)
   $v.enabled = $true
   $v
 }
@@ -3188,8 +3192,12 @@ function Show-Status {
   if (-not $ld.enabled) { Write-Output '== LOAD admission by load is off (config admission.enabled / AGENTQ_NO_ADMISSION)' }
   elseif ($null -eq $ld.last) { Write-Output "== LOAD no start probe yet (a sample is taken by agentq run/lease and by the sync loop); admission OPEN" }
   else {
-    $verdict = if ($ld.saturated) { 'SATURATED: no new task slot and no second gate/heavy/batch build until it recovers' } elseif ($ld.n -lt 3) { 'OPEN (fewer than 3 fresh samples)' } else { 'OPEN' }
-    Write-Output ("== LOAD start probe {0} ms ({1} s ago, by {2}); median of last {3}: {4} ms; limit {5} ms -> admission {6}" -f $ld.last, $ld.ageSec, $(if ($ld.src) { $ld.src } else { '?' }), $ld.n, $(if ($null -ne $ld.median) { $ld.median } else { '-' }), $ld.thresholdMs, $verdict)
+    $pr = $ld['pressure']
+    $prTxt = if ($pr -and $pr.known) { "; pressure: CPU {0} % busy, RAM {1} GB free, commit {2} GB free" -f $(if ($null -ne $pr.cpuBusyPct) { $pr.cpuBusyPct } else { '-' }), $(if ($null -ne $pr.availPhysGB) { $pr.availPhysGB } else { '-' }), $(if ($null -ne $pr.availCommitGB) { $pr.availCommitGB } else { '-' }) } else { '' }
+    $verdict = if ($ld.saturated) { "SATURATED$(if ($pr -and @($pr.reasons).Count) { " ($(@($pr.reasons) -join ', '))" }): no new task slot and no second gate/heavy/batch build until it recovers" }
+      elseif ($ld['latencyHigh'] -and $pr -and $pr.known) { 'OPEN (process starts are slow, but the machine is short of nothing - admission.requirePressure)' }
+      elseif ($ld.n -lt 3) { 'OPEN (fewer than 3 fresh samples)' } else { 'OPEN' }
+    Write-Output ("== LOAD start probe {0} ms ({1} s ago, by {2}); median of last {3}: {4} ms; limit {5} ms{6} -> admission {7}" -f $ld.last, $ld.ageSec, $(if ($ld.src) { $ld.src } else { '?' }), $ld.n, $(if ($null -ne $ld.median) { $ld.median } else { '-' }), $ld.thresholdMs, $prTxt, $verdict)
   }
   foreach ($cgr in @(Get-CloudGatePoolRows)) { Write-Output ("== CLOUD GATES {0}: cloud pool cap {1} ({2}); local pool cap {3}" -f $cgr.resource, $cgr.cloudCap, $cgr.source, $cgr.localCap) }
   $nightTxt = if ($agl.nightWindow) { "; night $($agl.nightWindow): $(if ($agl.night) { 'now' } else { 'not now' })" } else { '' }
@@ -4170,10 +4178,14 @@ switch ($Verb.ToLowerInvariant()) {
   'probe' {
     $a = Get-AdmissionConfig
     $p = Invoke-LoadProbe $Root $(if ($Force) { 0 } else { [double]$a.everySec }) 12 $(if ($env:AGENTQ_PROBE_SRC) { $env:AGENTQ_PROBE_SRC } else { 'agentq' })
-    $v = Get-LoadVerdict $p ([double]$a.probeMs) ([int]$a.window) ([double]$a.staleSec)
+    $v = Get-LoadVerdict $p ([double]$a.probeMs) ([int]$a.window) ([double]$a.staleSec) (Get-AdmissionPressureCfg $a)
     $idle = if ($p) { $p['idleSec'] } else { $null }
-    if ($Json) { [ordered]@{ probeMs = $v.last; medianMs = $v.median; samples = $v.n; ageSec = $v.ageSec; thresholdMs = $v.thresholdMs; saturated = [bool]$v.saturated; inputIdleSec = $idle } | ConvertTo-Json -Compress }
-    else { Write-Output ("start probe {0} ms; median of last {1}: {2} ms; limit {3} ms; {4}; input idle {5}" -f $v.last, $v.n, $v.median, $v.thresholdMs, $(if ($v.saturated) { 'SATURATED' } else { 'ok' }), $(if ($null -ne $idle) { "$idle s" } else { 'unknown' })) }
+    if ($Json) { [ordered]@{ probeMs = $v.last; medianMs = $v.median; samples = $v.n; ageSec = $v.ageSec; thresholdMs = $v.thresholdMs; saturated = [bool]$v.saturated; latencyHigh = [bool]$v.latencyHigh; pressure = $v.pressure; inputIdleSec = $idle } | ConvertTo-Json -Compress -Depth 4 }
+    else {
+      $pv = $v.pressure
+      $pTxt = if ($pv -and $pv.known) { "; pressure: CPU $(if ($null -ne $pv.cpuBusyPct) { $pv.cpuBusyPct } else { '-' }) % busy, RAM $(if ($null -ne $pv.availPhysGB) { $pv.availPhysGB } else { '-' }) GB, commit $(if ($null -ne $pv.availCommitGB) { $pv.availCommitGB } else { '-' }) GB free$(if (@($pv.reasons).Count) { " (short: $(@($pv.reasons) -join ', '))" })" } else { '' }
+      Write-Output ("start probe {0} ms; median of last {1}: {2} ms; limit {3} ms{4}; {5}; input idle {6}" -f $v.last, $v.n, $v.median, $v.thresholdMs, $pTxt, $(if ($v.saturated) { 'SATURATED' } elseif ($v.latencyHigh) { 'ok (slow starts, nothing short)' } else { 'ok' }), $(if ($null -ne $idle) { "$idle s" } else { 'unknown' }))
+    }
   }
   'prewarm' { Invoke-Prewarm }
     'cloud' {
