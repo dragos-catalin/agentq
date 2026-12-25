@@ -111,6 +111,29 @@ $mustPass = @(
   'pwsh -NoProfile -File C:\Users\vladu\.copilot\bin\worktree.ps1 new -Name probe -Ref HEAD'
 )
 
+# ADR 0020 D1 (2026-12-25): git's GLOBAL OPTIONS before the subcommand. Every git rule was written
+# `git\s+<sub>`, so `git -C <dir> reset --hard` - the natural form for an agent whose tool calls all run from
+# one fixed cwd - matched none of them (fda77477 reset WS4's freshly leased codai/task-2 that way). These are
+# HARD rules, so each form must be a hard exit 2, not merely stopped. Paths are outside any slot root.
+$mustHard = @(
+  'git -C C:\x\repo reset --hard origin/main'
+  'git -c core.autocrlf=false reset --hard'
+  'git --no-pager -C "C:\x y\repo" clean -fdx'
+  'git --git-dir=C:\x\repo\.git --work-tree=C:\x\repo reset --hard'
+  'git --git-dir C:\x\repo\.git reset --hard HEAD~1'
+  'git -C C:\x\repo push --force origin dev'
+  '& "C:\Program Files\Git\cmd\git.exe" -C C:\x\repo reset --hard'
+  'git.exe -C C:\x\repo clean -xdf'
+)
+$mustBlock += @(
+  'git -C C:\x\repo checkout -- a.ts', 'git -C "C:\x y\repo" restore a.ts', 'git -c x=y checkout .'
+  'git -C C:\x\repo add -A', 'git --no-pager -C C:\x\repo stash pop'
+)
+$mustPass += @(
+  'git -C C:\x\repo checkout -b feat/x', 'git -C C:\x\repo log --grep "reset --hard"', 'git -C C:\x\repo clean -n'
+  'git -C C:\x\repo reset HEAD -- a.ts', 'git -C C:\x\repo push origin dev', 'git -C C:\x\repo stash list'
+)
+
 # Local Playwright (brivio ADR-0214, 2026-09-28). Built by concatenation: this file is edited
 # through tools whose text the same guard scans.
 $pwT = 'playwright' + ' test'
@@ -215,7 +238,13 @@ if ($falsePos) {
   Write-Host 'FALSE POSITIVES - these were wrongly blocked:' -ForegroundColor Red
   $falsePos | ForEach-Object { Write-Host "  $_" }
 }
-if ($holes -or $falsePos) { exit 1 }
+$hardHoles = @($mustHard | Where-Object { (Invoke-GuardStop $_).code -ne 2 })
+Write-Host ("hard rules, any git form : {0} / {1}" -f ($mustHard.Count - $hardHoles.Count), $mustHard.Count)
+if ($hardHoles) {
+  Write-Host 'HOLES - a HARD rule did not hard-block this git form:' -ForegroundColor Red
+  $hardHoles | ForEach-Object { Write-Host "  $_" }
+}
+if ($holes -or $falsePos -or $hardHoles) { exit 1 }
 
 # ---------------------------------------------------------------------------
 # agentq freeze marks: a frozen resource refuses its command class, clear lifts it.
