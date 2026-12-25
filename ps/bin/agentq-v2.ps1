@@ -5444,6 +5444,19 @@ function Format-LandTiming {
 function Test-LandNoop([string]$headSha, [string]$ontoSha) {
   return [bool]($headSha -and $ontoSha -and ($headSha -eq $ontoSha))
 }
+# Ends a land heartbeat job WITHOUT the asynchronous stop. PowerShell 7.6 (issue #28299, open): Stop-Job stops a
+# ThreadJob on a new thread, and when that stop meets a pipeline being disposed - the beat's own short-lived inner
+# pipelines, or the beat ending by itself because its ticket is gone (B4) - PipelineProcessor.Stop() throws
+# ObjectDisposedException there, unhandled, and the WHOLE process dies after its work: release full run #7 had a land
+# that had landed and pushed exit 0xE0434352. The beat waits on $Stop instead of sleeping, so setting it ends the job
+# by itself (Completed) within milliseconds; only a job that does not end in 10 s is stopped the old way.
+function Stop-HeartbeatJob($Job, $Stop) {
+  if (-not $Job) { return }
+  try { if ($Stop) { $Stop.Set() } } catch { }
+  $null = Wait-Job $Job -Timeout 10 -ErrorAction SilentlyContinue
+  if ("$($Job.State)" -notin 'Completed', 'Failed', 'Stopped') { Stop-Job $Job -ErrorAction SilentlyContinue }
+  Remove-Job $Job -Force -ErrorAction SilentlyContinue
+}
 function Invoke-Land {
   $repo = Get-RepoInfo $RepoArg
   Assert-ExpectedRepo $repo
@@ -5777,7 +5790,7 @@ function Invoke-Land {
   try { Update-Ticket $t $tkSet } catch {}
   Write-Journal @{ event = 'queued'; resource = $res; ticket = $t.id; purpose = $why; repo = $repo.Name }
   $landQueuedAt = Now
-  $lease = $null; $hb = $null; $hbTicket = $null; $set = @(); $peersDone = $false; $mergeLock = $null
+  $lease = $null; $hb = $null; $hbTicket = $null; $hbStop = $null; $hbTicketStop = $null; $set = @(); $peersDone = $false; $mergeLock = $null
   $bdir = Join-Path (Join-Path $Root 'batches') $repo.Name
   $myResult = Join-Path $bdir "$($t.id).json"
   $script:LandExit = 1
@@ -5831,8 +5844,10 @@ function Invoke-Land {
     # until New-Lease returned, so a land waiting there for its slot showed STALE(16.9m) while it held the lock
     # (2026-12-24). Both beats STOP the moment the ticket file is gone (a reap, a break): a reaped land that is
     # parked must not keep its land lease fresh for ever - its slot then goes stale and is reclaimed.
-    $hbScript = { param($fs, $tk) while ($true) { if ($tk -and -not [IO.File]::Exists($tk)) { break }; foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; Start-Sleep -Seconds 20 } }
-    $hbTicket = Start-ThreadJob -ArgumentList @(@("$($t.file).hb"), "$($t.file)") -ScriptBlock $hbScript
+    # The beat waits on $stop, not Start-Sleep, and is ended through Stop-HeartbeatJob (PowerShell 7.6 #28299).
+    $hbScript = { param($fs, $tk, $stop) while ($true) { if ($tk -and -not [IO.File]::Exists($tk)) { break }; foreach ($f in $fs) { try { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow) } catch {} }; if ($stop.Wait(20000)) { break } } }
+    $hbTicketStop = [Threading.ManualResetEventSlim]::new($false)
+    $hbTicket = Start-ThreadJob -ArgumentList @(@("$($t.file).hb"), "$($t.file)", $hbTicketStop) -ScriptBlock $hbScript
     # TASK 1: only ONE land may be in its merge/push phase per repo, whatever `land:<repo>` capacity says.
     # At the default capacity 1 the ticket is already exclusive, so nothing is taken and the path is
     # byte-for-byte the old one. At capacity 2 the second land waits here (bounded) instead of racing the
@@ -5855,8 +5870,9 @@ function Invoke-Land {
     # The TICKET keeps beating through this wait ($hbTicket); the LEASE beat starts only once the lease exists.
     $script:LeaseAbort = { Assert-LandTicketHeld $script:LandTicket 'taking the land slot' }
     try { $lease = New-Lease $repo 'land' 'land' $why '' $PID (Get-LandSlotWaitMin) $false } finally { $script:LeaseAbort = $null }
-    $hb = Start-ThreadJob -ArgumentList @(@("$($t.file).hb", "$($lease.file).hb"), "$($t.file)") -ScriptBlock $hbScript
-    if ($hbTicket) { Stop-Job $hbTicket -ErrorAction SilentlyContinue; Remove-Job $hbTicket -Force -ErrorAction SilentlyContinue; $hbTicket = $null }
+    $hbStop = [Threading.ManualResetEventSlim]::new($false)
+    $hb = Start-ThreadJob -ArgumentList @(@("$($t.file).hb", "$($lease.file).hb"), "$($t.file)", $hbStop) -ScriptBlock $hbScript
+    if ($hbTicket) { Stop-HeartbeatJob $hbTicket $hbTicketStop; $hbTicket = $null }
     Assert-LandTicketHeld $t 'the merge'
     $env:AGENTQ_HELD = (@($env:AGENTQ_HELD, $res) | Where-Object { $_ }) -join ','
     $wt = $lease.path
@@ -5956,8 +5972,8 @@ function Invoke-Land {
     $script:WaitPoll = $null
     # A holder that dies mid-batch hands every absorbed waiter back to the queue.
     if (-not $peersDone) { foreach ($tp in @($set | Where-Object { -not $_.own })) { try { Update-Ticket $tp.ticket @{ batchedBy = '' } } catch {} } }
-    if ($hbTicket) { Stop-Job $hbTicket -ErrorAction SilentlyContinue; Remove-Job $hbTicket -Force -ErrorAction SilentlyContinue; $hbTicket = $null }
-    if ($hb) { Stop-Job $hb -ErrorAction SilentlyContinue; Remove-Job $hb -Force -ErrorAction SilentlyContinue }
+    if ($hbTicket) { Stop-HeartbeatJob $hbTicket $hbTicketStop; $hbTicket = $null }
+    if ($hb) { Stop-HeartbeatJob $hb $hbStop }
     if ($lease) {
       $l = (Read-Leases $repo.Name | Where-Object { $_.slot -eq 'land' -and $_.leaseId -eq $lease.leaseId } | Select-Object -First 1)
       if ($l) { $landBkRef = try { Backup-Slot $l.path $repo.Name 'land' 'land finished' } catch { "backup-failed: $($_.Exception.Message)" }; Remove-LeaseRecord $l 'unlease' 'land finished' $landBkRef }

@@ -224,6 +224,31 @@ try {
   Check 'C2 a ticketless land stops polling for the slot within seconds (exit 3, says why)' ($d2 -and $L2.p.ExitCode -eq 3 -and $o2 -match 'is gone') "done=$d2 exit=$(if ($d2) { $L2.p.ExitCode }) :: $o2"
   Check 'C2 ... it stopped on the lost ticket, not on the slot bound (land-ticket-lost, no lease-timeout)' (@(JAll 'land-ticket-lost' | Where-Object { "$($_.step)" -match 'land slot' }).Count -ge 1 -and $lt2.Count -eq 0) ($lt2 | ConvertTo-Json -Compress)
   Stop-Process -Id $hold.Id -Force -ErrorAction SilentlyContinue
+
+  # ---- T1 (PowerShell 7.6 #28299): the land heartbeat ENDS BY ITSELF, it is never stopped asynchronously ----------
+  # Stop-Job stops a ThreadJob on a new thread; when that stop meets a pipeline being disposed (the beat's own inner
+  # pipelines, or the beat ending because its ticket is gone, B4), pwsh dies with an unhandled ObjectDisposedException
+  # AFTER the land's work: release full run #7 had a land that had landed and pushed exit 0xE0434352. The engine's own
+  # beat and teardown, taken from agentq-v2.ps1, must leave the job COMPLETED - a Stopped job means the racy async stop
+  # ran - and no land heartbeat may be torn down with a raw Stop-Job.
+  $v2src = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $Aq) 'agentq-v2.ps1') -Raw
+  $hbDef = [regex]::Match($v2src, '\$hbScript = \{[^\r\n]+').Value
+  $stopDef = [regex]::Match($v2src, '(?s)function Stop-HeartbeatJob\(.*?\r?\n\}').Value
+  Check 'T1 the engine has its heartbeat script and a heartbeat teardown' ([bool]$hbDef -and [bool]$stopDef) "hbScript=$([bool]$hbDef) Stop-HeartbeatJob=$([bool]$stopDef)"
+  $rawStop = @([regex]::Matches($v2src, 'Stop-Job \$hb(Ticket)?\b') | ForEach-Object { $_.Value })
+  Check 'T1 no land heartbeat is torn down with a raw Stop-Job' ($rawStop.Count -eq 0) ($rawStop -join ', ')
+  if ($hbDef -and $stopDef) {
+    Invoke-Expression $hbDef; Invoke-Expression $stopDef
+    $tkT1 = Join-Path $tmp 't1-ticket.json'; $hbT1 = "$tkT1.hb"
+    [IO.File]::WriteAllText($tkT1, '{}'); [IO.File]::WriteAllText($hbT1, ''); [IO.File]::SetLastWriteTimeUtc($hbT1, [DateTime]::UtcNow.AddMinutes(-5))
+    $stopT1 = [Threading.ManualResetEventSlim]::new($false)
+    $jobT1 = Start-ThreadJob -ArgumentList @(@($hbT1), $tkT1, $stopT1) -ScriptBlock $hbScript
+    $beatT1 = $false; $swT1 = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $beatT1 -and "$($jobT1.State)" -in 'NotStarted', 'Running' -and $swT1.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 250; $beatT1 = [IO.File]::GetLastWriteTimeUtc($hbT1) -gt [DateTime]::UtcNow.AddMinutes(-1) }
+    Check 'T1 the heartbeat beats' $beatT1 "job state=$($jobT1.State)"
+    Stop-HeartbeatJob $jobT1 $stopT1
+    Check 'T1 the teardown leaves the beat COMPLETED (it ended by itself), never Stopped' ("$($jobT1.State)" -eq 'Completed') "state=$($jobT1.State)"
+  }
 } finally {
   foreach ($p in $procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
   foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_HOLD', 'AGENTQ_LAND_NO_PREGATE') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }

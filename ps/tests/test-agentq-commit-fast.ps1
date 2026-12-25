@@ -43,10 +43,14 @@ try {
   $p1 = Start-Process pwsh -ArgumentList '-NoProfile', '-File', $Aq, 'commit', '-Purpose', 'slow-push-1', '-Message', 'test:one', '-Paths', 'a.txt' -PassThru -WindowStyle Hidden
   $env:AGENTQ_SESSION = 'agent-3'
   $p3 = Start-Process pwsh -ArgumentList '-NoProfile', '-File', $Aq, 'commit', '-Purpose', 'slow-push-3', '-Message', 'test:three', '-Paths', 'c.txt' -PassThru -WindowStyle Hidden
-  # wait until agent-1 is inside its push (the push ticket appears)
-  $inPush = $false
-  for ($i = 0; $i -lt 60 -and -not $inPush; $i++) { Start-Sleep -Milliseconds 250; if ((TicketsOf $qp 'agent-1') -ge 1) { $inPush = $true } }
-  Check '1 agent-1 reached the push phase' $inPush "commit=$(Tickets $qc) push=$(Tickets $qp)"
+  # wait until agent-1 is inside its push (the push ticket appears) - or until its process has exited, after which
+  # nothing can change. A precondition, never a clock: the 8 s pre-push hook keeps agent-1 in its push long enough for
+  # a 250 ms poll to see it once it gets there, and 600 s only bounds a hung process. It was a 15 s bound, the verdict
+  # itself: release full run #7 (pooled, the box at 100 % CPU) read agent-1 still in its index phase, because its pwsh
+  # start alone (10-40 s here at times) outlasted the bound.
+  $inPush = $false; $sw1 = [Diagnostics.Stopwatch]::StartNew()
+  while (-not $inPush -and -not $p1.HasExited -and $sw1.Elapsed.TotalSeconds -lt 600) { Start-Sleep -Milliseconds 250; if ((TicketsOf $qp 'agent-1') -ge 1) { $inPush = $true } }
+  Check '1 agent-1 reached the push phase' $inPush "commit=$(Tickets $qc) push=$(Tickets $qp) agent-1 exited=$($p1.HasExited) after $([int]$sw1.Elapsed.TotalSeconds) s"
   # agent-1 must have RELEASED commit:repo (a peer in its own index phase may legitimately hold it)
   Check '2 agent-1 released the commit ticket' ((TicketsOf $qc 'agent-1') -eq 0) "agent-1 commit tickets: $(TicketsOf $qc 'agent-1')"
   Check '2 agent-1 holds the push ticket' ((TicketsOf $qp 'agent-1') -ge 1) "agent-1 push tickets: $(TicketsOf $qp 'agent-1')"
@@ -72,8 +76,10 @@ try {
   $waitSec2 = if ($tQueued -and $tGrant) { ([DateTime]$tGrant - [DateTime]$tQueued).TotalSeconds } else { $null }
   $idxSec2 = if ($tGrant -and $tCommit) { [math]::Round((([DateTime]$tCommit - [DateTime]$tGrant).TotalSeconds), 1) } else { '?' }
   Check '3 the index phase did NOT wait for the gates' ($null -ne $waitSec2 -and $waitSec2 -lt 3.5) "queue->grant $(if ($null -ne $waitSec2) { [math]::Round($waitSec2,1) } else { '?' })s, grant->commit ${idxSec2}s (whole process $([math]::Round($sw.Elapsed.TotalSeconds,1))s; one gate alone is 8 s)"
-  # let the two pushers finish: they race for the same branch, the loser must auto-retry (fetch+merge+push)
-  foreach ($p in @($p1, $p3)) { if (-not $p.WaitForExit(90000)) { $p.Kill() } }
+  # let the two pushers finish: they race for the same branch, the loser must auto-retry (fetch+merge+push). Their own
+  # exit codes are the verdict; the wait only bounds a HUNG process (600 s, killed = exit -1). A 90 s bound would judge
+  # this box's process starts (10-40 s here at times), not the push.
+  foreach ($p in @($p1, $p3)) { if (-not $p.WaitForExit(600000)) { $p.Kill() } }
   Check '4 agent-1 pushed' ($p1.ExitCode -eq 0) "exit=$($p1.ExitCode)"
   Check '4 agent-3 pushed too (lost the ref race and retried)' ($p3.ExitCode -eq 0) "exit=$($p3.ExitCode)"
   $log = @(& git -C $repo log --oneline -3 2>$null | ForEach-Object { "$_" }) -join ' | '

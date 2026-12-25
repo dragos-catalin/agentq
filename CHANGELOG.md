@@ -6,6 +6,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A land that has landed no longer dies at exit (2026-12-25, PowerShell 7.6 issue #28299).**
+  - B4's land heartbeat ends by itself once its ticket is gone, and the land's teardown stopped it with `Stop-Job`,
+    which stops a ThreadJob on a new thread.
+  - When that stop meets a pipeline being disposed (the beat's own inner pipelines, or the beat ending at that
+    moment), PowerShell 7.6.11 throws `ObjectDisposedException` on that thread, unhandled. The whole process then
+    dies AFTER the land's work: release full run #7 (box at 100 % CPU) had a land that had landed and pushed exit
+    0xE0434352, which a caller reads as a failed land.
+  - The beat now waits on a stop event instead of sleeping (no cmdlet, no inner pipeline). `Stop-HeartbeatJob` sets
+    the event, waits for the job to complete by itself, and stops it the old way only if it has not ended in 10 s.
+    B4's rule is unchanged: a beat still stops within 20 s of its ticket being gone (suite `land holder reap` C1).
+  - Suite `land holder reap` T1: the engine's own beat and teardown leave the job Completed, never Stopped, and no
+    land heartbeat is torn down with a raw `Stop-Job`. It fails on the release engine before this fix.
+  - `agentq run`'s heartbeat has the same teardown and is unchanged by this release; it is on the post-install list.
+
 - **A land pays one gate verdict per content, not three (2026-12-24/25, ADR 0019).** The B1-B6 land ran its gate
   three times for one verdict: the pre-gate (52 min), a second round because origin/main had moved (42 min), then
   the in-queue gate (50 min). main had moved only in `.agentq/state.json`, the tracker mirror that commits every
@@ -81,6 +95,20 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     whose pwsh had not reached its loop yet. The tree held only the burner's conhost (0.1 s CPU), so wait-job
     rightly said STALLED. The burner now writes a start marker as its first statement, and the check begins only
     once it exists; that precondition is checked, never assumed. No bound moves (stall 1.5 s, max 6 s).
+  - Release full run #7 (b020804a) ran 6421 s on a box at 100 % CPU (a WSL VM alone took ~6 cores). It showed four
+    more verdicts that judged the box, not the code. Each is now causal, and no bound moves:
+    - `runbuild cloud aware` h2/h3: run-build runs its child BelowNormal. At 100 % the burner got 4.2 s CPU in a
+      30.5 s burn, and h3's child overran its own silences. The burner and h3's child now take Normal priority for
+      themselves (run-build and its watch keep theirs). "Not a burn" is an unmet precondition like the others: it is
+      re-run, 3 attempts. Both mutants still fail.
+    - `fair share`: the holders released on a clock, so a waiter still starting (10-40 s) let one session compete
+      alone, and the share rightly did not apply. Its "no deadlock" was a 60 s wait that killed a slow `agentq run`.
+      Now the holders release on the test's word: the first once both waiters are queued, the second once the freed
+      slot is taken. "No deadlock" reads the runs' own exits (a deadlocked waiter ends itself with exit 3 after its
+      `-TimeoutMin 3`), and 600 s only bounds a hung process.
+    - `commit fast`: "agent-1 reached its push" was a 15 s bound that agent-1's pwsh start alone outlasted, and the
+      pushers had 90 s. Both now wait for the event or the process's exit; 600 s bounds only a hang.
+    - `land noop guard` B: the land had landed and pushed, then died at exit (the heartbeat fix above).
 
 - **A pooled run no longer idles behind each serial-only suite (2026-12-24, ADR 0019 D2).** Under `-Parallel`,
   every serial-only suite drained the whole pool where it sat in the table: up to n-1 idle workers waiting for the
