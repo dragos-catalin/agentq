@@ -1518,6 +1518,40 @@ function Test-SlotTreeDirty([string]$path) {
   }
   -not (Test-GitClean $path)
 }
+# Why the slot directory at $path can never be set up as a worktree of the shared clone, or '' when it can be (absent,
+# empty, or a linked worktree whose gitdir is there). File system only - no git spawn - because the allocator asks it
+# for every free candidate of every lease. A broken tree used to fail the FIRST lease handed it (Backup-Slot: "no valid
+# HEAD"; Initialize-Slot: "not a worktree of <main>") and was quarantined only then; a standalone clone in a slot dir
+# read as a clean tree, so it was never quarantined and failed every lease. What Initialize-Slot itself discards
+# (node_modules, .copilot-tmp) does not count, exactly as there.
+function Get-SlotBrokenReason([string]$path) {
+  if (-not $path) { return '' }
+  try {
+    if (-not [IO.Directory]::Exists($path)) { return '' }
+    $gitPath = Join-Path $path '.git'
+    if ([IO.Directory]::Exists($gitPath)) { return 'it holds its own .git DIRECTORY - a separate clone, not a worktree of the shared clone' }
+    if ([IO.File]::Exists($gitPath)) {
+      $gd = ([IO.File]::ReadAllText($gitPath) -replace '^gitdir:\s*', '').Trim()
+      if (-not $gd) { return 'its .git file names no gitdir' }
+      if (-not [IO.Path]::IsPathRooted($gd)) { $gd = Join-Path $path $gd }
+      if (-not [IO.Directory]::Exists($gd)) { return "its .git names a gitdir that is gone ($gd)" }
+      if (-not [IO.File]::Exists((Join-Path $gd 'HEAD'))) { return "its gitdir has no HEAD ($gd)" }
+      return ''
+    }
+    $left = @([IO.Directory]::EnumerateFileSystemEntries($path) | Where-Object { [IO.Path]::GetFileName($_) -notin 'node_modules', '.copilot-tmp' })
+    if ($left.Count) { return "it holds $($left.Count) entries but no .git - not a worktree" }
+    ''
+  } catch { "it cannot be read ($($_.Exception.Message))" }
+}
+# One journal line + one stderr line per slot per process, like Write-QuarantineSkip.
+$script:BrokenSaid = @{}
+function Write-SlotBroken([string]$repoName, [string]$slot, [string]$reason, [string]$purpose) {
+  $k = "${repoName}/$slot"
+  if ($script:BrokenSaid.ContainsKey($k)) { return }
+  $script:BrokenSaid[$k] = $true
+  Write-Journal @{ event = 'slot-broken'; resource = "slot:${repoName}:$slot"; by = "$Session"; purpose = $purpose; reason = $reason; repo = $repoName }
+  [Console]::Error.WriteLine("agentq: $k is BROKEN - $reason. It is skipped and quarantined with its files kept: repair or remove it by hand (agentq quarantine shows it).")
+}
 # Write (or refresh) the quarantine of $repoName/$slot for $holder (the lease that ended, or $null when only the slot
 # history knows who worked there). Never throws: the caller has already backed the tree up and goes on.
 function Set-SlotQuarantine([string]$repoName, [string]$slot, [string]$path, $holder, [string]$cause, [string]$ref, [string[]]$chats = @()) {
@@ -1575,6 +1609,9 @@ function Test-SlotQuarantined([string]$repoName, [string]$slot) {
   if (P $q 'unreadable' $false) { return $true }
   $qpath = Get-SlotPath $repoName $slot
   if (-not (Test-Path -LiteralPath $qpath)) { return -not (Clear-SlotQuarantine $repoName $slot 'the slot directory is gone') }
+  # A BROKEN tree stays out until it is repaired or its directory is gone: a standalone clone in a slot reads as a
+  # clean tree, and lifting it here would only re-quarantine it at the next lease.
+  if (Get-SlotBrokenReason $qpath) { return $true }
   $qhead = Get-SlotHead $qpath
   if ($qhead -and (Test-GitClean $qpath)) { return -not (Clear-SlotQuarantine $repoName $slot 'the tree is clean now - its holder committed, moved or discarded the work') }
   $maxH = [double](P (Get-Config) 'slotQuarantineMaxHours' 6)
@@ -1863,8 +1900,18 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         if (-not $ownRelease -and $role -in $script:QuarantineRoles) {
           $sp = Get-SlotPath $repoName $s
           $q = Read-SlotQuarantine $repoName $s
-          if ($q -and (Test-SlotQuarantineMine $q)) { $handBack = $q }
+          # A BROKEN tree is never handed to a new lease. Its holder gets it back AS IT IS only by naming the slot: an
+          # unnamed lease asks for a slot it can work in.
+          $broken = Get-SlotBrokenReason $sp
+          if ($q -and (Test-SlotQuarantineMine $q) -and -not ($broken -and -not $slot)) { $handBack = $q }
           elseif ($q -and (Test-SlotQuarantined $repoName $s)) { Write-QuarantineSkip $repoName $s $q $purpose; if ($slot) { $script:NamedQuarantine = $q }; continue }
+          elseif ($broken) {
+            Write-SlotBroken $repoName $s $broken $purpose
+            $null = Set-SlotQuarantine $repoName $s $sp $null "BROKEN: $broken - its files are kept; repair or remove it by hand" ''
+            $qB = Read-SlotQuarantine $repoName $s
+            if ($slot) { $script:NamedQuarantine = $(if ($qB) { $qB } else { [pscustomobject]@{ holderSession = ''; since = (Iso (Now)); cause = "BROKEN: $broken" } }) }
+            continue
+          }
           elseif (Test-SlotFreshWork $sp) {
             # Only work whose lease ended WITHOUT its holder giving the slot back: a holder that ran `unlease` itself
             # gave the tree up (it was backed up), so that slot is free as before - a self-release that leaves a log
@@ -1946,7 +1993,11 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
     if (-not $got -and $script:NamedQuarantine) {
       $nq = $script:NamedQuarantine
       $nqHolder = if ("$(P $nq 'holderSession' '')") { "$(P $nq 'holderSession' '')" } else { 'its last writer' }
-      $nqMsg = "agentq: refused - $repoName/$slot is QUARANTINED since $(P $nq 'since' '?') for $nqHolder's uncommitted work ($(P $nq 'cause' '')). It is never handed to another lease: its holder takes it back with agentq lease -Repo $repoName -Slot $slot, or the work is restored elsewhere (agentq recover); agentq quarantine shows it. Lease another slot (omit -Slot)."
+      $nqMsg = if ("$(P $nq 'cause' '')" -like 'BROKEN:*') {
+        "agentq: refused - $repoName/$slot is QUARANTINED as $(P $nq 'cause' '') (since $(P $nq 'since' '?')). No lease can set it up, so none is handed it; agentq quarantine shows it. Lease another slot (omit -Slot)."
+      } else {
+        "agentq: refused - $repoName/$slot is QUARANTINED since $(P $nq 'since' '?') for $nqHolder's uncommitted work ($(P $nq 'cause' '')). It is never handed to another lease: its holder takes it back with agentq lease -Repo $repoName -Slot $slot, or the work is restored elsewhere (agentq recover); agentq quarantine shows it. Lease another slot (omit -Slot)."
+      }
       if ($wait) { Write-Output $nqMsg } else { [Console]::Error.WriteLine($nqMsg) }
       Write-Journal @{ event = 'lease-refused-quarantine'; resource = "slot:${repoName}:$slot"; purpose = $purpose; holderSession = "$(P $nq 'holderSession' '')"; reason = "$(P $nq 'cause' '')"; repo = $repoName }
       exit 3
@@ -6506,7 +6557,9 @@ function Format-V2Status($v) {
   # B2 (2026-12-24, ADR 0017): slots kept OUT of allocation because they hold a lost lease's uncommitted work.
   if (@(P $v 'quarantine' @()).Count) {
     Write-Output '== SLOT QUARANTINE (uncommitted work of a lease that ended under its holder - never handed to a new lease; the holder takes it back with agentq lease -Slot <slot>)'
-    @(P $v 'quarantine' @()) | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, @{n = 'since'; e = { "$(P $_ 'since' '')".Substring(0, [math]::Min(16, "$(P $_ 'since' '')".Length)) } }, @{n = 'holder'; e = { "$(P $_ 'holderSession' '')" } }, @{n = 'dirty'; e = { @(P $_ 'dirty' @()).Count } }, @{n = 'ref'; e = { "$(P $_ 'ref' '')" } }, @{n = 'cause'; e = { "$(P $_ 'cause' '')" } } -AutoSize | Out-String -Width 260 | Write-Output
+    # The cause is capped so the column always fits: -AutoSize DROPS a column that does not, and a long cause (a deep
+    # path in a BROKEN reason) took the BROKEN label with it. `agentq quarantine` and `who` print it whole.
+    @(P $v 'quarantine' @()) | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, @{n = 'since'; e = { "$(P $_ 'since' '')".Substring(0, [math]::Min(16, "$(P $_ 'since' '')".Length)) } }, @{n = 'holder'; e = { "$(P $_ 'holderSession' '')" } }, @{n = 'dirty'; e = { @(P $_ 'dirty' @()).Count } }, @{n = 'ref'; e = { "$(P $_ 'ref' '')" } }, @{n = 'cause'; e = { $qc = "$(P $_ 'cause' '')"; if ($qc.Length -gt 110) { $qc.Substring(0, 107) + '...' } else { $qc } } } -AutoSize | Out-String -Width 260 | Write-Output
   }
 }
 function ConvertTo-V2Json($v) {

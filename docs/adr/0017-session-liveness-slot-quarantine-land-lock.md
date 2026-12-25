@@ -392,3 +392,58 @@ Rejected:
 - On the previous engine E5-E7 fail 7 checks (all refused up front). With the green-skip guard removed (mutant) E7
   fails: the gate is skipped and the push is refused.
 - E4 (no check declared) is unchanged: refused up front, exit 12.
+
+## Addendum 2026-12-25 (BROKEN slots): a tree no lease can set up is quarantined on sight, before any lease fails on it
+
+### Context
+
+- B2 (suite `slot quarantine` Q12) quarantined such a slot only AFTER the first lease handed it had failed: Backup-Slot
+  threw "no valid HEAD", or Initialize-Slot threw "not a worktree of <main>". Every broken tree cost one failed lease.
+- A slot directory holding its own clone (a `.git` DIRECTORY) was never quarantined at all. It reads as a clean tree,
+  so the failure path did not quarantine it, and every lease handed it failed ("directory exists but is not a worktree").
+- The coordinator asked (cb77b29d's report): skip invalid slots and report them as BROKEN.
+
+### Decision
+
+- **A broken tree is recognized before any setup, from the file system alone.** `Get-SlotBrokenReason` (no git spawn,
+  so the allocator can ask it for every free candidate of every lease) names why a slot directory can never be set up
+  as a worktree of the shared clone:
+  - it holds entries but no `.git`. What Initialize-Slot discards (node_modules, .copilot-tmp) does not count, and an
+    EMPTY directory is still set up as before (Q7);
+  - its `.git` is a directory: a separate clone, not a worktree of the shared clone;
+  - its `.git` file names no gitdir, a gitdir that is gone, or a gitdir without HEAD.
+- **Such a slot (task, pinned, scratch) is quarantined for its last holder, as BROKEN, files kept.** The quarantine cause
+  starts with `BROKEN:`; `slot-broken` is journaled once per slot per process. An unnamed lease skips it and takes the
+  next slot. A lease that names it is refused at once, exit 3, with the reason. Its holder gets it back AS IT IS only by
+  naming it: an unnamed lease asks for a slot it can work in.
+- **A BROKEN quarantine is not lifted automatically while the tree is still broken**: not as "clean" (a standalone clone
+  reads clean), not by the abandonment valve. It ends when the directory is repaired or removed, or by hand
+  (`agentq quarantine -Lift`, backed up first, as before).
+- `status` caps the quarantine cause at 110 characters so its column always fits: `Format-Table -AutoSize` drops a
+  column that does not, and a long BROKEN reason (a deep path) took the label with it. `agentq quarantine` and `who`
+  print the cause whole.
+
+Rejected: a separate BROKEN state recomputed on every read, with no record. The B2 quarantine already gives a
+broken tree what it needs - out of allocation, shown by status, `who` and `agentq quarantine`, the holder told,
+never lifted blind - and a second mechanism would have to repeat all of it.
+
+### Consequences
+
+- No lease fails on a broken tree any more; the first one handed it used to.
+- Contract change: a lease that NAMES a broken tree is refused before setup (exit 3, BROKEN and why) instead of failing
+  inside it, and no `lease-failed` row is written for it (Q12a, Q12c).
+- Land, pre-gate and release slots are unchanged: they are machinery, reset by design, never quarantined.
+- No format change: the record is the B2 quarantine record; `slot-broken` is a new journal event.
+
+### Tests
+
+Suite `slot quarantine`:
+- Q12 (contract updated): a lease naming a tree whose `.git` names a gone gitdir is refused before setup (exit 3, BROKEN
+  and why) with no `lease-failed`; the slot is quarantined with its files; the next lease is refused as QUARANTINED;
+  it is never lifted blind.
+- Q14 (new): an unnamed lease skips a tree with files and no `.git` and a standalone clone (both untouched for an hour,
+  so the fresh-work rule is not what keeps them out) and gets scratch-3, with no failed lease; both are quarantined as
+  BROKEN with their files kept; the clean clone stays quarantined on the next lease; status shows BROKEN.
+- On the previous engine 6 checks fail (Q12a, Q12c, Q14a-d): the named lease fails inside setup, and the unnamed leases
+  are handed the broken trees and fail - the second one on the standalone clone the release never quarantined. With the
+  lift guard removed (mutant) Q14c fails: the clean clone is lifted.
