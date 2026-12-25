@@ -3601,17 +3601,69 @@ function Write-LandEmptyRefusal([object]$er, [string]$b, [string]$ref, [string]$
 # 23.0.0 in the slot vs 23.1.0 in the branch -> TS2322 on the ApiVersion literal; the land gate does not
 # typecheck, so it ran 103/103 green). Install the merged lockfile in the land slot before the gate.
 # AGENTQ_NO_LAND_INSTALL=1 opts out (journaled), like the other land escapes.
+#
+# F3 (2026-12-25, coordinator ba444d3f; ADR 0024 section 2): the install is decided by a STAMP, not only by the
+# topic's diff. Every successful install writes `git rev-parse --git-path agentq-deps.json` in the land slot:
+# {lockfiles: {path: blob}, at, session, cmd}. A stamp that names other blobs than HEAD's lockfiles means the
+# slot's deps lag (an opted-out or env-blocked install, a hand edit) and the install runs even when the topic
+# changed no lockfile. A repo with no stamp yet keeps the old trigger (a lockfile in the topic's diff), so the
+# change never adds an install a restricted process could fail on - except a repo that declares
+# landInstallInGate, which installs on no stamp because a 448 is skipped for it anyway.
+# Under os error 448 (Windows RedirectionGuard: a restricted process cannot start pnpm) an install is SKIPPED only
+# for a repo whose config landInstallInGate.<repo> is a JSON true - its gate installs the exact lockfile itself
+# (codai's cloud gate does). The skip is journalled (land-install-envblocked), the stamp is left stale so the next
+# unrestricted land resyncs, and $script:LandDepsStale makes the gate's PASS count only from a cloud run that
+# attested the exact tree (a gate run here would judge stale deps): otherwise exit 10.
+$script:LandLockRx = '(^|/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$'
+function Get-LandLockBlobs([string]$wt) {
+  $m = [ordered]@{}
+  foreach ($l in @(& git -C $wt ls-files -s -- ':(glob)**/pnpm-lock.yaml' ':(glob)**/package-lock.json' ':(glob)**/yarn.lock' 2>$null)) {
+    if ("$l" -match '^\d+ ([0-9a-f]{40,64}) 0\t(.+)$') { $m[$Matches[2]] = $Matches[1] }
+  }
+  $m
+}
+function Get-LandDepsStampFile([string]$wt) {
+  $rel = "$(& git -C $wt rev-parse --git-path agentq-deps.json 2>$null)".Trim()
+  if (-not $rel) { return '' }
+  if ([IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path $wt $rel }
+}
+# Only a JSON true declares it: "true", 1 or a global flag do not.
+function Test-LandInstallInGate([string]$repoName) {
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landInstallInGate')) { $c['landInstallInGate'] } else { $null }
+  if (-not ($m -is [Collections.IDictionary]) -or -not $m.Contains($repoName)) { return $false }
+  ($m[$repoName] -is [bool]) -and $m[$repoName]
+}
 function Restore-LandDeps([object]$repo, [string]$wt, [string]$baseRev) {
-  if ($env:AGENTQ_NO_LAND_INSTALL -eq '1' -or -not $baseRev) { return $true }
+  $script:LandDepsStale = $null
   $res = "land:$($repo.Name)"
-  $locks = @(& git -C $wt diff --name-only "$baseRev" HEAD 2>$null | Where-Object { $_ -match '(^|/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$' })
-  if (-not $locks.Count) { return $true }
+  $want = Get-LandLockBlobs $wt
+  if (-not $want.Count) { return $true }
+  $changed = @(if ($baseRev) { & git -C $wt diff --name-only "$baseRev" HEAD 2>$null | Where-Object { $_ -match $script:LandLockRx } })
+  $declared = Test-LandInstallInGate $repo.Name
+  $stampFile = Get-LandDepsStampFile $wt
+  $stamp = $null
+  if ($stampFile -and [IO.File]::Exists($stampFile)) { try { $stamp = [IO.File]::ReadAllText($stampFile) | ConvertFrom-Json -AsHashtable -DateKind String } catch { $stamp = $null } }
+  $had = if ($stamp -and ($stamp['lockfiles'] -is [Collections.IDictionary])) { $stamp['lockfiles'] } else { $null }
+  $stale = @()
+  if ($had) { $stale = @(@($want.Keys | Where-Object { "$($had[$_])" -ne "$($want[$_])" }) + @($had.Keys | Where-Object { -not $want.Contains($_) })) }
+  $why = if ($changed.Count) { "lockfile changed ($($changed -join ', '))" }
+    elseif ($stale.Count) { "the land slot's deps were installed for another lockfile ($($stale -join ', '); install stamp of $($stamp['at']))" }
+    elseif (-not $had -and $declared) { 'the land slot has no install stamp yet' }
+    else { '' }
+  if (-not $why) { return $true }
+  $locks = @($(if ($changed.Count) { $changed } elseif ($stale.Count) { @($stale | Where-Object { $want.Contains($_) }) } else { @($want.Keys) }))
+  if (-not $locks.Count) { $locks = @($want.Keys) }
+  if ($env:AGENTQ_NO_LAND_INSTALL -eq '1') {
+    Write-Journal @{ event = 'land-install-skipped'; resource = $res; reason = "AGENTQ_NO_LAND_INSTALL=1 - $why; the install stamp stays stale"; paths = @($locks); repo = $repo.Name }
+    return $true
+  }
   $argv = if (@($locks | Where-Object { $_ -match '(^|/)pnpm-lock\.yaml$' }).Count) { @('pnpm', 'install', '--frozen-lockfile', '--prefer-offline') }
     elseif (@($locks | Where-Object { $_ -match '(^|/)package-lock\.json$' }).Count) { @('npm', 'ci') }
     else { @('yarn', 'install', '--immutable') }
   $cmd = $argv -join ' '
-  [Console]::Out.WriteLine("land: lockfile changed ($($locks -join ', ')) - running '$cmd' in the land slot before the gate")
-  Write-Journal @{ event = 'land-install'; resource = $res; reason = "$cmd ($($locks -join ', '))"; repo = $repo.Name }
+  [Console]::Out.WriteLine("land: $why - running '$cmd' in the land slot before the gate")
+  Write-Journal @{ event = 'land-install'; resource = $res; reason = "$cmd ($($locks -join ', ')): $why"; repo = $repo.Name }
   $exe = $argv[0]; $rest = @($argv | Select-Object -Skip 1)
   $sw = [Diagnostics.Stopwatch]::StartNew(); $code = 0; $out = @()
   Push-Location -LiteralPath $wt
@@ -3619,11 +3671,18 @@ function Restore-LandDeps([object]$repo, [string]$wt, [string]$baseRev) {
   $sec = [int][math]::Round($sw.Elapsed.TotalSeconds)
   if ($code) {
     $tail = (@($out | Select-Object -Last 8) -join ' | ')
+    if ($declared -and (($out -join "`n") -match 'untrusted mount point|os error 448')) {
+      $script:LandDepsStale = [pscustomobject]@{ lockfiles = $want; why = $why }
+      Write-Journal @{ event = 'land-install-envblocked'; resource = $res; exit = $code; durSec = $sec; lockfiles = $want; reason = "$cmd could not run in this process (os error 448): $($tail.Substring(0, [math]::Min(400, $tail.Length)))"; repo = $repo.Name }
+      [Console]::Error.WriteLine("land: '$cmd' cannot run in this process (os error 448, a host mitigation) - the land slot's deps stay STALE and the install stamp is not advanced. landInstallInGate.$($repo.Name): its gate installs the exact lockfile itself, so the land goes on, and the gate's PASS counts only from a cloud run that attested this tree.")
+      return $true
+    }
     Write-Journal @{ event = 'land-install-failed'; resource = $res; exit = $code; durSec = $sec; reason = $tail.Substring(0, [math]::Min(500, $tail.Length)); repo = $repo.Name }
     [Console]::Error.WriteLine("land: '$cmd' failed ($code) in the land slot - nothing gated, nothing pushed. Fix the lockfile on the topic and land again (AGENTQ_NO_LAND_INSTALL=1 skips this).")
     $out | Select-Object -Last 8 | ForEach-Object { [Console]::Error.WriteLine("  install: $_") }
     return $false
   }
+  if ($stampFile) { try { Write-JsonAtomic $stampFile ([ordered]@{ lockfiles = $want; at = (Iso (Now)); session = $Session; cmd = $cmd }) } catch {} }
   Write-Journal @{ event = 'land-install-ok'; resource = $res; durSec = $sec; reason = $cmd; repo = $repo.Name }
   return $true
 }
@@ -5317,6 +5376,13 @@ function Invoke-LandSet([object[]]$set) {
           }
         }
       }
+      # F3 (ADR 0024 section 2): with the land slot's deps stale (an env-blocked install), only a verdict a cloud run
+      # attested for this exact tree may skip the gate; any other green entry could come from a run on stale deps.
+      if ($green -and $script:LandDepsStale -and "$($green['verified'])" -ne 'attest') {
+        Write-Journal @{ event = 'land-gate-green-stale-deps'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']) ($($green['where']), verified '$($green['verified'])'), but the land slot's deps are stale (os error 448) and only a cloud run that attested this tree counts - running the gate"; repo = $repo.Name }
+        Write-Output "land: tree $(Short $gateTree 12) already passed '$Gate', but not in a cloud run that attested it, and this land slot's deps are stale - running the gate"
+        $green = $null
+      }
       if ($green) {
         Write-Journal @{ event = 'land-gate-skipped-green'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']) ($($green['where']))"; repo = $repo.Name }
         Write-Output "land: gate skipped for $names - tree $(Short $gateTree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
@@ -5353,6 +5419,13 @@ function Invoke-LandSet([object[]]$set) {
           Write-Journal @{ event = 'land-gate-untrusted'; resource = $res; branch = $names; tree = $gateTree; exit = $gx; attested = @($inEv.attested); jobs = @($inEv.jobs); why = "$($inEv.why)"; paths = @($picked | ForEach-Object { $_.branch }); reason = $Gate; repo = $repo.Name }
           [Console]::Error.WriteLine("land: NOT pushed - the gate's verdict (exit $gx) is not about the tree this land pushes ($(Short $gateTree 12)): $($inEv.why). Nothing is quarantined; land again.")
           $o.failExit = 6; return
+        }
+        # F3 (ADR 0024 section 2): a gate that ran in THIS process judged the land slot's stale deps - its verdict, pass
+        # or fail, proves nothing about the tree. Fail closed before the red/infra read, so nothing is quarantined.
+        if ($script:LandDepsStale -and "$($inEv.how)" -ne 'attest') {
+          Write-Journal @{ event = 'land-deps-stale-local-gate'; resource = $res; branch = $names; tree = $gateTree; exit = $gx; how = "$($inEv.how)"; paths = @($picked | ForEach-Object { $_.branch }); reason = "the land slot's deps are stale ($($script:LandDepsStale.why); the install could not run here: os error 448) and the gate ran without a cloud run attesting tree $(Short $gateTree 12)"; repo = $repo.Name }
+          [Console]::Error.WriteLine("land: NOT pushed - the land slot's deps are stale (the install could not run in this process: os error 448), and the gate ran here instead of in a cloud run that attested tree $(Short $gateTree 12). A gate on stale deps proves nothing either way, so nothing is quarantined: land again once the gate can run in the cloud, or from an unrestricted process.")
+          $o.failExit = 10; return
         }
         if ($gx) {
           # Classify the in-queue failure exactly as the pre-gate does (Get-GateFailureKind): this is the
@@ -5399,6 +5472,13 @@ function Invoke-LandSet([object[]]$set) {
         }
       }
       $greenForPush = $gateTree
+    }
+    # F3 (ADR 0024 section 2): landInstallInGate says the GATE installs the exact lockfile; with no gate configured,
+    # nothing would judge this tree on fresh deps.
+    if (-not $Gate -and $script:LandDepsStale) {
+      Write-Journal @{ event = 'land-deps-stale-local-gate'; resource = $res; branch = $names; how = 'no-gate'; paths = @($picked | ForEach-Object { $_.branch }); reason = "the land slot's deps are stale (os error 448) and no land gate is configured to install the exact lockfile"; repo = $repo.Name }
+      [Console]::Error.WriteLine("land: NOT pushed - the land slot's deps are stale (os error 448) and this repo has no land gate to install the exact lockfile; landInstallInGate needs one.")
+      $o.failExit = 10; return
     }
     # Repo-owned land finalize (ADR 0003 W3, changelog fragments): assembles changes/*.md into ONE
     # chore(release) commit on the CURRENT origin/<onto>, so two topics never claim the same version.
