@@ -29,11 +29,16 @@
   agentq-config.json is MERGED, never replaced: keys the installed copy already has keep their local
   value (slot counts, workspaces), new keys are added from the checkout (2026-10-19, twice: an install
   silently shrank the live slot caps).
+  -AcceptConfigChange a,b   (ADR 0025) the merge can still CHANGE an existing live key - an array grows, a
+                landGate is checkout-owned, a shape change propagates - and the live copy is where deliberate
+                mitigations live. Such an install is REFUSED (exit 4, nothing written, nothing gated) unless every
+                changed key is named here by its exact dotted path, as the refusal and -Check print it
+                (e.g. landHookToolchainPaths.codai). Accepted changes are printed and recorded in the manifest.
   bin/agentq-install.json records what was installed (source dir, commit, SHA-256 per file);
   `agentq doctor` compares the live files against it.
   AGENTQ_INSTALL_DIR overrides the destination (tests).
 #>
-param([switch]$Check, [switch]$SkipTests, [switch]$Full, [string[]]$Suites, [switch]$RepoSuites, [int]$Parallel = 4, [switch]$Foreground, [switch]$Force)
+param([switch]$Check, [switch]$SkipTests, [switch]$Full, [string[]]$Suites, [switch]$RepoSuites, [int]$Parallel = 4, [switch]$Foreground, [switch]$Force, [string[]]$AcceptConfigChange)
 $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
 $cfgKey = 'bin\agentq-config.json'
@@ -614,6 +619,40 @@ function Get-MergedConfig([string]$from, [string]$to) {
   if (-not (@($script:CfgAdded).Count + @($script:CfgChanged).Count)) { return $null }
   ($o | ConvertTo-Json -Depth 8) + "`n"
 }
+# --- config guard (begin) -------------------------------------------------------------------------
+# (g) 2026-12-25 (coordinator ba444d3f; ADR 0025). The merge above CHANGES keys the live copy already has - an array
+# grows (3c), landGate is checkout-owned (3d), a shape change propagates (3e) - and each of those used to land with
+# nothing but an `added ... +=` / `changed ...` line. The live copy is where deliberate mitigations live: at the P1
+# install `landHookToolchainPaths.codai` was emptied to [] by hand, and the next install's union would have put
+# apps/**, packages/** straight back. Get-ConfigKeyChanges judges the merge's RESULT, not its rules, so a future rule
+# cannot slip past it: every EXISTING live key the merged config drops, or holds a different value for (maps compared
+# key by key, anything else by its compact JSON), is a finding named by its dotted path. A NEW key is never a finding.
+function Get-ConfigJsonValue($v) { ConvertTo-Json -InputObject $v -Depth 8 -Compress }
+function Get-ConfigKeyChanges([string]$prefix, $live, $merged) {
+  foreach ($k in @($live.Keys)) {
+    $path = if ($prefix) { "$prefix.$k" } else { "$k" }
+    if (-not $merged.Contains($k)) { [pscustomobject]@{ path = $path; kind = 'dropped'; from = (Get-ConfigJsonValue $live[$k]); to = '(absent)' }; continue }
+    $lv = $live[$k]; $mv = $merged[$k]
+    if ($lv -is [Collections.IDictionary] -and $mv -is [Collections.IDictionary]) { Get-ConfigKeyChanges $path $lv $mv; continue }
+    $a = Get-ConfigJsonValue $lv; $b = Get-ConfigJsonValue $mv
+    if ($a -cne $b) { [pscustomobject]@{ path = $path; kind = 'changed'; from = $a; to = $b } }
+  }
+}
+function Format-ConfigChange($c) {
+  if ($c.kind -eq 'dropped') { return "would DROP the existing key $($c.path) (live $($c.from))" }
+  "would CHANGE the existing key $($c.path): live $($c.from) -> $($c.to)"
+}
+# --- config guard (end) ---
+# The merge exactly as the copy step runs it, diffed against the live file it would replace. The merge's own report
+# lists ($script:CfgAdded/CfgChanged) belong to the copy step, so they are put back as they were.
+function Get-ConfigGuardChanges([string]$from, [string]$to) {
+  $s = Get-Content -LiteralPath $from -Raw | ConvertFrom-Json -AsHashtable
+  $d = Get-Content -LiteralPath $to -Raw | ConvertFrom-Json -AsHashtable
+  $live = Get-Content -LiteralPath $to -Raw | ConvertFrom-Json -AsHashtable
+  $keepAdded = $script:CfgAdded; $keepChanged = $script:CfgChanged
+  try { $merged = Merge-ConfigMap '' $d $s } finally { $script:CfgAdded = $keepAdded; $script:CfgChanged = $keepChanged }
+  @(Get-ConfigKeyChanges '' $live $merged)
+}
 # --- green record freshness (begin) ---------------------------------------------------------------
 # Is <Path> a full-green record written less than MaxHours ago? ps/tests/run-all.ps1 writes it and the
 # install below reads it to skip a repeat of the exact content. `at` comes back from ConvertFrom-Json
@@ -685,10 +724,27 @@ foreach ($k in $outMap.Keys) {
   $b = Join-Path $dst $outMap[$k]
   if (-not (Test-Path -LiteralPath $b) -or (Get-FileHash -LiteralPath $a).Hash -ne (Get-FileHash -LiteralPath $b).Hash) { $outDrift += $k }
 }
+# (g) the config-union guard (ADR 0025), judged BEFORE -Check reports and BEFORE the test gate: a refused install costs
+# seconds, writes nothing and gates nothing. It only ever refuses; what the merge writes is unchanged.
+$cfgChanges = @()
+$cfgLive = Join-Path $dst $map[$cfgKey]
+if (($drift -contains $cfgKey) -and (Test-Path -LiteralPath $cfgLive)) { $cfgChanges = @(Get-ConfigGuardChanges (Join-Path $src $cfgKey) $cfgLive) }
+$cfgAccept = @($AcceptConfigChange | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$cfgChangedPaths = @($cfgChanges | ForEach-Object { "$($_.path)" })
+$cfgUnaccepted = @($cfgChanges | Where-Object { $cfgAccept -notcontains "$($_.path)" })
+$cfgAccepted = @($cfgChanges | Where-Object { $cfgAccept -contains "$($_.path)" })
 if ($Check) {
+  foreach ($c in $cfgChanges) { "CONFIG: the merge $(Format-ConfigChange $c) - an install refuses it unless -AcceptConfigChange $($c.path)" }
   if ($drift -or $outDrift) { "DRIFT: $((@($drift) + @($outDrift | ForEach-Object { "out:$_" })) -join ', ')"; exit 1 }
   'in sync'; exit 0
 }
+foreach ($p in @($cfgAccept | Where-Object { $cfgChangedPaths -notcontains $_ })) { "config: -AcceptConfigChange $p matches no change in this install (ignored)" }
+if ($cfgUnaccepted.Count) {
+  foreach ($c in $cfgUnaccepted) { [Console]::Error.WriteLine("install: the config merge $(Format-ConfigChange $c)") }
+  [Console]::Error.WriteLine("install: REFUSED - the merge of $($map[$cfgKey]) would drop or change $($cfgUnaccepted.Count) EXISTING live key(s) (above). A live value can be a deliberate mitigation (ADR 0025), and only the person installing can say it is stale. If every change is intended, re-run with -AcceptConfigChange $(@($cfgUnaccepted | ForEach-Object { $_.path }) -join ','). Nothing was written and nothing was gated.")
+  exit 4
+}
+foreach ($c in $cfgAccepted) { "config: ACCEPTED $($c.path): live $($c.from) -> $($c.to) (-AcceptConfigChange)" }
 if (-not $SkipTests) {
   if ($RepoSuites -and $Suites) { throw 'install: pass either -Suites or -RepoSuites, not both' }
   # Serialize with other installs (2026-11-25). Three installs ran the FULL suite at once, each with
@@ -853,6 +909,8 @@ foreach ($k in $map.Keys) { if ($k -ne $cfgKey) { $files[$map[$k]] = (Get-FileHa
 $sha = "$(& git -C $src rev-parse HEAD 2>$null)".Trim()
 $dirty = [bool]@(& git -C $src status --porcelain -- . 2>$null | Where-Object { $_ }).Count
 $manifest = [ordered]@{ src = $src; sha = $sha; dirty = $dirty; at = [DateTime]::UtcNow.ToString('o'); files = $files }
+# ADR 0025: what this install changed in existing live config keys, and that it was accepted (the backup has the before)
+if ($cfgAccepted.Count) { $manifest['configAccepted'] = @($cfgAccepted | ForEach-Object { "$($_.path): $($_.from) -> $($_.to)" }) }
 $mf = Join-Path $dst 'bin\agentq-install.json'
 [IO.File]::WriteAllText("$mf.new", ($manifest | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false)); Move-Item "$mf.new" $mf -Force
 if ($env:AGENTQ_INSTALL_DIR) { "install: $($drift.Count + $outDrift.Count) file(s) into $dst; backup in $bk"; exit 0 }

@@ -10,6 +10,9 @@ land, cloud execution, bounded background jobs, SLO accounting. One clone, many 
 - Installed to `C:\Users\vladu\.copilot\` by `pwsh -NoProfile -File ps/install.ps1 [-Suites <names>]`.
   NEVER hand-edit the installed copies - they are artefacts; `ps/install.ps1 -Check` reports drift.
   `ps/install.ps1` runs the suites against this checkout first and REFUSES to install on red.
+  It also REFUSES (exit 4, nothing written) when its config merge would drop or change an EXISTING live key of
+  `agentq-config.json` (ADR 0025): a live value can be a deliberate mitigation. `-Check` lists each such key; accept
+  only the ones you mean, by exact path: `-AcceptConfigChange gateSuites.agentq,landHookToolchainPaths.codai`.
 - Docs: `README.md` (CLI surface + exit codes), `docs/agent-contract.md`, `docs/adr/0014-scheduler-bottlenecks.md`
   (fair share, commit/push split), `docs/adr/0010-git-autosync-architecture.md`,
   `docs/ops/repo-readiness-*.md`. Write an ADR for any architectural decision.
