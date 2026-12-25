@@ -53,6 +53,11 @@ foreach ($code in @(2, 3, 7, 64, 65, 124, 137)) {
 }
 $r = K 64 1 @() ''
 Check 'A: exit 64 is infra in 1s too (the old rule only excused <=5s)' ($r.kind -eq 'infra') "got: $($r.kind)"
+# F1/F3 (2026-12-25): 66 = the cloud run's evidence is incomplete (the runner's final log upload did not land: run
+# 20261225-101415-437f97 returned exit 0 with its log cut inside build-perf). The gate never proved a verdict, so it
+# is the machinery: a red verdict would quarantine a green topic for 6 h for a lost upload.
+$r = K 66 190 @() "CLOUD-LAND-GATE: cloud evidence incomplete (no '[devcloud] exit' trailer) - re-run, this is not a failure of your change"
+Check 'A: exit 66 (cloud evidence incomplete) is infra, never red' ($r.kind -eq 'infra') "got: $($r.kind) / $($r.why)"
 # The patterns must NOT over-match: a log that merely mentions a timeout word is still a content verdict.
 $r = K 1 240 @() 'the gate ran with -TimeoutMin 5 and then reported 2 failures'
 Check 'A: a bare "TimeoutMin" mention does NOT become infra' ($r.kind -eq 'red') "got: $($r.kind)"

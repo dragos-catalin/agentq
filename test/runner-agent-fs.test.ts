@@ -51,6 +51,7 @@ interface Result {
     host: string;
     cancelled?: boolean;
     reason?: string;
+    logComplete?: boolean;
     mismatch?: {
         tree?: { expected: string; actual: string | null };
         deltaDigest?: { expected: string; actual: string };
@@ -618,5 +619,81 @@ describe("runner-agent on the fs transport (lane spec v2)", () => {
         await L.transport.put("ws/local/heartbeat", "{}");
         expect(fs.readFileSync(path.join(L.fsRoot, "heartbeat"), "utf8")).toBe("{}");
         expect(await L.transport.get("heartbeat")).toEqual(Buffer.from("{}"));
+    });
+});
+
+// F2 (2026-12-25, coordinator ba444d3f): the log is the run's evidence, and its last line is the runner's own
+// `[devcloud] exit <n>`. Run 20261225-101415-437f97 (EB1, ws-codai-b2) published result.json exit 0 while the log the
+// bucket kept stopped INSIDE the build-perf step: every flush fired its own PUT without waiting for the previous one,
+// so an older, slower upload could land last, and a failed final upload was swallowed before the result went out
+// (25 of 1711 exit-0 runs in 7 days). The transport below delays or fails log PUTs; the body is taken at call time,
+// exactly as an in-flight request to the bucket carries the bytes it was sent with.
+describe("runner-agent log evidence (F2)", () => {
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    type FsT = ReturnType<typeof fsTransport>;
+    // slowMs delays every log PUT that is not the final one; failFinal fails the final one that many times (-1 = always).
+    function logTransport(inner: FsT, o: { slowMs?: number; failFinal?: number }) {
+        let failsLeft = o.failFinal ?? 0;
+        let finals = 0;
+        const t: FsT = {
+            ...inner,
+            put: async (key: string, body: string | Uint8Array, type?: string) => {
+                if (!key.endsWith("/log")) return inner.put(key, body, type);
+                const text = typeof body === "string" ? body : Buffer.from(body).toString("utf8");
+                if (/\[devcloud\] exit \d+/.test(text)) {
+                    finals++;
+                    if (failsLeft !== 0) {
+                        if (failsLeft > 0) failsLeft--;
+                        throw new Error("GCS PUT jobs/x/log -> 429 rateLimitExceeded (test)");
+                    }
+                    return inner.put(key, body, type);
+                }
+                if (o.slowMs) await sleep(o.slowMs);
+                return inner.put(key, body, type);
+            },
+        };
+        return { t, finals: () => finals };
+    }
+    const endsWithTrailer = (log: string, exit: number) => new RegExp(`\\[devcloud\\] exit ${exit}\\s*$`).test(log);
+
+    it("lands the final log last: an older, slower upload never overwrites it", { timeout: 120_000 }, async () => {
+        const L = lane("f2-order");
+        const client = clientRepo(path.join(L.base, "client"));
+        const job = submit(L.fsRoot, client, {
+            cmd: "for i in 1 2 3 4 5 6 7 8 9 10; do echo tick $i; sleep 0.5; done; exit 7",
+            argv: ['1..10 | ForEach-Object { "tick $_"; Start-Sleep -Milliseconds 500 }; exit 7'],
+        });
+        const lt = logTransport(L.transport, { slowMs: 6000 });
+        expect(await runOnce(lt.t, L.opts)).toEqual({ state: "ran", id: job.id, exit: 7 });
+        // whatever upload was still in flight lands now, as it would in the bucket
+        await sleep(7000);
+        const log = readLog(L.fsRoot, job.id);
+        expect(log).toContain("tick 10");
+        expect(endsWithTrailer(log, 7)).toBe(true);
+        expect(readResult(L.fsRoot, job.id).logComplete).toBeUndefined();
+    });
+
+    it("retries a failed final log upload before it publishes the result", { timeout: 120_000 }, async () => {
+        const L = lane("f2-retry");
+        const client = clientRepo(path.join(L.base, "client"));
+        const job = submit(L.fsRoot, client, { cmd: "echo done; exit 7", argv: ['"done"; exit 7'] });
+        const lt = logTransport(L.transport, { failFinal: 2 });
+        expect(await runOnce(lt.t, L.opts)).toEqual({ state: "ran", id: job.id, exit: 7 });
+        expect(lt.finals()).toBe(3);
+        expect(endsWithTrailer(readLog(L.fsRoot, job.id), 7)).toBe(true);
+        expect(readResult(L.fsRoot, job.id).logComplete).toBeUndefined();
+    });
+
+    it("says so in the result when the final log upload never lands", { timeout: 120_000 }, async () => {
+        const L = lane("f2-lost");
+        const client = clientRepo(path.join(L.base, "client"));
+        const job = submit(L.fsRoot, client, { cmd: "echo done; exit 7", argv: ['"done"; exit 7'] });
+        const lt = logTransport(L.transport, { failFinal: -1 });
+        expect(await runOnce(lt.t, L.opts)).toEqual({ state: "ran", id: job.id, exit: 7 });
+        expect(lt.finals()).toBe(4);
+        const r = readResult(L.fsRoot, job.id);
+        expect(r.exit).toBe(7);
+        expect(r.logComplete).toBe(false);
+        expect(endsWithTrailer(readLog(L.fsRoot, job.id), 7)).toBe(false);
     });
 });

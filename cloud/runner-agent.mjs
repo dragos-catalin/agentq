@@ -818,13 +818,44 @@ async function runJob(spec) {
         out.push(s);
         dirty = true;
     };
-    const flush = async (force = false) => {
-        if (!dirty || (!force && Date.now() - lastFlush < 2000)) return;
-        dirty = false;
+    // F2 (2026-12-25, coordinator ba444d3f): the log is the run's EVIDENCE, one object that every flush overwrites.
+    // The flushes used to fire their PUTs without waiting for each other, so an older, slower upload could land after
+    // a newer one: run 20261225-101415-437f97 published result.json exit 0 while the log the bucket kept stopped
+    // INSIDE build-perf (25 of 1711 exit-0 runs in 7 days). Now every upload runs on one chain, at most one waits
+    // behind the one in flight, and each takes the log as it is when it STARTS - a later upload carries at least
+    // what an earlier one did, so an older one can never land last.
+    let logChain = Promise.resolve();
+    let logQueued = false;
+    const putLog = (body) => store.put(`jobs/${spec.id}/log`, body, "text/plain; charset=utf-8");
+    const flush = (force = false) => {
+        if (!dirty || (!force && Date.now() - lastFlush < 2000)) return logChain;
         lastFlush = Date.now();
-        await store
-            .put(`jobs/${spec.id}/log`, out.join(""), "text/plain; charset=utf-8")
-            .catch((e) => log("log flush", e.message));
+        if (logQueued) return logChain;
+        logQueued = true;
+        logChain = logChain.then(async () => {
+            logQueued = false;
+            dirty = false;
+            await putLog(out.join("")).catch((e) => log("log flush", e.message));
+        });
+        return logChain;
+    };
+    // The LAST upload - the one carrying the runner's own `[devcloud] exit <n>` - goes after every earlier one has
+    // landed, and is retried: the bucket takes one write per second per object, and a failure here used to be
+    // swallowed while the result was published anyway. Returns whether it landed; if not, the result says
+    // `logComplete: false`, so no reader takes the exit code for a proven verdict.
+    const finalFlush = async () => {
+        await logChain;
+        for (let attempt = 1; attempt <= 4; attempt++) {
+            if (attempt > 1) await new Promise((r) => setTimeout(r, 1100 * 2 ** (attempt - 2)));
+            dirty = false;
+            try {
+                await putLog(out.join(""));
+                return true;
+            } catch (e) {
+                log("final log flush", `attempt ${attempt} of 4:`, e.message);
+            }
+        }
+        return false;
     };
     const step = (cmd, args, o = {}) => {
         if (cancelled) {
@@ -929,8 +960,8 @@ async function runJob(spec) {
             `[devcloud] REFUSED (${reason}): spec v=${JSON.stringify(spec.v ?? null)}, this runner runs v ${SPEC_VERSIONS.join(", ")} - nothing was run\n`,
         );
         append("\n[devcloud] exit 64\n");
-        await flush(true);
-        return publish(64, false, { reason });
+        const refusedLogLanded = await finalFlush();
+        return publish(64, false, { reason, ...(refusedLogLanded ? {} : { logComplete: false }) });
     }
     // Accepted: from here until its result is published, the job says it is alive (never for a refused spec).
     await startAlive(spec.id);
@@ -1165,8 +1196,8 @@ async function runJob(spec) {
         append("\n[devcloud] exit 125 (cancelled by the client)\n");
     }
     append(`\n[devcloud] exit ${exit}\n`);
-    await flush(true);
-    return publish(exit, cancelled, refusal ?? {});
+    const logLanded = await finalFlush();
+    return publish(exit, cancelled, { ...(refusal ?? {}), ...(logLanded ? {} : { logComplete: false }) });
 }
 
 // Busy = any login session (`who`, or an sshd session process: covers notty sessions such as VS Code Remote-SSH and `gcloud compute ssh --command`) or 1-min load above devcloud-busy-load.

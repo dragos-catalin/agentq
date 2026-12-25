@@ -97,7 +97,10 @@ runners can share one queue. FS: see [Transports](#transports) - same guarantee,
 7. `pnpm install --frozen-lockfile --prefer-offline` only when the sha256 of `pnpm-lock.yaml`
    differs from the last install in that checkout (skipped with `noInstall`).
 8. Run `cmd` with the timeout (process group killed, exit 124).
-9. Flush the log, publish `result.json`, delete `jobs/<id>/alive`.
+9. Flush the log, publish `result.json`, delete `jobs/<id>/alive`. The log's last line is the runner's own
+   `[devcloud] exit <n>`. Every log upload runs on one chain (an older upload can never land after a newer
+   one), and the final one is retried (4 attempts, 1.1/2.2/4.4 s apart - the bucket allows one write per
+   second per object) before `result.json` is published.
 
 A v1 spec runs exactly as before: v2 fields on it are ignored (the attestation is still reported).
 
@@ -131,6 +134,10 @@ cancel is reported as the cancel too (its `reason` is kept).
 - A refusal adds `reason` (`unsupported spec version`, `unreadable spec`, `delta digest mismatch`,
   `tree mismatch`, `tree unverifiable`) and, for 65, `mismatch` (`{deltaDigest|tree: {expected, actual}}`,
   `untracked: {count, sample}`). `cancelled: true` marks a client cancel (exit 125).
+- `logComplete: false` (2026-12-25): the final log upload never landed, so the log does not carry the
+  `[devcloud] exit` trailer and the exit code is not backed by its evidence. Absent when the log landed.
+  The client never counts an exit 0 whose log lacks the trailer as a pass, with or without this field: it
+  re-reads the log (3 x 2 s) and then exits `66` (evidence incomplete, re-run).
 - Published **create-only**: GCS `ifGenerationMatch=0` (412 = it already exists), FS `open(..., 'wx')`
   (EEXIST). A second writer - a duplicate run, a runner back late from a partition - never replaces a
   published result; it only logs that it found one.

@@ -128,5 +128,51 @@ Check '(f) a second target that IS the first file is not written twice' ($(Save-
 Check '(f) a second target with no journal is announced, never fatal' ($(Save-CloudEvidence -RepoDir $repoE -JobId '20261203-000001-abcdef' -Log 'x' -ExitCode 0 -TotalSec 1 -Purpose 'p' -AlsoDir (Join-Path $tmp 'repo-absent')).journalAlsoSkipped -match 'no docs') ''
 Check '(f) with no second target nothing is claimed' ($(Save-CloudEvidence -RepoDir $repoE -JobId '20261203-000002-abcdef' -Log 'x' -ExitCode 0 -TotalSec 1 -Purpose 'p').journalAlsoPath -eq '') ''
 
+# ---- G: F1 (2026-12-25) - an exit 0 is a verdict only when the log proves it ------------------------
+# Run 20261225-101415-437f97 (EB1, ws-codai-b2): result.json said exit 0 while the log the bucket kept stopped INSIDE
+# the build-perf step - the runner's log uploads are unserialized and an older, shorter one landed last (25 of 1711
+# exit-0 runs in 7 days). The runner's own last line, `[devcloud] exit <n>`, is the proof; this is that tail, verbatim.
+$incident = @(
+  '[agentq-cloud] queued 20261225-101415-437f97 on ws-codai-b2 (dragos-devcloud/europe-west1-b) in 2.3s: env GATE_LAND_BASE=a75ce430165b3579adfede1869a6ede2c2a5a5a7 pnpm gate:land',
+  '[devcloud] attest sha ca20f461989dc66a5ef512922418a20b55b75acf delta e3b0c44298fc tree 8e5387e31d3d6dc0572a3c81729eab1cf909e151 (0.2s)',
+  '  Tasks:    25 successful, 25 total',
+  ' Cached:    25 cached, 25 total',
+  '   Time:    293ms >>> FULL TURBO',
+  'Summary:    /work/codai/.turbo/runs/3NxfsFe7DlC5ZEsPpDmvXGjsoiZ.json',
+  '',
+  'apps/auth/dist                               306.6 kB     3.4 %') -join "`n"
+$complete = $incident + "`n" + (@('apps/web/.next/static/chunks                  1.53 MB     0.4 %', '', 'build-perf: artifact sizes of this push within budget', 'gate:land passed', '', '[devcloud] exit 0', '') -join "`n")
+$haveG = [bool](Get-Command Test-CloudEvidenceComplete -ErrorAction SilentlyContinue) -and [bool](Get-Command Wait-CloudEvidenceComplete -ErrorAction SilentlyContinue)
+Check '(g) the evidence-completeness helpers are defined in agentq-cloud.ps1' $haveG 'Test-CloudEvidenceComplete / Wait-CloudEvidenceComplete'
+if ($haveG) {
+  $g = Test-CloudEvidenceComplete -Log $incident -Exit 0
+  Check '(g) the 437f97 tail (result exit 0, log cut inside build-perf) is NOT complete' (-not $g.ok -and "$($g.why)" -match "no '\[devcloud\] exit' trailer") "$($g | ConvertTo-Json -Compress)"
+  Check '(g) the same run with its trailer is complete' ((Test-CloudEvidenceComplete -Log $complete -Exit 0).ok) ''
+  Check '(g) a trailer that disagrees with result.json is not proof' (-not (Test-CloudEvidenceComplete -Log ($complete -replace 'exit 0', 'exit 1') -Exit 0).ok) ''
+  Check '(g) the LAST trailer decides (an earlier one echoed by a test is not the runner''s)' (-not (Test-CloudEvidenceComplete -Log ("[devcloud] exit 0`n" + $incident) -Exit 0).ok) ''
+  Check '(g) a trailer must be its own line' (-not (Test-CloudEvidenceComplete -Log ($incident + "`necho '[devcloud] exit 0'") -Exit 0).ok) ''
+  Check '(g) the runner''s cancelled trailer still names its exit, CRLF too' ((Test-CloudEvidenceComplete -Log "x`r`n[devcloud] exit 125 (cancelled by the client)`r`n" -Exit 125).ok) ''
+  Check '(g) an empty log is not proof' (-not (Test-CloudEvidenceComplete -Log '' -Exit 0).ok) ''
+  # The wait: a late upload that lands on the second re-read completes the evidence; one that never lands does not,
+  # after exactly the bounded number of re-reads, and nothing is slept in the test (DelaySec 0).
+  $script:reads = 0
+  $w = Wait-CloudEvidenceComplete -Log $incident -Exit 0 -Reread { $script:reads++; if ($script:reads -ge 2) { $complete } else { $incident } } -Tries 3 -DelaySec 0
+  Check '(g) a late final upload that lands on a re-read completes the evidence' ($w.ok -and $w.log -ceq $complete -and $w.rereads -eq 2) "$($w | Select-Object ok, why, rereads | ConvertTo-Json -Compress)"
+  $script:reads = 0
+  $w = Wait-CloudEvidenceComplete -Log $incident -Exit 0 -Reread { $script:reads++; $incident } -Tries 3 -DelaySec 0
+  Check '(g) a final upload that never lands stays incomplete after the bounded re-reads' (-not $w.ok -and $w.rereads -eq 3 -and $script:reads -eq 3 -and $w.log -ceq $incident) "$($w | Select-Object ok, why, rereads | ConvertTo-Json -Compress)"
+  $script:reads = 0
+  $w = Wait-CloudEvidenceComplete -Log $incident -Exit 0 -Reread { $script:reads++; throw 'GCS GET jobs/x/log -> 503' } -Tries 3 -DelaySec 0
+  Check '(g) a re-read that fails is no evidence, never an error' (-not $w.ok -and $w.rereads -eq 3) "$($w | Select-Object ok, why, rereads | ConvertTo-Json -Compress)"
+  $script:reads = 0
+  $w = Wait-CloudEvidenceComplete -Log $complete -Exit 0 -Reread { $script:reads++; $complete } -Tries 3 -DelaySec 0
+  Check '(g) complete evidence costs no re-read' ($w.ok -and $script:reads -eq 0) "reads=$script:reads"
+  # The wiring, pinned on the production text: an exit 0 counts only after the wait, and incomplete evidence is 66,
+  # journaled, with its own reason on the cloud-fail row.
+  $srcText = [IO.File]::ReadAllText($Source)
+  Check '(g) the result path waits for complete evidence before an exit 0 counts' ($srcText -match 'Wait-CloudEvidenceComplete -Log \$logTxt -Exit 0 -Reread \{ Read-Gcs "\$Bucket/jobs/\$id/log" \}' -and $srcText -match '\$exitCode = 66') ''
+  Check '(g) ... journals cloud-evidence-incomplete and names it on the cloud-fail row' ($srcText -match "event = 'cloud-evidence-incomplete'" -and $srcText -match 'if \(\$evidenceWhy\) \{ \$j\.reason = "evidence incomplete') ''
+}
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($fail) { Write-Host "$fail FAILED"; exit 1 } else { Write-Host 'ALL OK'; exit 0 }

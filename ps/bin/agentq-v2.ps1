@@ -4303,6 +4303,10 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   # 65 (lane spec v2, 2026-12-19): the runner refused a checkout that was not the submitted sha/delta/tree,
   # or the client rejected a result.json that was not this submission's - the gate never judged this tree.
   $infraCodes[65] = 'the lane could not attest the submitted work (refused checkout or a stale result)'
+  # 66 (F1/F3, 2026-12-25): the cloud run's EVIDENCE is incomplete - result.json reported an exit but the log never got
+  # the runner's own `[devcloud] exit` trailer (an unserialized final upload was overtaken: run 20261225-101415-437f97,
+  # cut inside build-perf). Nothing proved a verdict, so it is the machinery: re-run, never quarantine.
+  $infraCodes[66] = 'the cloud run''s evidence is incomplete (the runner''s final log upload did not land) - re-run'
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
   # `git diff --check` answers 2 FOR the whitespace errors it lists, so that list is a content verdict
