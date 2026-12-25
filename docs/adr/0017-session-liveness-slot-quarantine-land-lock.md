@@ -338,3 +338,57 @@ Rejected:
   - On the previous engine it fails 7 checks, with order `s1 holder -> land pregate b -> land pregate c -> land gate a`.
 - Suite `claims` case 6: a land run from another session's slot carries the caller's claims and journals
   `land-src-foreign`. It fails both checks on the previous engine.
+
+## Addendum 2026-12-25 (B5'): a restricted land proceeds when the repo's hook accepts an exact-tree verdict
+
+### Context
+
+- B5 shipped with the release installed at 11:03:43Z (30eded03f36e). The install merge put
+  `landHookToolchainPaths.codai = ["apps/**","packages/**"]` into the live config, and B5's up-front refusal then
+  refused every codai land touching apps/ or packages/ from a restricted-token process (Windows RedirectionGuard,
+  os error 448): five lands in three minutes, 11:10-11:13Z (`land-push-env-refused`). Every agent process on this
+  host is restricted. The live key was set to `[]` at 11:15:42Z.
+- B5's premise was that such a push can never succeed. It was already failing before the release, at the push:
+  codai's pre-push ran `build-perf.mjs check --fast` unconditionally and refused its exit 3 ("environment, not a
+  budget verdict"), and on 12-23 a land went through only by pushing with HUSKY=0.
+- codai 67b9d97d changed the hook: build-perf's exit 3 is accepted only when a cloud gate:land PASS is recorded for
+  the EXACT pushed tree, whose own evidence still judges as a pass attesting that tree
+  (`node scripts/ci/cloud-gate-verdict.mjs verify --tree T`). Never on an env switch.
+
+### Decision
+
+- Config `landPushVerdictCheck` { repo: "<command with {tree}>" } names the repo's check. It runs in the land slot
+  (cmd /c on Windows, sh -c elsewhere, 120 s cap) and exits 0 only when the hook will accept a push of tree {tree}
+  from a process that cannot run the local toolchain. codai declares the command above.
+- A repo with a check:
+  - a restricted caller whose topic touches the toolchain paths is NOT refused up front; the land proceeds and says
+    so (`land-push-env-deferred`);
+  - a tree that is green in the ledger but has no verdict is gated again instead of skipped
+    (`land-gate-green-no-verdict`): a ledger hit (an unrestricted gate, a reused verdict) leaves no exact-tree
+    verdict, and skipping would only move the refusal to the push inside the land lock;
+  - before the push, the check runs on the land slot's `HEAD^{tree}`. A verdict: the push goes, journaled with the
+    tree (`land-push-env-verdict`). None: nothing is pushed, exit 12 (`land-push-env-refused`, `phase: push`),
+    nothing quarantined, absorbed topics back to the queue unblamed - the B5 exit-12 path.
+- A repo without a check keeps B5 exactly: the up-front refusal (exit 12) and the batch filter.
+- Unchanged: the batch filter (a restricted holder does not absorb toolchain topics, check or not), and the
+  host mitigation is never bypassed - the hook still makes the decision; agentq only refuses a push the hook would
+  refuse.
+
+### Consequences
+
+- Fails closed: a missing check script (a repo whose main predates it), a timeout, a malformed tree or any error is
+  "no verdict", i.e. exit 12 without a push. Only a pass is memoized per land process.
+- Install order: this needs codai 67b9d97d on codai's main first. The install merge unions arrays, so it restores
+  `landHookToolchainPaths.codai`; with the check declared and the script present, codai's restricted lands then
+  work end to end.
+
+### Tests
+
+- Suite `land batch faults` E5-E7 (the fixture hook accepts a verdict recorded for the exact pushed tree, the fake
+  gate records one on a pass when `FAKE_GATE_VERDICT_DIR` is set):
+  - E5: not refused up front; lands on the recorded verdict; `land-push-env-verdict` names the tree;
+  - E6: the gate records nothing: refused at the push, exit 12, no push attempted, not quarantined;
+  - E7: a green tree with no verdict is gated again and lands on the verdict that run recorded.
+- On the previous engine E5-E7 fail 7 checks (all refused up front). With the green-skip guard removed (mutant) E7
+  fails: the gate is skipped and the push is refused.
+- E4 (no check declared) is unchanged: refused up front, exit 12.

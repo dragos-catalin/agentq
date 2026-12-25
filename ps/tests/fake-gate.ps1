@@ -46,4 +46,11 @@ if ($env:FAKE_GATE_ATTEST -eq '1') {
   [IO.File]::WriteAllLines((Join-Path $ld "$jid-fake-gate.log"), [string[]]$body)
 }
 if ($bad) { exit 1 }
+# A PASSING gate records its verdict for the exact tree it judged, as codai's cloud gate wrapper does since 67b9d97d
+# (scripts/ci/cloud-gate-verdict.mjs): an empty file named after HEAD^{tree} in $env:FAKE_GATE_VERDICT_DIR (B5' tests,
+# test-land-batch-faults.ps1 E5-E7). Opt-in: unset, nothing is recorded.
+if ($env:FAKE_GATE_VERDICT_DIR) {
+  $vt = "$(git -C $Root rev-parse 'HEAD^{tree}' 2>$null)".Trim()
+  if ($vt) { New-Item -ItemType Directory -Force $env:FAKE_GATE_VERDICT_DIR | Out-Null; [IO.File]::WriteAllText((Join-Path $env:FAKE_GATE_VERDICT_DIR $vt), '') }
+}
 exit 0
