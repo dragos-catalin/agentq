@@ -1015,9 +1015,11 @@ function Assert-SlotWriter([string]$path, [string]$verb) {
     } else {
       [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is not leased by anyone, so writing into it here would race the next agent that leases it. Lease it first (agentq lease -Repo <clone> -Slot $slot -Purpose '<why>'), or work in a slot you hold. Nothing was written.")
     }
-    $je = @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $(if ($wq) { 'the slot is quarantined and not leased' } else { 'the slot is not leased' }); repo = $repoName }
-    if ($lr) { $je.afterLandRelease = $true; $je.releasedMinAgo = $lr.minAgo }
-    Write-Journal $je
+    # Literal rows only (the journal-order guard in test-agentq-v2 reads literal rows; a built `$je` escapes it): the
+    # after-land-release pair rides only when it applies, as before.
+    $swWhy = if ($wq) { 'the slot is quarantined and not leased' } else { 'the slot is not leased' }
+    if ($lr) { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $swWhy; repo = $repoName; afterLandRelease = $true; releasedMinAgo = $lr.minAgo } }
+    else { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $swWhy; repo = $repoName } }
     exit 3
   }
   if (Test-LeaseOurs $l) { return }
@@ -1030,9 +1032,8 @@ function Assert-SlotWriter([string]$path, [string]$verb) {
     if ($holder -like 'nostable-*' -or "$Session" -like 'nostable-*') { Write-Journal @{ event = 'slot-write-unverified'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; reason = 'a process-scoped session key cannot be verified'; repo = $repoName }; return }
   }
   $lr = Get-LandReleaseMark $repoName $slot
-  $je = @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName }
-  if ($lr) { $je.afterLandRelease = $true; $je.releasedMinAgo = $lr.minAgo }
-  Write-Journal $je
+  if ($lr) { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName; afterLandRelease = $true; releasedMinAgo = $lr.minAgo } }
+  else { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName } }
   $lrTxt = if ($lr) { " agentq land released it from you $($lr.minAgo) min ago, when your land of $(P $lr 'branch' '') queued (landReleaseSlot; the topic is on origin): take a slot of your own with agentq lease -Repo $repoName -Branch $(P $lr 'branch' '') -Purpose '<why>', and pass -KeepSlot to agentq land when you build a stacked branch in the same slot." } else { '' }
   [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is leased by $holder ($(P $l 'leaseId' ''), '$(P $l 'purpose' '')') and this session ($Session) is not its holder$(if ($exHolder) { ' - you held this slot before, and your lease has ENDED (agentq status shows the loss and its backup ref)' }). Writing here would overwrite another agent's work.$lrTxt Nothing was written: lease a slot of your own (agentq lease -Purpose '<why>'), and if your work is still in this tree, recover it into that slot (agentq recover -Repo $repoName -Slot $slot).")
   exit 3
