@@ -6,6 +6,25 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **An install never changes an existing live config key silently: it refuses unless the key is accepted (2026-12-25,
+  coordinator ba444d3f, ADR 0025).** `ps/install.ps1` merges the checkout's `agentq-config.json` into the live one, and
+  three merge rules CHANGE keys the live copy already has: an array grows, `landGate` is checkout-owned, and a shape
+  change propagates. The live copy is where deliberate mitigations live. At the P1 install `landHookToolchainPaths.codai`
+  was emptied to `[]` by hand, and the next install's union would have put `apps/**`, `packages/**` straight back,
+  printing only one `added ... +=` line.
+  - Before anything is copied or gated, the installer now diffs the merged config against the live one. Every existing
+    key the merge would drop or change is named by its dotted path. Unless each is named in
+    `-AcceptConfigChange <path>[,<path>]` (exact paths; a parent does not cover its children), the install is REFUSED:
+    exit 4, nothing written, nothing gated.
+  - Accepted changes print `config: ACCEPTED <path>: live -> merged`, and the manifest records them
+    (`configAccepted`). `-Check` prints a `CONFIG:` line per change, ahead of `DRIFT:`.
+  - Nothing is loosened: new keys are still added freely, local values are still kept, and the merge writes exactly
+    what it wrote before. `agentq-install-sync.ps1 -Apply` inherits the refusal, which shows in its log.
+  - Install suite 3g: red 9 -> 64/64. The existing merge cases 3c-3f now pass their accept explicitly; their
+    assertions are unchanged.
+  - The batch-3 install is the first through it: `-Check` lists exactly `gateSuites.agentq` (the batch's 3 new
+    suites) and `landHookToolchainPaths.codai` (`[]` -> `apps/**`, `packages/**`, decision (g) = RESTORE).
+
 - **`agentq doctor` says "not judged here" instead of "broken" for a package it cannot read (2026-12-25, ADR 0024
   section 4).** `empty-package-store` used `File.Exists`, which swallows every error. So:
   - a package behind a pnpm link that a restricted process may not traverse (os error 448) read "missing";

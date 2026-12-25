@@ -123,7 +123,8 @@ try {
   $clOld = "$($cl['landGate'][$clRepo])"
   $cl['landGate'][$clRepo] = 'a stale gate the checkout disagrees with'
   [IO.File]::WriteAllText($cfgDst, ($cl | ConvertTo-Json -Depth 8))
-  $o = Install $Src @('-SkipTests')
+  # the checkout changes an EXISTING live key, so it is accepted explicitly (3g, ADR 0025)
+  $o = Install $Src @('-SkipTests', '-AcceptConfigChange', "landGate.$clRepo")
   $cl2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
   Check "3d a landGate value the checkout changed replaces the installed one (checkout owns the gate)" ($code -eq 0 -and "$($cl2['landGate'][$clRepo])" -eq "$($srcCfg['landGate'][$clRepo])" -and "$($cl2['landGate'][$clRepo])" -ne 'a stale gate the checkout disagrees with' -and $o -match [regex]::Escape("changed landGate.$clRepo = $($srcCfg['landGate'][$clRepo])")) "${clRepo}: was '$clOld' -> '$($cl2['landGate'][$clRepo])' || $o"
   Check '3d a landGate repo only the installed copy names is still kept' ($cl2['landGate']['keepme'] -eq 'local')
@@ -138,7 +139,8 @@ try {
   $ga = @($srcCfg['gateSuites']['agentq'])
   $ca['gateSuites']['agentq'] = @(@($ga)[0], @($ga)[1]) + @('suite only the local copy has')
   [IO.File]::WriteAllText($cfgDst, ($ca | ConvertTo-Json -Depth 8))
-  $o = Install $Src @('-SkipTests')
+  # the growth changes an EXISTING live key, so it is accepted explicitly (3g, ADR 0025)
+  $o = Install $Src @('-SkipTests', '-AcceptConfigChange', 'gateSuites.agentq')
   $ca2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
   $got = @($ca2['gateSuites']['agentq'])
   Check '3c an installed array gains the checkout items, keeping its own and its order' ($code -eq 0 -and $got.Count -eq ($ga.Count + 1) -and $got[0] -eq $ga[0] -and $got[1] -eq $ga[1] -and ($got -contains 'suite only the local copy has') -and $got[-1] -eq $ga[-1] -and $o -match 'gateSuites\.agentq \+=') "count=$($got.Count) got=$($got -join ', ') || $o"
@@ -153,7 +155,8 @@ try {
   $cs = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
   $cs['cloudWorkspaces']['vitals'] = "$(@($srcCfg['cloudWorkspaces']['vitals'])[0])"
   [IO.File]::WriteAllText($cfgDst, ($cs | ConvertTo-Json -Depth 8))
-  $o = Install $Src @('-SkipTests')
+  # the shape change rewrites an EXISTING live key, so it is accepted explicitly (3g, ADR 0025)
+  $o = Install $Src @('-SkipTests', '-AcceptConfigChange', 'cloudWorkspaces.vitals')
   $cs2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
   $sv = @($srcCfg['cloudWorkspaces']['vitals']); $gv = @($cs2['cloudWorkspaces']['vitals'])
   Check '3e a scalar the checkout made an array takes the checkout value (shape change propagates)' ($code -eq 0 -and ($gv -join ',') -eq ($sv -join ',') -and $o -match 'changed cloudWorkspaces\.vitals') "got=$($gv -join ',') || $o"
@@ -174,7 +177,8 @@ try {
     $co = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
     $co['objList'] = @([ordered]@{ project = 'p'; zone = 'z-a' })
     [IO.File]::WriteAllText($cfgDst, ($co | ConvertTo-Json -Depth 8))
-    $o = Install $Src @('-SkipTests')
+    # the growth changes an EXISTING live key, so it is accepted explicitly (3g, ADR 0025)
+    $o = Install $Src @('-SkipTests', '-AcceptConfigChange', 'objList')
     $co2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
     $zones = @($co2['objList'] | ForEach-Object { $_['zone'] })
     Check '3f an object list gains only the new object (no duplicate of an equal one)' ($code -eq 0 -and ($zones -join ',') -eq 'z-a,z-b') "zones=$($zones -join ',') || $o"
@@ -182,6 +186,57 @@ try {
   } finally { [IO.File]::WriteAllText($srcCfgPath, $srcCfgText) }
   $co3 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
   $co3.Remove('objList'); [IO.File]::WriteAllText($cfgDst, ($co3 | ConvertTo-Json -Depth 8))
+
+  # 3g. (g) the CONFIG-UNION GUARD (2026-12-25, coordinator ba444d3f; ADR 0025). The merge rules above CHANGE keys the
+  # live copy already has (3c growth, 3d landGate, 3e shape, 3f objects), and the live copy is where deliberate
+  # mitigations live: at the P1 install `landHookToolchainPaths.codai` was emptied to [] by hand, and the next install's
+  # union would have put apps/**, packages/** straight back with one `added ... +=` line. An install whose merge would
+  # drop or change an EXISTING key is refused - exit 4, nothing written, nothing gated - unless the key is named in
+  # -AcceptConfigChange (exact dotted path). -Check flags the same. A new key alone and a kept local value (3) are
+  # never refused. Mutation: drop the refusal in install.ps1 and 3g-a goes red (the union quietly re-adds the items).
+  $gRepo = @($srcCfg['landHookToolchainPaths'].Keys | Where-Object { @($srcCfg['landHookToolchainPaths'][$_]).Count -gt 0 })[0]
+  Check '3g the fixture: the checkout names a non-empty landHookToolchainPaths list' ([bool]$gRepo) "keys=$(@($srcCfg['landHookToolchainPaths'].Keys) -join ',')"
+  $gPath = "landHookToolchainPaths.$gRepo"
+  $cgk = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $cgk['landHookToolchainPaths'][$gRepo] = @()
+  [IO.File]::WriteAllText($cfgDst, ($cgk | ConvertTo-Json -Depth 8))
+  $gVictim = Join-Path $dst 'bin\agentq-msgs.ps1'
+  Add-Content -LiteralPath $gVictim -Value '# a hand edit the refused install must leave alone'
+  $gCfgSha = Sha $cfgDst; $gVictimSha = Sha $gVictim
+  $gBackups = @(Get-ChildItem -LiteralPath (Join-Path $dst '.backup') -Directory -ErrorAction SilentlyContinue).Count
+  Start-Sleep -Milliseconds 1100   # backup folders are named to the second: a write here would show as a new one
+  $o = Install $Src @('-SkipTests')
+  Check '3g-a an install that would change an EXISTING key is REFUSED (exit 4) and names the accept it needs' ($code -eq 4 -and $o -match 'REFUSED' -and $o -match "-AcceptConfigChange $([regex]::Escape($gPath))") "exit=$code || $o"
+  Check '3g-a ... and nothing was written: the live config, a drifted file and the backups are untouched' ((Sha $cfgDst) -eq $gCfgSha -and (Sha $gVictim) -eq $gVictimSha -and @(Get-ChildItem -LiteralPath (Join-Path $dst '.backup') -Directory -ErrorAction SilentlyContinue).Count -eq $gBackups)
+  $o = Install $Src @('-Check')
+  Check '3g-b -Check flags the change with the exact accept it needs, and still reports DRIFT' ($code -eq 1 -and $o -match "CONFIG: .*$([regex]::Escape($gPath))" -and $o -match "-AcceptConfigChange $([regex]::Escape($gPath))" -and $o -match 'DRIFT: ') $o
+  $o = Install $Src @('-SkipTests', '-AcceptConfigChange', 'gateSuites.agentq')
+  Check '3g-c accepting ANOTHER key does not cover it (refused; the stray accept is reported)' ($code -eq 4 -and $o -match 'matches no change' -and (Sha $cfgDst) -eq $gCfgSha) "exit=$code || $o"
+  $o = Install $Src @('-SkipTests', '-AcceptConfigChange', 'landHookToolchainPaths')
+  Check '3g-c a PARENT path does not accept its children (exact paths only)' ($code -eq 4 -and (Sha $cfgDst) -eq $gCfgSha) "exit=$code || $o"
+  $o = Install $Src @('-SkipTests', '-AcceptConfigChange', $gPath)
+  $cgk2 = Get-Content -LiteralPath $cfgDst -Raw | ConvertFrom-Json -AsHashtable
+  $gGot = @($cgk2['landHookToolchainPaths'][$gRepo]); $gWant = @($srcCfg['landHookToolchainPaths'][$gRepo])
+  Check '3g-d the exact accept installs, and the merge result is what it always was' ($code -eq 0 -and ($gGot -join ',') -eq ($gWant -join ',') -and (Sha $gVictim) -eq (Sha (Join-Path $Src 'bin\agentq-msgs.ps1'))) "exit=$code got=$($gGot -join ',') || $o"
+  Check '3g-d the accepted change is printed with its live and merged value' ($o -match "config: ACCEPTED .*$([regex]::Escape($gPath))") $o
+  $gmf = Get-Content -LiteralPath (Join-Path $dst 'bin\agentq-install.json') -Raw | ConvertFrom-Json
+  Check '3g-d ... and recorded in the manifest (configAccepted)' (@($gmf.configAccepted | Where-Object { "$_" -like "${gPath}:*" }).Count -eq 1) "configAccepted=$(@($gmf.configAccepted) -join ' | ')"
+  Check '3g-e in sync afterwards: a re-install needs no accept' ((Install $Src @('-Check')) -match 'in sync')
+  # pinned by text (the suite installs with -SkipTests): the refusal sits BEFORE the test gate, so a refused install
+  # costs seconds and gates nothing
+  $gRefIdx = $text.IndexOf('if ($cfgUnaccepted.Count) {'); $gGateIdx = $text.IndexOf('if (-not $SkipTests) {')
+  Check '3g-f the refusal runs BEFORE the test gate' ($gRefIdx -gt 0 -and $gGateIdx -gt 0 -and $gRefIdx -lt $gGateIdx) "refusal=$gRefIdx gate=$gGateIdx"
+  # the pure diff (the region install.ps1 marks): a grown list and a dropped key are findings; an equal value, a kept
+  # local value and a NEW key are not
+  $cgBlock = [regex]::Match($text, '(?s)# --- config guard \(begin\).*?# --- config guard \(end\) ---').Value
+  Check '3g-g the config guard region is present' ([bool]$cgBlock)
+  if ($cgBlock) {
+    Invoke-Expression $cgBlock
+    $gLive = [ordered]@{ a = 1; m = [ordered]@{ x = @('p'); y = 'keep' }; gone = 'v' }
+    $gMrg = [ordered]@{ a = 1; m = [ordered]@{ x = @('p', 'q'); y = 'keep'; z = 'new' }; added = 2 }
+    $gF = (@(Get-ConfigKeyChanges '' $gLive $gMrg) | ForEach-Object { "$($_.path)=$($_.kind)" }) -join ','
+    Check '3g-g the diff names a grown list and a dropped key, and nothing else' ($gF -eq 'm.x=changed,gone=dropped') $gF
+  }
 
   # 4. a hand-edited installed file: reported, restored, the edit kept in the backup
   Start-Sleep -Milliseconds 1100   # backup folders are named to the second
