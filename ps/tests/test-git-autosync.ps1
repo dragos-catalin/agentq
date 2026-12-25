@@ -338,6 +338,19 @@ Ok ($doc -match 'WARN .*1 dirty path\(s\) idle > 6h .*old\.txt') '13b idle untra
 Ok ($doc -notmatch 'y\.txt\)') '13b the fresh edit is not named'
 Ok ($st -match 'uncommitted work idle > 6h' -and $st -match '1 path\(s\), oldest \d+h: old\.txt') '13b -Status lists the idle work'
 Ok ((Get-Content "$($r.a)\old.txt" -Raw) -eq "old`n") '13b stale check touched nothing'
+# 13c ISOLATION: the stale-work ask that -Doctor just sent goes to THIS suite's coord root, never to the live journal.
+#     Before the fix the spawned agentq read only AGENTQ_HOME, so every run of this suite asked repo:<fixture> in the
+#     real ~/.codai/coord journal under the caller's session (10 such asks in 20,000 journal lines, 2026-12-24/25).
+$leaf13 = Split-Path $r.a -Leaf
+$aqInstalled = Join-Path $HOME '.copilot\bin\agentq.ps1'
+if (Test-Path -LiteralPath $aqInstalled) {
+  $fj13 = Join-Path $env:GIT_AUTOSYNC_COORD 'journal.jsonl'
+  $mine13 = @(if (Test-Path -LiteralPath $fj13) { Get-Content -LiteralPath $fj13 | Where-Object { $_ -match '"event":"ask"' -and $_ -match [regex]::Escape("repo:$leaf13") } })
+  $liveJ13 = Join-Path $HOME '.codai\coord\journal.jsonl'
+  $live13 = @(if (Test-Path -LiteralPath $liveJ13) { Get-Content -LiteralPath $liveJ13 -Tail 5000 | Where-Object { $_ -match [regex]::Escape("repo:$leaf13") } })
+  Ok ($live13.Count -eq 0) '13c the stale-work ask never reaches the live journal' "$($live13.Count) line(s) of $liveJ13 name repo:$leaf13"
+  Ok ($mine13.Count -ge 1) '13c the stale-work ask lands in the suite''s own coord journal' "$fj13 has $($mine13.Count) ask line(s) for repo:$leaf13"
+} else { "SKIP 13c no installed agentq at $aqInstalled, so -Doctor sends no ask" }
 
 # 14 -VerifyBackups: EVERY refs/backup/* ref must resolve to a readable commit; batched, exit 3 otherwise
 $r = Fresh
