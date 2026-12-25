@@ -6,6 +6,26 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A cloud run's exit 0 counts only when its log proves it (F1 + F2, 2026-12-25, coordinator ba444d3f).** Run
+  20261225-101415-437f97 (EB1, ws-codai-b2) published result.json exit 0 while the log the bucket kept stopped
+  INSIDE the build-perf step; 25 of 1711 exit-0 runs in 7 days were cut the same way, and one such pass let a
+  land through (codai 73bd9b5df020, 2026-12-25 02:18Z).
+  - F2, the cause (cloud/runner-agent.mjs): every flush fired its own log PUT without waiting for the previous
+    one, so an older, slower upload could land last, and a failed final PUT was swallowed while result.json was
+    published anyway. Uploads now run on one chain (at most one waiting behind the one in flight, each taking the
+    log as it is when it starts); the final one - the `[devcloud] exit <n>` trailer - goes after them and is
+    retried 4 times; if it never lands, result.json says `logComplete: false`. spec/job.md documents both.
+  - F1, the guard (ps/bin/agentq-cloud.ps1): a result.json exit 0 whose log does not END with the runner's
+    `[devcloud] exit 0` is re-read 3 x 2 s for a late upload, then the run exits 66 (evidence incomplete, re-run;
+    journal `cloud-evidence-incomplete`, the reason on the `cloud-fail` row) - never 0. `Get-GateFailureKind`
+    reads 66 as infra, so a lost upload never quarantines a green topic.
+  - Tests: suite `cloud evidence` (g): the exact 437f97 tail, the trailer rules, the bounded re-read (a late upload
+    that lands, one that never does, a failing read), and the wiring; suite `land failure kind`: 66 is infra.
+    test/runner-agent-fs.test.ts "runner-agent log evidence (F2)": a slower, older upload never lands last; a
+    failed final upload is retried; one that never lands is `logComplete: false`. On the previous code all of
+    them fail; the runner cases were proven red/green on node:test in this process, which cannot load vitest
+    (pnpm links, os error 448).
+
 - **A restricted land is no longer refused when the repo's hook accepts an exact-tree verdict (B5', 2026-12-25,
   coordinator ba444d3f, ADR 0017 addendum).** B5, live since the 11:03Z install, refused five codai lands in three
   minutes: every agent process here is restricted (os error 448), and codai's hook now accepts such a push on a
