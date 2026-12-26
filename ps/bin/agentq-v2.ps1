@@ -1205,13 +1205,207 @@ function Clear-StaleIndexLock([string]$path) {
     Write-Journal @{ event = 'slot-unlock'; resource = "slot:$path"; reason = 'stale index.lock removed (no git process on the worktree)' }
   } catch {}
 }
+# ---- hollow pnpm slots (ADR 0027, 2026-12-26) ---------------------------------------------------------------------
+# 12 of 28 codai slots had no node_modules: slot prep's install ran in the cloud (cloudDefaultWhere=cloud), and an agent
+# process cannot run pnpm at all - Windows RedirectionGuard (os error 448) bars it from the links pnpm resolves itself
+# through. The prep record still said ready, and the first commit failed: the pre-commit prettier probe read 'missing' (no
+# node_modules/prettier) instead of 'env-blocked' (a link this process may not traverse), which it would have DEFERRED to
+# the land gate. So a hollow slot is given the node_modules of a DONOR slot with the same lockfile, by THIS process and
+# with nothing read THROUGH a link: real files are hard-linked (no bytes copied), every link is recreated with the donor's
+# own target (an absolute one inside the donor is re-rooted), and the files that name the donor's absolute path (pnpm's
+# state files, every .bin shim) are copied with that path rewritten. No unrestricted helper is involved - the mitigation
+# is never bypassed: the clone gives an agent exactly what a warm slot gives it (links it may lstat but not traverse).
+function Initialize-NmCloneType {
+  if ('AqNmClone' -as [type]) { return }
+  Add-Type -Language CSharp -TypeDefinition @'
+using System; using System.IO; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text; using System.Text.RegularExpressions;
+public static class AqNmClone {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CreateHardLinkW(string newName, string existing, IntPtr sa);
+  public sealed class Result { public long Dirs, Files, Links, Copies, Rewritten; }
+  static string Long(string p) { return (p.Length >= 240 && !p.StartsWith(@"\\?\")) ? @"\\?\" + p : p; }
+  // The files that carry the donor's absolute path: pnpm's state files at the node_modules root and every .bin shim.
+  static bool NeedsRewrite(string rel) {
+    string r = rel.Replace('/', '\\');
+    if (r.Equals(".modules.yaml", StringComparison.OrdinalIgnoreCase)) return true;
+    if (!r.Contains("\\") && r.StartsWith(".pnpm-workspace-state", StringComparison.OrdinalIgnoreCase)) return true;
+    return r.StartsWith(".bin\\", StringComparison.OrdinalIgnoreCase) || r.IndexOf("\\.bin\\", StringComparison.OrdinalIgnoreCase) >= 0;
+  }
+  public static void CopyRewritten(string src, string dst, string srcRoot, string dstRoot) {
+    byte[] raw = File.ReadAllBytes(Long(src));
+    bool bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
+    string t = new UTF8Encoding(false).GetString(raw, bom ? 3 : 0, raw.Length - (bom ? 3 : 0));
+    string s = srcRoot.TrimEnd('\\'), d = dstRoot.TrimEnd('\\');
+    string[][] forms = new string[][] { new[] { s.Replace("\\", "\\\\"), d.Replace("\\", "\\\\") }, new[] { s, d }, new[] { s.Replace('\\', '/'), d.Replace('\\', '/') } };
+    foreach (string[] f in forms) { string to = f[1]; t = Regex.Replace(t, Regex.Escape(f[0]), m => to, RegexOptions.IgnoreCase); }
+    byte[] body = new UTF8Encoding(false).GetBytes(t);
+    File.WriteAllBytes(Long(dst), bom ? Concat(new byte[] { 0xEF, 0xBB, 0xBF }, body) : body);
+  }
+  static byte[] Concat(byte[] a, byte[] b) { byte[] r = new byte[a.Length + b.Length]; Buffer.BlockCopy(a, 0, r, 0, a.Length); Buffer.BlockCopy(b, 0, r, a.Length, b.Length); return r; }
+  // Clone the tree at src (a REAL directory) into dst. Never follows a reparse point: a link is recreated, not entered.
+  // skipRel: a root-relative file left out (the caller writes it last, as the completion mark). The walk (directories and
+  // links, in order) feeds the file work to `threads` workers: one thread took 479 s for a real codai node_modules
+  // (134k files, 2026-12-26) - the time is per-file latency, not bandwidth.
+  sealed class Item { public string From, To; public bool Rewrite; }
+  static IEnumerable<Item> Walk(string src, string dst, string srcRoot, string dstRoot, long deadlineTicks, string skipRel, Result r) {
+    string s0 = srcRoot.TrimEnd('\\'), d0 = dstRoot.TrimEnd('\\'), sRoot = src.TrimEnd('\\');
+    var stack = new Stack<KeyValuePair<string, string>>();
+    Directory.CreateDirectory(dst);
+    stack.Push(new KeyValuePair<string, string>(src, dst));
+    long n = 0;
+    while (stack.Count > 0) {
+      var cur = stack.Pop();
+      foreach (FileSystemInfo e in new DirectoryInfo(cur.Key).EnumerateFileSystemInfos()) {
+        if ((++n & 1023) == 0 && DateTime.UtcNow.Ticks > deadlineTicks) throw new TimeoutException("node_modules clone past its deadline after " + n + " entries");
+        string to = Path.Combine(cur.Value, e.Name);
+        string rel = e.FullName.Substring(sRoot.Length).TrimStart('\\');
+        bool isDir = (e.Attributes & FileAttributes.Directory) != 0;
+        if ((e.Attributes & FileAttributes.ReparsePoint) != 0) {
+          string target = e.LinkTarget;
+          if (target == null) throw new IOException("a reparse point that is not a link: " + e.FullName);
+          if (Path.IsPathRooted(target)) {
+            string tt = target.StartsWith(@"\\?\") ? target.Substring(4) : target;
+            if (tt.Equals(s0, StringComparison.OrdinalIgnoreCase) || tt.StartsWith(s0 + "\\", StringComparison.OrdinalIgnoreCase)) target = d0 + tt.Substring(s0.Length);
+          }
+          if (isDir) Directory.CreateSymbolicLink(to, target); else File.CreateSymbolicLink(to, target);
+          r.Links++; continue;
+        }
+        if (isDir) { Directory.CreateDirectory(to); r.Dirs++; stack.Push(new KeyValuePair<string, string>(e.FullName, to)); continue; }
+        if (skipRel != null && rel.Equals(skipRel, StringComparison.OrdinalIgnoreCase)) continue;
+        yield return new Item { From = e.FullName, To = to, Rewrite = NeedsRewrite(rel) };
+      }
+    }
+  }
+  public static Result Clone(string src, string dst, string srcRoot, string dstRoot, long deadlineTicks, string skipRel, int threads) {
+    Result r = new Result();
+    var po = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, threads) };
+    System.Threading.Tasks.Parallel.ForEach(Walk(src, dst, srcRoot, dstRoot, deadlineTicks, skipRel, r), po, (it, state) => {
+      if (DateTime.UtcNow.Ticks > deadlineTicks) throw new TimeoutException("node_modules clone past its deadline");
+      if (it.Rewrite) { CopyRewritten(it.From, it.To, srcRoot, dstRoot); System.Threading.Interlocked.Increment(ref r.Rewritten); return; }
+      if (CreateHardLinkW(Long(it.To), Long(it.From), IntPtr.Zero)) { System.Threading.Interlocked.Increment(ref r.Files); return; }
+      File.Copy(Long(it.From), Long(it.To)); System.Threading.Interlocked.Increment(ref r.Copies);
+    });
+    return r;
+  }
+  // Delete a tree WITHOUT following a reparse point: a link is removed as an entry, its target is never touched.
+  public static long SafeDelete(string root) {
+    var di = new DirectoryInfo(root);
+    if (!di.Exists) return 0;
+    if ((di.Attributes & FileAttributes.ReparsePoint) != 0) { di.Delete(false); return 1; }
+    long n = 0;
+    foreach (FileSystemInfo e in di.EnumerateFileSystemInfos()) {
+      bool isDir = (e.Attributes & FileAttributes.Directory) != 0;
+      if ((e.Attributes & FileAttributes.ReparsePoint) != 0) { if (isDir) ((DirectoryInfo)e).Delete(false); else e.Delete(); n++; continue; }
+      if (isDir) { n += SafeDelete(e.FullName); continue; }
+      if ((e.Attributes & FileAttributes.ReadOnly) != 0) e.Attributes = FileAttributes.Normal;
+      e.Delete(); n++;
+    }
+    di.Delete(false);
+    return n + 1;
+  }
+}
+'@ | Out-Null
+}
+# The importer keys of a pnpm lockfile - the wanted `pnpm-lock.yaml` or pnpm's CURRENT `node_modules/.pnpm/lock.yaml` (what
+# it last installed; not a byte copy of the wanted one): the two-space keys of the top-level `importers:` map. $null when
+# there is no such map.
+function Get-LockImporters([string]$file) {
+  if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+  $m = [regex]::Match([IO.File]::ReadAllText($file), '(?m)^importers:[ \t]*\r?\n((?:[ \t][^\r\n]*\r?\n|\r?\n)*)')
+  if (-not $m.Success) { return $null }
+  @([regex]::Matches($m.Groups[1].Value, '(?m)^  (?![ \t#])([^:\r\n]+):') | ForEach-Object { $_.Groups[1].Value.Trim().Trim("'", '"') } | Sort-Object -Unique)
+}
+# A donor: the main clone or a sibling slot whose pnpm-lock.yaml is byte-identical to the slot's AND whose current lockfile
+# lists every importer the slot's lockfile does (a filtered/partial install is never cloned). The freshest install wins.
+function Find-NodeModulesDonor([string]$main, [string]$path) {
+  $lockF = Join-Path $path 'pnpm-lock.yaml'
+  $want = (Get-FileHash -LiteralPath $lockF -Algorithm SHA1).Hash
+  $need = @(Get-LockImporters $lockF)
+  $self = $path.TrimEnd('\')
+  $cands = @(@($main) + @(Get-ChildItem -LiteralPath (Split-Path $path -Parent) -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) |
+      Where-Object { $_ -and $_.TrimEnd('\') -ine $self } | Sort-Object -Unique)
+  $rows = @(foreach ($c in $cands) {
+      $my = Join-Path $c 'node_modules\.modules.yaml'
+      if (Test-Path -LiteralPath $my -PathType Leaf) { [pscustomobject]@{ path = $c; at = [IO.File]::GetLastWriteTimeUtc($my) } }
+    })
+  $why = 'no slot of this repo has node_modules'
+  foreach ($r in @($rows | Sort-Object at -Descending)) {
+    $lk = Join-Path $r.path 'pnpm-lock.yaml'
+    if (-not (Test-Path -LiteralPath $lk -PathType Leaf) -or (Get-FileHash -LiteralPath $lk -Algorithm SHA1).Hash -ne $want) { $why = "no slot has node_modules for lockfile $($want.Substring(0, 8))"; continue }
+    $have = Get-LockImporters (Join-Path $r.path 'node_modules\.pnpm\lock.yaml')
+    if ($null -eq $have -or @($need | Where-Object { $_ -notin $have }).Count -gt 0) { $why = "only partial installs for lockfile $($want.Substring(0, 8))"; continue }
+    return @{ donor = $r.path; at = $r.at; lock = $want; why = '' }
+  }
+  @{ donor = $null; at = $null; lock = $want; why = $why }
+}
+# Give the hollow slot at $path a donor's node_modules (root + every importer's). All or nothing: a marker is written
+# first and pnpm's state file .modules.yaml last, so an interrupted clone is recognised (and redone) by the next prep, and
+# a failed one is removed. A node_modules this function did not start is never touched.
+function Copy-SlotNodeModules([string]$main, [string]$path, [string]$repoName) {
+  if ($env:AGENTQ_NO_PREP_CLONE -eq '1') { return @{ ok = $false; step = 'node_modules clone disabled (AGENTQ_NO_PREP_CLONE=1)' } }
+  if (-not $IsWindows) { return @{ ok = $false; step = 'node_modules clone runs on Windows only' } }
+  $nm = Join-Path $path 'node_modules'
+  $marker = Join-Path $nm '.agentq-clone-incomplete'
+  $importers = @(Get-LockImporters (Join-Path $path 'pnpm-lock.yaml') | Where-Object { $_ -and $_ -ne '.' })
+  $impDirs = @($importers | ForEach-Object { Join-Path (Join-Path $path ($_ -replace '/', '\')) 'node_modules' })
+  try { Initialize-NmCloneType } catch { return @{ ok = $false; step = "node_modules clone unavailable: $($_.Exception.Message)" } }
+  if (Test-Path -LiteralPath $marker) {
+    [void][AqNmClone]::SafeDelete($nm)
+    foreach ($x in $impDirs) { if (Test-Path -LiteralPath (Join-Path $x '.agentq-clone-incomplete')) { [void][AqNmClone]::SafeDelete($x) } }
+  }
+  if (Test-Path -LiteralPath $nm) { return @{ ok = $false; step = 'node_modules exists without .modules.yaml (a partial install) - not overwritten' } }
+  $d = Find-NodeModulesDonor $main $path
+  if (-not $d.donor) { return @{ ok = $false; step = "no node_modules donor: $($d.why)" } }
+  $donorNm = Join-Path $d.donor 'node_modules'
+  $maxMin = 15.0
+  $cfg = Get-Config
+  if ($cfg.ContainsKey('slotPrepCloneMaxMin') -and [double]$cfg['slotPrepCloneMaxMin'] -gt 0) { $maxMin = [double]$cfg['slotPrepCloneMaxMin'] }
+  $deadline = [DateTime]::UtcNow.AddMinutes($maxMin).Ticks
+  $threads = 8
+  if ($cfg.ContainsKey('slotPrepCloneThreads') -and [int]$cfg['slotPrepCloneThreads'] -gt 0) { $threads = [int]$cfg['slotPrepCloneThreads'] }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $made = [Collections.Generic.List[string]]::new()
+  $tot = @{ dirs = 0L; files = 0L; links = 0L; copies = 0L; rewritten = 0L }
+  try {
+    [void][IO.Directory]::CreateDirectory($nm); $made.Add($nm)
+    [IO.File]::WriteAllText($marker, (Iso (Now)))
+    $parts = @(, @($donorNm, $nm, '.modules.yaml'))
+    foreach ($imp in $importers) {
+      $rel = $imp -replace '/', '\'
+      $src = Join-Path (Join-Path $d.donor $rel) 'node_modules'; $dstDir = Join-Path $path $rel
+      if ((Test-Path -LiteralPath $src -PathType Container) -and (Test-Path -LiteralPath $dstDir -PathType Container) -and -not (Test-Path -LiteralPath (Join-Path $dstDir 'node_modules'))) { $parts += , @($src, (Join-Path $dstDir 'node_modules'), $null) }
+    }
+    foreach ($p in $parts) {
+      if ($p[1] -ne $nm) { [void][IO.Directory]::CreateDirectory($p[1]); $made.Add($p[1]); [IO.File]::WriteAllText((Join-Path $p[1] '.agentq-clone-incomplete'), (Iso (Now))) }
+      $r = [AqNmClone]::Clone($p[0], $p[1], $d.donor, $path, $deadline, $p[2], $threads)
+      $tot.dirs += $r.Dirs; $tot.files += $r.Files; $tot.links += $r.Links; $tot.copies += $r.Copies; $tot.rewritten += $r.Rewritten
+    }
+    # The donor must not have moved under us (a reinstall, a checkout): its lockfile and install stamp are re-read.
+    $lk2 = (Get-FileHash -LiteralPath (Join-Path $d.donor 'pnpm-lock.yaml') -Algorithm SHA1).Hash
+    if ($lk2 -ne $d.lock -or [IO.File]::GetLastWriteTimeUtc((Join-Path $donorNm '.modules.yaml')) -ne $d.at) { throw "the donor $(Split-Path $d.donor -Leaf) changed during the clone" }
+    foreach ($x in @($made | Where-Object { $_ -ne $nm })) { Remove-Item -LiteralPath (Join-Path $x '.agentq-clone-incomplete') -Force }
+    [AqNmClone]::CopyRewritten((Join-Path $donorNm '.modules.yaml'), (Join-Path $nm '.modules.yaml'), $d.donor, $path)
+    Remove-Item -LiteralPath $marker -Force
+  } catch {
+    $msg = $_.Exception.Message
+    foreach ($x in @($made)) { try { [void][AqNmClone]::SafeDelete($x) } catch {} }
+    return @{ ok = $false; step = "node_modules clone from $(Split-Path $d.donor -Leaf) failed: $msg" }
+  }
+  $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+  Write-Journal @{ event = 'slot-prep-cloned'; resource = "slot:${repoName}:$(Split-Path $path -Leaf)"; repo = $repoName; donor = $d.donor; lock = $d.lock.Substring(0, 8); dirs = $tot.dirs; files = $tot.files; links = $tot.links; copies = $tot.copies; rewritten = $tot.rewritten; importers = ($parts.Count - 1); sec = $sec }
+  @{ ok = $true; step = "cloned node_modules from $(Split-Path $d.donor -Leaf) ($($tot.files) hard-linked files, $($tot.links) links, $($tot.rewritten) rewritten, ${sec}s)" }
+}
 # Fresh slots failed their first commit/gate ~19 times: missing node_modules after a lockfile change,
 # no .husky/_ (hooks silently skipped), unbuilt workspace dists. Prepare-Slot makes the slot usable:
-#  - repo script scripts/slot-prep.ps1 -Worktree <path> -Main <main> if present (repo knows best);
-#  - else for pnpm repos: frozen install under install:<repo> when the lockfile differs from the last
+#  - a hollow pnpm slot first gets a donor slot's node_modules (Copy-SlotNodeModules, ADR 0027);
+#  - repo script scripts/slot-prep.ps1 -Worktree <path> -Main <main> if present (repo knows best), with every agentq run
+#    it starts pinned to this machine (AGENTQ_WHERE=local): a slot-prep install or build in the cloud returns 0 and
+#    leaves the LOCAL slot exactly as it was;
+#  - else for pnpm repos: frozen install under install:<repo> (-Where local) when the lockfile differs from the last
 #    prep, and .husky/_ copied from the main clone when the worktree lacks it.
 # Never fails the lease: problems are printed + journaled (slot-prep-failed) and the slot is marked
-# not ready in <coord>/prep/<repo>--<slot>.json, so the agent knows before its first commit.
+# not ready in <coord>/prep/<repo>--<slot>.json, so the agent knows before its first commit. A pnpm slot that still has
+# no node_modules is never ready, whatever the prep script returned.
 function Prepare-Slot([string]$main, [string]$path, [string]$repoName) {
   if ($env:AGENTQ_NO_PREP -eq '1') { return }
   # State lives in the coord dir, not in the slot: an untracked file there made every clean slot look
@@ -1219,24 +1413,39 @@ function Prepare-Slot([string]$main, [string]$path, [string]$repoName) {
   $pd = Join-Path $Root 'prep'; if (-not (Test-Path -LiteralPath $pd)) { New-Item -ItemType Directory -Force $pd | Out-Null }
   $stateF = Join-Path $pd ((Safe "$repoName--$(Split-Path $path -Leaf)") + '.json')
   $st = [ordered]@{ at = (Iso (Now)); lock = ''; steps = @(); ready = $true }
+  $lockF = Join-Path $path 'pnpm-lock.yaml'
+  $isPnpm = Test-Path -LiteralPath $lockF
+  $modsF = Join-Path $path 'node_modules\.modules.yaml'
+  $cloned = $false
   try {
+    if ($isPnpm -and -not (Test-Path -LiteralPath $modsF)) {
+      $cl = Copy-SlotNodeModules $main $path $repoName
+      $st.steps += $cl.step; $cloned = [bool]$cl.ok
+    }
     $custom = Join-Path $path 'scripts\slot-prep.ps1'
     if (Test-Path -LiteralPath $custom) {
-      $out = @(& pwsh -NoProfile -File $custom -Worktree $path -Main $main 2>&1 | ForEach-Object { "$_" })
-      $st.steps += "slot-prep.ps1 rc=$LASTEXITCODE"
-      if ($LASTEXITCODE) { $st.ready = $false; $out | Select-Object -Last 15 | ForEach-Object { [Console]::Error.WriteLine("  slot-prep: $_") } }
-    } elseif (Test-Path -LiteralPath (Join-Path $path 'pnpm-lock.yaml')) {
-      $lockHash = (Get-FileHash -LiteralPath (Join-Path $path 'pnpm-lock.yaml') -Algorithm SHA1).Hash
+      $prevWhere = $env:AGENTQ_WHERE
+      $env:AGENTQ_WHERE = 'local'
+      try {
+        $out = @(& pwsh -NoProfile -File $custom -Worktree $path -Main $main 2>&1 | ForEach-Object { "$_" })
+        $rc = $LASTEXITCODE
+      } finally { if ($null -eq $prevWhere) { Remove-Item Env:AGENTQ_WHERE -ErrorAction SilentlyContinue } else { $env:AGENTQ_WHERE = $prevWhere } }
+      $st.steps += "slot-prep.ps1 rc=$rc"
+      if ($rc) { $st.ready = $false; $out | Select-Object -Last 15 | ForEach-Object { [Console]::Error.WriteLine("  slot-prep: $_") } }
+    } elseif ($isPnpm) {
+      $lockHash = (Get-FileHash -LiteralPath $lockF -Algorithm SHA1).Hash
       $prev = $null; if (Test-Path -LiteralPath $stateF) { try { $prev = Get-Content -LiteralPath $stateF -Raw | ConvertFrom-Json } catch {} }
       $st.lock = $lockHash
-      $nm = Test-Path -LiteralPath (Join-Path $path 'node_modules\.modules.yaml')
-      if (-not $nm -or -not $prev -or (P $prev 'lock' '') -ne $lockHash -or -not (P $prev 'ready' $false)) {
+      $nm = Test-Path -LiteralPath $modsF
+      if ($cloned) { $st.steps += 'pnpm install skipped (node_modules cloned for this lockfile)' }
+      elseif (-not $nm -or -not $prev -or (P $prev 'lock' '') -ne $lockHash -or -not (P $prev 'ready' $false)) {
         $aq = Join-Path $PSScriptRoot 'agentq.ps1'
-        $out = @(& pwsh -NoProfile -File $aq run -Resource install -Purpose "slot prep $repoName/$(Split-Path $path -Leaf)" -Repo $path -- pnpm install --frozen-lockfile --prefer-offline 2>&1 | ForEach-Object { "$_" })
+        $out = @(& pwsh -NoProfile -File $aq run -Resource install -Where local -Purpose "slot prep $repoName/$(Split-Path $path -Leaf)" -Repo $path -- pnpm install --frozen-lockfile --prefer-offline 2>&1 | ForEach-Object { "$_" })
         $st.steps += "pnpm install rc=$LASTEXITCODE"
         if ($LASTEXITCODE) { $st.ready = $false; $out | Select-Object -Last 12 | ForEach-Object { [Console]::Error.WriteLine("  slot-prep: $_") } }
       } else { $st.steps += 'pnpm install skipped (lockfile unchanged)' }
     }
+    if ($isPnpm -and -not (Test-Path -LiteralPath $modsF)) { $st.ready = $false; $st.steps += 'no node_modules after prep (the first commit would fail its prettier step)' }
     $hp = "$(& git -C $path config --get core.hooksPath 2>$null)".Trim()
     if ($hp -eq '.husky/_' -and -not (Test-Path -LiteralPath (Join-Path $path '.husky\_\pre-commit'))) {
       $srcH = Join-Path $main '.husky\_'

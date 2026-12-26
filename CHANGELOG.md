@@ -6,6 +6,25 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A hollow pnpm slot gets a donor's node_modules, and slot prep never runs in the cloud (2026-12-26, coordinator
+  56d6cfca GO request "(2) hollow slots", ADR 0027).** 12 of 28 codai slots had no `node_modules`:
+  - slot prep's install ran in the cloud (`cloudDefaultWhere: cloud`): 91 installs that day, all rc 0, all no-ops for
+    the local slot;
+  - an agent process cannot run pnpm at all (Windows RedirectionGuard, os error 448);
+  - the prep record still said ready.
+
+  The first commit then failed, because codai's prettier probe read `missing` and its `pnpm exec` fallback could not
+  start. The fixes:
+  - **Clone from a donor.** A hollow slot first gets the node_modules of a donor slot: identical `pnpm-lock.yaml` and a
+    complete current install. The leasing process does it itself and never reads through a link:
+    - files are hard-linked, by 8 workers: 53 s for a real 134k-file codai tree, 479 s single-threaded;
+    - links are recreated with the donor's own targets;
+    - pnpm's state files and `.bin` shims are rewritten to the slot's path.
+  - **All or nothing.** A marker is written first and `.modules.yaml` last, a failed clone is removed with a link-safe
+    delete, and a `node_modules` the clone did not start is never touched. Journal: `slot-prep-cloned`.
+  - **Prep stays local.** The repo's prep script runs with `AGENTQ_WHERE=local`; the generic install uses
+    `-Where local`.
+  - **Readiness is truthful.** A pnpm slot with no `node_modules` after prep is never ready, and the record says why.
 - **A dead job names its cause: one killed with its agent host reads "re-run it", not a bare `dead` (2026-12-26,
   coordinator 56d6cfca, ADR 0026).** Every tool-call shell of the Copilot app runs in its own kill-on-close Windows job
   object (breakaway not allowed), and a `job-start` runner stays in it. So an app restart, or the app shutting down one
