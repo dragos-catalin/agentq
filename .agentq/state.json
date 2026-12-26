@@ -1,11 +1,11 @@
 {
-  "exportedAt": "2026-12-26T08:32:24.096Z",
+  "exportedAt": "2026-12-26T08:47:02.507Z",
   "plans": [
     {
-      "goal": "KI36TP r2: GO (a) received 07:39Z for ki36-eps-bound @ d7b14a6a4b (8c0b0826f7 + eps bound). LAND RUNNING in my shell land-eps since 07:39Z (log files\\evidence\\land-eps.log; queued rank 5 at 07:59Z). NEXT on completion: read landed sha from the log -> pwsh files\\evidence\\post-land-verify-eps.ps1 -Landed <sha> (must be 10/10 PASS) -> post-land checks files\\evidence\\post-checks-r2c.ps1 -Slot scratch-8 -Base <landed~2> at a detached checkout of the landed sha -> FLEET 376d0f50: pin tool (blob 4330a90986, sha256 3670f4a2...), Phase 1 check f57d636c7e (6c897ebc...), main startup blob now 812d568481 (CANARY fastokens default off; PYHOPPER 6b1114d3), the running KI-36 window stays on its own blob b39a06993e (do not touch mid-window) -> coordinator 56d6cfca: sha + gate job -> unlease scratch-8 (lease ecbb4e9d).",
+      "goal": "KI36TP r2: KI-36.2 follow-up LANDED 85c06789437a (done). EXPECTED re-pin = coordinator (b): only if FLEET schedules v4's window inside the 7-day H200 gate. NEW (coordinator 08:36Z, $0 CPU-only, only if WS7 ce70cd9b agrees): port the exactness rule (check v3.1 agreement()+fp64_rule() imported by path, + logits_rel_error eps gate) as the acceptance test for a TPU indexer top-k (sparsecore_topk vs lax.top_k, blocked indexer, DCP merge). Asked WS7 at ~08:40Z: Q1 want now? Q2 dump format (npz proposal) Q3 first comparison + sizes. If no/later -> tell coordinator, stop. If yes -> lease slot, red-first tests (positional false-FAIL control + planted wrong pick), commit, cloud gate, GO request. No slot held.",
       "next": [],
       "sessionId": "cc7c4704-04fb-4701-b087-5d3f7040e673",
-      "updatedAt": "2026-12-26T07:50:47.330Z",
+      "updatedAt": "2026-12-26T08:39:20.940Z",
       "version": 1
     }
   ],
