@@ -1,11 +1,11 @@
 {
-  "exportedAt": "2026-12-26T11:02:29.500Z",
+  "exportedAt": "2026-12-26T11:17:49.284Z",
   "plans": [
     {
-      "goal": "KI36TP r2: KI-36.2 follow-up LANDED 85c06789437a (done). EXPECTED re-pin = coordinator (b): only if FLEET schedules v4's window inside the 7-day H200 gate. NEW (coordinator 08:36Z, $0 CPU-only, only if WS7 ce70cd9b agrees): port the exactness rule (check v3.1 agreement()+fp64_rule() imported by path, + logits_rel_error eps gate) as the acceptance test for a TPU indexer top-k (sparsecore_topk vs lax.top_k, blocked indexer, DCP merge). Asked WS7 at ~08:40Z: Q1 want now? Q2 dump format (npz proposal) Q3 first comparison + sizes. If no/later -> tell coordinator, stop. If yes -> lease slot, red-first tests (positional false-FAIL control + planted wrong pick), commit, cloud gate, GO request. No slot held.",
+      "goal": "KI36TP r2: TPU indexer acceptance (KI-36 rule port for WS7 fix 4; coordinator 56d6cfca; WS7 ce70cd9b agreed 08:50Z, format = profile_phase.phase_idxdump @ a5b248ef30). Slot scratch-8 lease 8ee995d3, branch kdwn-idx-acceptance. Commit 05e28edff5 (tree d42d0b3945): deploy/kdwn-serve/idx-acceptance/{idx_acceptance.py,test_idx_acceptance.py}; 13/13 tests local (incl. differential vs check v3.1, bf16 vs torch); mutation 5/5 red (files\\evidence\\idx-mutation-check.txt). Cloud gate job 20261226-111414-dc5b running. NEXT: gate PASS -> push origin kdwn-idx-acceptance -> KI36J 00a59257 review (rigorous intervals; stricter than v3.1 on tie rows) + WS7 FYI (2(a) not needed: rows judged from q/w/k) -> run on Window M dumps gs://codai-training-training-eu/kdwn-ws7/ws7-v41a-fm-20261226a/m/idxdump/ in the CLOUD (not the desktop) when WS7 pings (~13:15-13:45Z) -> GO request to coordinator. EXPECTED re-pin parked (b). Keep the lease alive (agentq renew) during waits.",
       "next": [],
       "sessionId": "cc7c4704-04fb-4701-b087-5d3f7040e673",
-      "updatedAt": "2026-12-26T08:39:20.940Z",
+      "updatedAt": "2026-12-26T11:14:44.189Z",
       "version": 1
     }
   ],
