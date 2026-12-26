@@ -369,5 +369,7 @@ Ok ((JEvents 'scj-l') -contains 'janitor-prune') 'L journaled janitor-prune'
 # the backup (the proof) is NOT deleted by the prune
 Ok (Test-Path (Join-Path (Join-Path $env:SHARED_CLONE_JANITOR_BACKUP 'scj-l') '20260101-000000\manifest.json')) 'L the backup that proved durability is kept'
 
-Remove-Item -Recurse -Force $root
+# The verdict is $fail. A handle still open on the fixture at cleanup is the box, not the code (2026-12-26: exit 1
+# with 103/103 PASS under load, the scj-* root left with 96 files), so the removal must not throw under 'Stop'.
+Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }

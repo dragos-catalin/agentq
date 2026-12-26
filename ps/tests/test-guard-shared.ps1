@@ -194,5 +194,5 @@ if ($ps51) {
   Ok ($r.out -match '"permissionDecision":"deny"') 'nested clone refused under Windows PowerShell 5.1 too'
 }
 Remove-Item Env:AGENTQ_CONFIG
-Remove-Item -Recurse -Force $root
+Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }

@@ -474,5 +474,5 @@ Ok ($out -match '== LONG REFUSE \(>30 min\) ==') '16f alerts again after recover
 Ok ((LrJournal $leaf) -eq 2) '16f a second journal event'
 $env:GIT_AUTOSYNC_COORD = $prevCoord; $env:GIT_AUTOSYNC_MUTEX = $prevMutex
 
-Remove-Item -Recurse -Force $root
+Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }
