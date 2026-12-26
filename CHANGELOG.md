@@ -6,6 +6,25 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A dead job names its cause: one killed with its agent host reads "re-run it", not a bare `dead` (2026-12-26,
+  coordinator 56d6cfca, ADR 0026).** Every tool-call shell of the Copilot app runs in its own kill-on-close Windows job
+  object (breakaway not allowed), and a `job-start` runner stays in it. So an app restart, or the app shutting down one
+  session, kills every job that session started. The 05:58Z restart killed two KI-36 jobs that way, and both read as
+  plain `dead`.
+  - `job-start` records the agent host (the nearest ancestor among agentq's `AgentHostNames`, with its pid and start
+    time), its job-object scope and the boot time.
+  - A dead runner (no `EXIT=` line) is classified `host-reboot`, `host-exit`, `host-exit-inferred` (an older row with
+    no host fields, whose every live agent host is newer than its last output) or `unknown`.
+  - `jobs list` shows `DEAD[host-exit]`. `jobs show` and `wait-job` print the evidence plus "not a verdict on the work:
+    re-run it" for a host cause.
+  - The status notice now lists stored `dead` rows with their cause. It is still read-only.
+  - The reapers (agentq-sync, `jobs reap`, `jobs orphans -Kill`) store `deadCause`/`deadEvidence` and journal ONE
+    `job-dead` line per job.
+  - The state stays `dead`: the hub takes exactly six states, and the new fields are not mirrored.
+  - Also fixed: a reaped runner whose log HAS the `EXIT=` line is stored `done`/`failed` with that code, not `dead`.
+  - test-jobs +15 checks (red on the batch-3 tools: 9 fails, then the missing classifier); test-jobs-since +2 (red: 2
+    fails).
+
 - **An install never changes an existing live config key silently: it refuses unless the key is accepted (2026-12-25,
   coordinator ba444d3f, ADR 0025).** `ps/install.ps1` merges the checkout's `agentq-config.json` into the live one, and
   three merge rules CHANGE keys the live copy already has: an array grows, `landGate` is checkout-owned, and a shape

@@ -72,7 +72,8 @@ function Invoke-ReapJobs {
     foreach ($j in @(Get-AllJobs)) {
       if ("$($j['state'])" -notin 'running', 'starting') { continue }
       if (Test-JobPidAlive ([int]$j['pid']) $j['pidStart']) { continue }
-      Update-Job $j['id'] @{ state = 'dead'; endedAt = (Get-JobIso ([DateTime]::UtcNow)); reapedBy = 'agentq-sync' }
+      # ADR 0026: dead WITH its cause (or done/failed when the log's EXIT line shows it finished) + one job-dead line
+      $null = Set-JobDead $j 'agentq-sync'
       $n++
     }
   } catch { [Console]::Error.WriteLine("agentq-sync: reap skipped: $_") }

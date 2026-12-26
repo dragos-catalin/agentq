@@ -51,6 +51,9 @@ $log = Join-Path $logDir "$id.log"
 # Owner = the agent's shell (our parent pwsh), so `jobs orphans` can tell when the owner is gone.
 $owner = $PID
 try { $pp = (Get-Process -Id $PID).Parent; if ($pp -and $pp.ProcessName -match '^(pwsh|powershell)$') { $owner = $pp.Id } } catch { }
+# ADR 0026: the evidence a later reader needs to name WHY the job died - the agent host it lives under (the runner
+# inherits this process's job object, so it dies when that host closes the job), the job-object scope, the boot time.
+$hostInfo = Get-JobHostInfo $PID
 
 $display = if ($File) { (@("-File `"$File`"") + @($ArgList | ForEach-Object { "$_" })) -join ' ' } else { $Command }
 Save-Job @{
@@ -58,6 +61,7 @@ Save-Job @{
   cwd = $Cwd; repo = $Repo; placement = $Placement; pid = 0; pidStart = $null; log = $log; expectedMin = $ExpectedMin
   startedAt = (Get-JobIso ([DateTime]::UtcNow)); state = 'running'; ownerPid = $owner; host = $env:COMPUTERNAME
   exitCode = $null; endedAt = $null; priority = $Priority
+  hostPid = $hostInfo.hostPid; hostStart = $hostInfo.hostStart; hostName = $hostInfo.hostName; jobScope = $hostInfo.jobScope; bootAt = $hostInfo.bootAt
 }
 $runner = Join-Path $PSScriptRoot 'job-run.ps1'
 # ShellExecute + Hidden: the runner gets its OWN hidden console and inherits NO handles. Inheriting our

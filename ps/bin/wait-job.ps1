@@ -395,7 +395,12 @@ while ($true) {
         if ($st -in 'failed', 'killed') { Say "FAILED: job $JobId $st (exit $($j['exitCode']))"; Add-WakeRecord $JobId 'failed' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 15 | ForEach-Object { Write-Output "  $_" }; exit 1 }
         $le = Get-JobLogExit $Log
         if ($null -ne $le) { if ($le -eq 0) { Say "DONE: EXIT=0 in log"; exit 0 }; Say "FAILED: EXIT=$le in log"; exit 1 }
-        Say "FAILED: job process is gone without an EXIT marker (DEAD)"; Add-WakeRecord $JobId 'dead' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 15 | ForEach-Object { Write-Output "  $_" }; exit 1
+        Say "FAILED: job process is gone without an EXIT marker (DEAD)"
+        # ADR 0026: name why (the reaper's stored cause, else judged now from what job-start recorded)
+        $dc = if ($j -and "$($j['state'])" -eq 'dead' -and $j['deadCause']) { @{ cause = "$($j['deadCause'])"; evidence = "$($j['deadEvidence'])" } }
+        elseif ($j) { Get-JobDeathCause $j $(if ($Log -and (Test-Path -LiteralPath $Log)) { (Get-Item -LiteralPath $Log).LastWriteTimeUtc } else { $null }) } else { $null }
+        if ($dc) { Say "cause: $($dc.cause) - $($dc.evidence)$(if (Test-JobHostCause $dc.cause) { ' - not a verdict on the work: re-run it' })" }
+        Add-WakeRecord $JobId 'dead' $sw.Elapsed.TotalSeconds $maxS (Get-WaitEndedUtc); Read-JobTail $Log 15 | ForEach-Object { Write-Output "  $_" }; exit 1
       }
       if ($Log) {
         # final read: the marker may have landed between the size check and the exit

@@ -7,9 +7,10 @@
   read verb - it failed `test-status-readonly.ps1` (ADR 0009, OQ-007) the moment it ran in a land gate.
   The replacement is a STATELESS WINDOW, and this suite pins both halves of that promise:
 
-    * only terminal STORED states (done|failed|killed) whose endedAt lies inside the window (default
+    * only terminal STORED states (done|failed|killed|dead) whose endedAt lies inside the window (default
       45 min, clamped to [1, 1440], tunable with CODAI_JOBS_NOTICE_MIN) are reported, newest first,
       truncated to the newest -max, with a non-terminal row (still running, no endedAt) never listed;
+      a `dead` row carries the cause its reaper stored (ADR 0026), and a host death reads "re-run it";
     * the notice is STATELESS: a repeat call prints the same rows again until they age out (bounded,
       idempotent nagging - there is no cursor to advance, and nothing to drift);
     * it WRITES NOTHING: the whole coord root is byte-identical (hash, size, mtime) after a call that
@@ -152,6 +153,19 @@ Check 'default max is 5' ($r5.Count -eq 5 -and ($r5.id -join ',') -eq 'js-t1,js-
 $r0m = @(Get-JobsFinishedRecently 45 0)
 Check 'a bad -max (0) is clamped, not a silent off switch' ($r0m.Count -eq 1 -and $r0m[0].id -eq 'js-t1') "count=$($r0m.Count)"
 Get-ChildItem -LiteralPath $jobsDir -Filter 'js-t*.json' | Remove-Item -Force
+
+# --- 4b. ADR 0026: a STORED dead job is a finished fact too, reported WITH its cause --------------------
+# A job killed with its agent host (the 2026-12-26 05:58Z app restart killed two KI-36 jobs that way) must reach the
+# agent that started it at its next status read: the reaper stored the cause, and the notice names it.
+Write-JobRow 'js-dead' 'dead' ([datetime]::UtcNow.AddSeconds(-30)) 'host-killed job' $null ([datetime]::UtcNow.AddMinutes(-4))
+$dr = Get-Content -LiteralPath (Join-Path $jobsDir 'js-dead.json') -Raw | ConvertFrom-Json -AsHashtable
+$dr['deadCause'] = 'host-exit'; $dr['deadEvidence'] = 'its agent host copilot 4242 exited, and the job died with it'
+$dr | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $jobsDir 'js-dead.json') -Encoding utf8
+$rD = @(Get-JobsFinishedRecently 45 5)
+Check 'ADR 0026: a stored dead job is listed, carrying its cause' (@($rD | Where-Object { $_.id -eq 'js-dead' -and $_.state -eq 'dead' -and $_.cause -eq 'host-exit' }).Count -eq 1) "ids=$(($rD.id) -join ',')"
+$lD = @(@(Write-JobsFinishedNotice 45 5) | Where-Object { "$_" -match '^\s+js-dead ' })
+Check 'ADR 0026: the notice line names the cause and says re-run it' ($lD.Count -eq 1 -and "$($lD[0])" -match "js-dead dead\(-\) 'host-killed job' 3\.\dm  \[host-exit\] its agent host copilot 4242 exited" -and "$($lD[0])" -match 'not a verdict on the work: re-run it') "line=$($lD -join ' | ')"
+Remove-Item -LiteralPath (Join-Path $jobsDir 'js-dead.json') -Force
 
 # --- 5. READ-ONLY, measured on the PRINTING path: the whole coord root is byte-identical -------------
 # A no-write claim about a silent call is vacuous; with js-j2/js-j3/js-j6 fresh, the notice below

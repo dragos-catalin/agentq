@@ -70,7 +70,7 @@ function Show-List {
   }
   $views | ForEach-Object {
     [pscustomobject]@{
-      id = $_.id; label = $_.label; state = $_.state.ToUpperInvariant() + $(if ($null -ne $_.exitCode -and $_.state -ne 'running') { "($($_.exitCode))" })
+      id = $_.id; label = $_.label; state = $_.state.ToUpperInvariant() + $(if ($null -ne $_.exitCode -and $_.state -ne 'running') { "($($_.exitCode))" }) + $(if ($_.state -eq 'dead' -and $_.deadCause) { "[$($_.deadCause)]" })
       runMin = $_.runtimeMin; expMin = $_.expectedMin; quietMin = $_.lastOutputAgeMin; log = $_.log
     }
   } | Format-Table -AutoSize | Out-String -Width 260
@@ -109,6 +109,7 @@ function Show-Job {
   if ($Json) { [ordered]@{ job = $j; view = $v; tail = @(Read-JobTail "$($j['log'])" $Tail) } | ConvertTo-Json -Depth 5; return }
   $j | ConvertTo-Json -Depth 5
   "computed: state=$($v.state) runtime=$($v.runtimeMin)m expected=$($v.expectedMin)m lastOutput=$($v.lastOutputAgeMin)m ago"
+  if ($v.state -eq 'dead' -and $v.deadCause) { "cause: $($v.deadCause) - $($v.deadEvidence)$(if (Test-JobHostCause $v.deadCause) { ' - not a verdict on the work: re-run it' })" }
   "--- tail $Tail ($($j['log']))"
   Read-JobTail "$($j['log'])" $Tail | ForEach-Object { "  $_" }
 }
@@ -213,7 +214,11 @@ function Invoke-Orphans {
   $rows | Format-Table -AutoSize | Out-String -Width 260
   if ($Kill) {
     foreach ($r in $rows | Where-Object kind -eq 'process') { "kill $($r.pid):"; Stop-Tree $r.pid | ForEach-Object { "  $_" } }
-    foreach ($r in $rows | Where-Object kind -eq 'job-dead') { Update-Job $r.name @{ state = 'dead'; endedAt = (Get-JobIso ([DateTime]::UtcNow)) } }
+    foreach ($r in $rows | Where-Object kind -eq 'job-dead') {
+      # Only a row still STORED as running/starting is reaped (and journalled once); an already-dead row is left alone.
+      $jr = Read-Job $r.name
+      if ($jr -and "$($jr['state'])" -in 'running', 'starting') { $null = Set-JobDead $jr 'jobs.ps1 orphans' }
+    }
   } else { 'report only; re-run with -Kill to kill the listed process trees (check each first)' }
 }
 
@@ -226,13 +231,13 @@ function Invoke-Reap {
     $st = "$($j['state'])"
     if ($st -notin 'running', 'starting') { continue }
     if (Test-JobPidAlive ([int]$j['pid']) $j['pidStart']) { continue }
-    $rows += [pscustomobject]@{ id = "$($j['id'])"; pid = [int]$j['pid']; state = $st; label = "$($j['label'])" }
-    if (-not $WhatIf) { Update-Job $j['id'] @{ state = 'dead'; endedAt = (Get-JobIso ([DateTime]::UtcNow)); reapedBy = 'jobs.ps1 reap' } }
+    $stored = if ($WhatIf) { '' } else { Set-JobDead $j 'jobs.ps1 reap' }
+    $rows += [pscustomobject]@{ id = "$($j['id'])"; pid = [int]$j['pid']; state = $st; label = "$($j['label'])"; now = $stored }
   }
   if ($Json) { ConvertTo-Json -InputObject @($rows) -Depth 4; return }
   if (-not $rows.Count) { 'no stale jobs to reap'; return }
-  foreach ($r in $rows) { "{0,-12} {1,-26} pid {2}  {3}" -f $(if ($WhatIf) { '(would reap)' } else { 'reaped' }), $r.id, $r.pid, $r.label }
-  "$(if ($WhatIf) { 'would mark' } else { 'marked' }) $($rows.Count) job(s) dead"
+  foreach ($r in $rows) { "{0,-12} {1,-26} pid {2}  {3}{4}" -f $(if ($WhatIf) { '(would reap)' } else { 'reaped' }), $r.id, $r.pid, $r.label, $(if ($r.now -and $r.now -ne 'dead') { "  -> $($r.now) (its log has the EXIT line)" }) }
+  "$(if ($WhatIf) { 'would mark' } else { 'marked' }) $($rows.Count) job(s) dead$(if (@($rows | Where-Object { $_.now -and $_.now -ne 'dead' }).Count) { ' or finished' })"
 }
 
 switch ($Verb) {

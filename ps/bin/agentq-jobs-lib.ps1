@@ -105,6 +105,168 @@ function Test-JobPidAlive([int]$procId, $startTicks) {
   $true
 }
 
+# ---- why a job died (2026-12-26, ADR 0026) ---------------------------------------------------------
+# `dead` = the runner pid is gone and its log has no EXIT line. That used to lump together a job killed WITH ITS
+# AGENT HOST, a machine reboot, a crash or OOM and a manual Stop-Process. Measured 2026-12-26: every tool-call
+# shell of the Copilot app runs in its OWN kill-on-close Windows job object, held by the session's copilot.exe
+# (breakaway not allowed), and a job-start runner stays in it - so an app restart, or the app shutting down ONE
+# session, kills every job that session started. Two KI-36 jobs died that way at the 05:58Z restart and read as
+# plain `dead`. job-start now records the host (pid + start), the job-object scope and the boot time, and the
+# cause is named from that evidence. The STATE stays `dead`: the hub accepts exactly six states.
+# Keep this list equal to $script:AgentHostNames in agentq.ps1 (test-jobs.ps1 pins the parity).
+$script:JobHostNamesDefault = @('copilot', 'claude', 'codex', 'Code', 'Code - Insiders', 'cursor', 'windsurf', 'copilotapphost')
+function Get-JobHostNames {
+  if ($env:AGENTQ_JOB_HOST_NAMES) { return @("$env:AGENTQ_JOB_HOST_NAMES" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+  $script:JobHostNamesDefault
+}
+# The machine's boot time (UTC). AGENTQ_JOB_BOOT_AT (ISO-8601) overrides it for the suites.
+function Get-JobBootUtc {
+  if ($env:AGENTQ_JOB_BOOT_AT) { $b = ConvertTo-JobUtc $env:AGENTQ_JOB_BOOT_AT; if ($b) { return $b } }
+  [DateTime]::UtcNow.AddMilliseconds(-[double][Environment]::TickCount64)
+}
+# This process's Windows job-object scope: 'kill-on-close' (whoever holds the job kills it on close), 'job' (in a
+# job without that limit), 'none', or 'unknown' when the query is unavailable. Read-only.
+function Get-JobObjectScope {
+  try {
+    if (-not ('AqJobObjectQuery' -as [type])) {
+      Add-Type -ErrorAction Stop -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class AqJobObjectQuery {
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returnLength);
+  public static string Scope() {
+    bool inJob;
+    if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob)) return "unknown";
+    if (!inJob) return "none";
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): 144 bytes on x64, 112 on x86; LimitFlags is the DWORD at 16.
+    int size = IntPtr.Size == 8 ? 144 : 112;
+    IntPtr buf = Marshal.AllocHGlobal(size);
+    try {
+      if (!QueryInformationJobObject(IntPtr.Zero, 9, buf, size, IntPtr.Zero)) return "job";
+      uint flags = (uint)Marshal.ReadInt32(buf, 16);
+      return (flags & 0x2000) != 0 ? "kill-on-close" : "job";
+    } finally { Marshal.FreeHGlobal(buf); }
+  }
+}
+'@
+    }
+    [AqJobObjectQuery]::Scope()
+  } catch { 'unknown' }
+}
+# What job-start records about the agent host: the nearest ANCESTOR (never the caller itself) whose image is an
+# agent host, its start time, the job-object scope and the boot time. hostPid 0 = no host in the ancestry.
+function Get-JobHostInfo([int]$FromPid = $PID) {
+  $names = @(Get-JobHostNames)
+  $info = [ordered]@{ hostPid = 0; hostStart = $null; hostName = $null; jobScope = (Get-JobObjectScope); bootAt = (Get-JobIso (Get-JobBootUtc)) }
+  try {
+    $p = (Get-Process -Id $FromPid -ErrorAction Stop).Parent
+    for ($i = 0; $i -lt 16 -and $p; $i++) {
+      if ($names -contains $p.ProcessName) {
+        $info.hostPid = $p.Id; $info.hostName = $p.ProcessName
+        try { $info.hostStart = $p.StartTime.ToUniversalTime().Ticks } catch { }
+        break
+      }
+      $p = $p.Parent
+    }
+  } catch { }
+  $info
+}
+# Live processes with one of the host image names, with their start time (UTC).
+function Get-JobLiveHosts([string[]]$Names) {
+  @(foreach ($p in @(Get-Process -Name $Names -ErrorAction SilentlyContinue)) {
+      $st = $null; try { $st = $p.StartTime.ToUniversalTime() } catch { }
+      if ($st) { [pscustomobject]@{ id = $p.Id; name = $p.ProcessName; start = $st } }
+    })
+}
+# Why a job whose runner is gone WITHOUT an EXIT line died. Returns @{ cause; evidence }:
+#   host-reboot         the machine booted after the job started
+#   host-exit           its recorded agent host (pid + start time) is gone: it was killed with its host
+#   host-exit-inferred  an older record with no host fields, and every live agent host started after the job's
+#                       last output: it most likely died with the host that owned it
+#   unknown             anything else (a crash, OOM or a manual kill)
+function Get-JobDeathCause([hashtable]$j, $lastOut = $null) {
+  $started = ConvertTo-JobUtc $j['startedAt']
+  $boot = Get-JobBootUtc
+  if ($started -and $boot -gt $started.AddMinutes(1)) {
+    return [ordered]@{ cause = 'host-reboot'; evidence = "the machine booted at $($boot.ToString('yyyy-MM-ddTHH:mm:ss'))Z, after the job started at $($started.ToString('yyyy-MM-ddTHH:mm:ss'))Z" }
+  }
+  $quiet = if ($lastOut) { ([datetime]$lastOut).ToUniversalTime() } elseif ($started) { $started } else { $null }
+  $hp = 0; try { $hp = [int]$j['hostPid'] } catch { }
+  if ($hp -gt 0) {
+    $hn = "$($j['hostName'])"
+    if (Test-JobPidAlive $hp $j['hostStart']) {
+      return [ordered]@{ cause = 'unknown'; evidence = "the runner is gone without an EXIT line while its agent host $hn $hp is still alive (a crash, OOM or a manual kill)" }
+    }
+    $ev = "its agent host $hn $hp exited, and the job died with it"
+    if ($hn -and $quiet) {
+      $newer = @(Get-JobLiveHosts @($hn) | Where-Object { $_.start -gt $quiet } | Sort-Object start | Select-Object -First 1)
+      if ($newer.Count) { $ev += "; a new $hn started at $($newer[0].start.ToString('HH:mm:ss'))Z (the app or the session restarted)" }
+    }
+    if ("$($j['jobScope'])" -eq 'kill-on-close') { $ev += "; the job ran inside its host's kill-on-close job object" }
+    return [ordered]@{ cause = 'host-exit'; evidence = $ev }
+  }
+  if ($quiet) {
+    $live = @(Get-JobLiveHosts @(Get-JobHostNames))
+    if ($live.Count -and -not @($live | Where-Object { $_.start -le $quiet }).Count) {
+      $first = @($live | Sort-Object start)[0]
+      return [ordered]@{ cause = 'host-exit-inferred'; evidence = "no host was recorded (an older job); every live agent host started after the job's last output at $($quiet.ToString('HH:mm:ss'))Z (the oldest, $($first.name) $($first.id), at $($first.start.ToString('HH:mm:ss'))Z), so it most likely died with the host that owned it" }
+    }
+  }
+  [ordered]@{ cause = 'unknown'; evidence = 'the runner is gone without an EXIT line (a crash, OOM, a manual kill, or a host this record cannot name)' }
+}
+# A host death is not a verdict on the work: the agent should re-run it.
+function Test-JobHostCause([string]$cause) { $cause -in 'host-reboot', 'host-exit', 'host-exit-inferred' }
+# One journal line, with agentq's journal protocol (the mutex name and retries of Write-Journal in agentq.ps1;
+# `ts` is ISO-8601 UTC, always). $true only when the line is on disk.
+function Write-JobJournalEvent([hashtable]$Event) {
+  try {
+    $e = [ordered]@{}
+    foreach ($k in $Event.Keys) { $e[$k] = $Event[$k] }
+    $e['ts'] = [DateTime]::UtcNow.ToString('o')
+    if (-not $e.Contains('session')) { $e['session'] = if ($env:AGENTQ_SESSION) { "$env:AGENTQ_SESSION" } else { 'jobs' } }
+    $e['pid'] = $PID
+    $line = ($e | ConvertTo-Json -Compress -Depth 6)
+    $root = Get-JobCoordRoot
+    $sys = if ($env:AGENTQ_SYSTEM_HOME) { $env:AGENTQ_SYSTEM_HOME } elseif (-not $IsWindows -and -not $env:AGENTQ_HOME -and (Test-Path -LiteralPath '/var/lib/agentq/system.json')) { '/var/lib/agentq' } else { $root }
+    if (-not (Test-Path -LiteralPath $sys)) { New-Item -ItemType Directory -Force -Path $sys | Out-Null }
+    $path = Join-Path $sys 'journal.jsonl'
+    $m = $null; $got = $false
+    try { $m = [Threading.Mutex]::new($false, "Global\agentq-journal$(if ($env:AGENTQ_HOME) { '-' + ($env:AGENTQ_HOME.ToLowerInvariant() -replace '[^a-z0-9]', '_') })") } catch { $m = $null }
+    if ($m) { try { $got = $m.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $got = $true } catch { $got = $false } }
+    try {
+      $enc = [Text.UTF8Encoding]::new($false)
+      for ($i = 1; $i -le 25; $i++) {
+        try { [IO.File]::AppendAllText($path, $line + "`n", $enc); return $true } catch { Start-Sleep -Milliseconds ([Math]::Min(25 * $i, 200)) }
+      }
+      return $false
+    } finally { if ($m) { if ($got) { try { $m.ReleaseMutex() } catch { } }; $m.Dispose() } }
+  } catch { return $false }
+}
+# The reapers' one write (agentq-sync, `jobs reap`, `jobs orphans -Kill`) for a running/starting job whose runner is
+# gone: the EXIT line in its log still decides done/failed (the job finished; only its last registry write was
+# lost), otherwise it is `dead` with its cause, and ONE `job-dead` journal line names that cause. The reapers only
+# act on a running/starting row, so a job is journalled once. Returns the stored state.
+function Set-JobDead([hashtable]$j, [string]$by) {
+  $log = "$($j['log'])"
+  $now = Get-JobIso ([DateTime]::UtcNow)
+  $le = if ($log) { Get-JobLogExit $log } else { $null }
+  if ($null -ne $le) {
+    $st = if ($le -eq 0) { 'done' } else { 'failed' }
+    Update-Job $j['id'] @{ state = $st; exitCode = $le; endedAt = $now; reapedBy = $by }
+    return $st
+  }
+  $lastOut = if ($log -and (Test-Path -LiteralPath $log)) { (Get-Item -LiteralPath $log).LastWriteTimeUtc } else { $null }
+  $dc = Get-JobDeathCause $j $lastOut
+  Update-Job $j['id'] @{ state = 'dead'; endedAt = $now; reapedBy = $by; deadCause = $dc.cause; deadEvidence = $dc.evidence }
+  $null = Write-JobJournalEvent ([ordered]@{
+      event = 'job-dead'; resource = "job:$($j['id'])"; job = "$($j['id'])"; label = "$($j['label'])"; repo = "$($j['repo'])"
+      cause = $dc.cause; evidence = $dc.evidence; startedAt = "$($j['startedAt'])"
+      lastOutputAt = $(if ($lastOut) { Get-JobIso $lastOut } else { $null }); by = $by
+    })
+  'dead'
+}
+
 function Open-JobShared([string]$path) {
   [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
 }
@@ -151,20 +313,26 @@ function Get-JobView([hashtable]$j, [double]$stallMin = 5) {
   if ($log -and (Test-Path -LiteralPath $log)) { $lastOut = (Get-Item -LiteralPath $log).LastWriteTimeUtc }
   $state = "$($j['state'])"
   $exit = $j['exitCode']
+  $deadCause = $null; $deadEvidence = $null
   if ($state -in 'running', 'starting') {
     $alive = Test-JobPidAlive ([int]$j['pid']) $j['pidStart']
     if (-not $alive) {
       $le = Get-JobLogExit $log
       if ($null -ne $le) { $exit = $le; $state = $(if ($le -eq 0) { 'done' } else { 'failed' }) }
       elseif ($state -eq 'starting' -and $started -and ($now - $started).TotalSeconds -lt 30) { $state = 'starting' }
-      else { $state = 'dead' }
+      else {
+        $state = 'dead'
+        # ADR 0026: name the cause from the evidence job-start recorded (computed only for a job that just died;
+        # a STORED dead row carries the cause its reaper wrote, so old rows are never re-judged on every read).
+        $dc = Get-JobDeathCause $j $lastOut; $deadCause = $dc.cause; $deadEvidence = $dc.evidence
+      }
     } else {
       $exp = [double]$j['expectedMin']
       $runMin = if ($started) { ($now - $started).TotalMinutes } else { 0 }
       $quietMin = if ($lastOut) { ($now - $lastOut).TotalMinutes } elseif ($started) { $runMin } else { 0 }
       $state = if (($exp -gt 0 -and $runMin -gt 2 * $exp) -or $quietMin -gt $stallMin) { 'suspect' } else { 'running' }
     }
-  }
+  } elseif ($state -eq 'dead') { $deadCause = $j['deadCause']; $deadEvidence = $j['deadEvidence'] }
   # A stored state outside this vocabulary - a hand-written 'stopped' in jobs/*.json, an older tool's
   # name - used to flow out verbatim. agentq-sync pushes jobs[].state into the gateway's
   # agentqPushSchema, which accepts exactly these six and rejects the WHOLE push with HTTP 400; the
@@ -185,6 +353,7 @@ function Get-JobView([hashtable]$j, [double]$stallMin = 5) {
     expectedMin = $j['expectedMin']; lastOutputAt = $(if ($lastOut) { Get-JobIso $lastOut } else { $null })
     lastOutputAgeMin = $(if ($lastOut) { [math]::Round(($now - $lastOut).TotalMinutes, 1) } else { $null })
     log = $log; pid = $j['pid']; startedAt = $j['startedAt']; endedAt = $j['endedAt']
+    deadCause = $deadCause; deadEvidence = $deadEvidence
   }
 }
 
@@ -381,11 +550,12 @@ function Get-JobsFinishedRecently([int]$maxAgeMin = 45, [int]$max = 5) {
   if (-not (Test-Path -LiteralPath $dir)) { return @() }
   $cut = [DateTime]::UtcNow.AddMinutes(-$maxAgeMin)
   $out = [Collections.Generic.List[object]]::new()
-  # STORED terminal states only (done|failed|killed): the computed view is the job tools' business,
-  # never a "finished" fact for a notice.
+  # STORED terminal states only (done|failed|killed|dead): the computed view is the job tools' business,
+  # never a "finished" fact for a notice. `dead` joined 2026-12-26 (ADR 0026) with the cause its reaper
+  # stored: a job killed with its agent host must reach the agent that started it, or it waits on nothing.
   foreach ($j in Get-AllJobs) {
     $st = "$($j['state'])"
-    if ($st -notin 'done', 'failed', 'killed') { continue }
+    if ($st -notin 'done', 'failed', 'killed', 'dead') { continue }
     $end = ConvertTo-JobUtc $j['endedAt']
     if (-not $end -or $end -lt $cut) { continue }
     $started = ConvertTo-JobUtc $j['startedAt']
@@ -396,6 +566,8 @@ function Get-JobsFinishedRecently([int]$maxAgeMin = 45, [int]$max = 5) {
         exitCode   = $j['exitCode']
         endedAt    = Get-JobIso $end
         runtimeMin = $(if ($started) { [math]::Round(($end - $started).TotalMinutes, 1) } else { $null })
+        cause      = $(if ($st -eq 'dead') { "$($j['deadCause'])" } else { '' })
+        evidence   = $(if ($st -eq 'dead') { "$($j['deadEvidence'])" } else { '' })
       })
   }
   # endedAt is always Get-JobIso ('o' UTC), so a lexicographic sort IS the chronological one.
@@ -416,6 +588,10 @@ function Write-JobsFinishedNotice([int]$maxAgeMin = 45, [int]$max = 5) {
   foreach ($r in $rows) {
     $ex = if ($null -ne $r.exitCode) { "$($r.exitCode)" } else { '-' }
     $rt = if ($null -ne $r.runtimeMin) { "$($r.runtimeMin)m" } else { '?' }
-    Write-Output ("  {0} {1}({2}) '{3}' {4}" -f $r.id, $r.state, $ex, $r.label, $rt)
+    $why = ''
+    if ($r.state -eq 'dead' -and $r.cause) {
+      $why = "  [$($r.cause)] $($r.evidence)$(if (Test-JobHostCause $r.cause) { ' - not a verdict on the work: re-run it' })"
+    }
+    Write-Output ("  {0} {1}({2}) '{3}' {4}{5}" -f $r.id, $r.state, $ex, $r.label, $rt, $why)
   }
 }

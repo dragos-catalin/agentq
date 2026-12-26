@@ -453,6 +453,79 @@ Check 'jobs reap -WhatIf writes nothing' ($rwi.state -eq 'running' -and $wiOut -
 & pwsh -NoProfile -File $jobs reap | Out-Null
 $rrc = Get-Content (Join-Path $env:AGENTQ_HOME "jobs\reap-recycle.json") -Raw | ConvertFrom-Json
 Check 'jobs reap treats a recycled pid as dead' ($rrc.state -eq 'dead')
+
+# --- ADR 0026: a dead job names its CAUSE; the state stays `dead` (the hub takes exactly six states) -------------
+# Measured 2026-12-26: every tool-call shell of the Copilot app runs in its OWN kill-on-close job object held by the
+# session's copilot.exe, a job-start runner stays in it, and the 05:58Z app restart killed two KI-36 jobs that then
+# read as a bare `dead` - indistinguishable from a crash. job-start records the host; readers and reapers name it.
+# (`jobs orphans -Kill` is deliberately not driven here: it scans the WHOLE machine and could kill real processes.)
+$dcLog = Join-Path $cwd 'dc.log'; Set-Content -LiteralPath $dcLog -Value 'partial output'
+(Get-Item -LiteralPath $dcLog).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-2)
+function Plant-DcJob([string]$id, [hashtable]$extra) {
+  $row = @{ id = $id; label = "cause $id"; command = 'x'; cwd = $cwd; pid = 999999; pidStart = 1; log = $dcLog; expectedMin = 1; startedAt = [DateTime]::UtcNow.AddMinutes(-3).ToString('o'); state = 'running'; ownerPid = 999999; host = 'h' }
+  foreach ($k in $extra.Keys) { $row[$k] = $extra[$k] }
+  $row | ConvertTo-Json | Set-Content (Join-Path $env:AGENTQ_HOME "jobs\$id.json")
+}
+function Get-DcView([string]$id) { @((& pwsh -NoProfile -File $jobs list -All -Json) | ConvertFrom-Json | Where-Object { $_.id -eq $id }) | Select-Object -First 1 }
+# (a) the recorded host is alive -> the runner died on its own: `unknown`, and the evidence says the host lives
+$fakeHost = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 120' -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 300
+Plant-DcJob 'dc-host' @{ hostPid = $fakeHost.Id; hostStart = $fakeHost.StartTime.ToUniversalTime().Ticks; hostName = 'pwsh'; jobScope = 'kill-on-close'; bootAt = [DateTime]::UtcNow.AddDays(-2).ToString('o') }
+$v = Get-DcView 'dc-host'
+Check 'ADR 0026: a dead job whose recorded host still lives is cause unknown (state stays dead)' ($v.state -eq 'dead' -and $v.deadCause -eq 'unknown' -and "$($v.deadEvidence)" -match 'still alive') "state=$($v.state) cause=$($v.deadCause) ev=$($v.deadEvidence)"
+# (b) the host is gone -> `host-exit`, naming the host and the kill-on-close job object
+$fakeHost | Stop-Process -Force; $fakeHost.WaitForExit(10000) | Out-Null
+$v = Get-DcView 'dc-host'
+Check 'ADR 0026: the recorded host gone -> cause host-exit, evidence names the host and its kill-on-close job' ($v.state -eq 'dead' -and $v.deadCause -eq 'host-exit' -and "$($v.deadEvidence)" -match "agent host pwsh $($fakeHost.Id) exited" -and "$($v.deadEvidence)" -match 'kill-on-close') "cause=$($v.deadCause) ev=$($v.deadEvidence)"
+$tbl = (Run-Jobs @('list', '-All')).out
+Check 'ADR 0026: jobs list shows DEAD[host-exit]' ($tbl -match 'DEAD\[host-exit\]') $tbl
+$show = (Run-Jobs @('show', 'dc-host')).out
+Check 'ADR 0026: jobs show names the cause and says re-run it' ($show -match 'cause: host-exit' -and $show -match 're-run it') $show
+$rw = Run-Wait @('-JobId', 'dc-host', '-EveryS', '0.2', '-MaxSec', '10')
+Check 'ADR 0026: wait-job on a host-killed job fails DEAD and names the cause' ($rw.code -eq 1 -and $rw.out -match 'DEAD' -and $rw.out -match 'cause: host-exit' -and $rw.out -match 're-run it') "code=$($rw.code) out=$($rw.out)"
+# (c) the reaper persists the cause and journals ONE job-dead line with an ISO-8601 UTC ts
+& pwsh -NoProfile -File $jobs reap | Out-Null
+$rec = Get-Content (Join-Path $env:AGENTQ_HOME 'jobs\dc-host.json') -Raw | ConvertFrom-Json
+Check 'ADR 0026: jobs reap stores dead + deadCause + deadEvidence' ($rec.state -eq 'dead' -and $rec.deadCause -eq 'host-exit' -and "$($rec.deadEvidence)" -match 'exited' -and $rec.reapedBy) ($rec | ConvertTo-Json -Compress)
+$jfDc = Join-Path $env:AGENTQ_HOME 'journal.jsonl'
+function Get-DcJournal { @(if (Test-Path -LiteralPath $jfDc) { Get-Content -LiteralPath $jfDc | Where-Object { $_ -match '"event":"job-dead"' } | ForEach-Object { $_ | ConvertFrom-Json -DateKind String } | Where-Object { $_.job -eq 'dc-host' } }) }
+$jd = @(Get-DcJournal)
+$isoOk = $jd.Count -eq 1 -and "$($jd[0].ts)" -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$'
+Check 'ADR 0026: one job-dead journal line, cause host-exit, ts ISO-8601 UTC' ($isoOk -and $jd[0].cause -eq 'host-exit' -and $jd[0].lastOutputAt) "lines=$($jd.Count) $(($jd | ConvertTo-Json -Compress))"
+& pwsh -NoProfile -File $jobs reap | Out-Null
+Check 'ADR 0026: a second reap journals nothing more (a job is journalled once)' (@(Get-DcJournal).Count -eq 1) "lines=$(@(Get-DcJournal).Count)"
+# (d) a reaped job whose log has the EXIT line FINISHED: stored done/failed with that code, never dead
+$exLog = Join-Path $cwd 'dc-exit.log'; Set-Content -LiteralPath $exLog -Value "work`nEXIT=3`nDONE"
+Plant-DcJob 'dc-exited' @{ log = $exLog }
+& pwsh -NoProfile -File $jobs reap | Out-Null
+$rex = Get-Content (Join-Path $env:AGENTQ_HOME 'jobs\dc-exited.json') -Raw | ConvertFrom-Json
+Check 'ADR 0026: a reaped job with an EXIT line is stored failed(3), not dead' ($rex.state -eq 'failed' -and $rex.exitCode -eq 3 -and -not $rex.deadCause) ($rex | ConvertTo-Json -Compress)
+# (e) the rules, judged in-process with the evidence stubbed (deterministic on any box)
+. (Join-Path $Bin 'agentq-jobs-lib.ps1')
+$dcStarted = [DateTime]::UtcNow.AddMinutes(-30)
+$env:AGENTQ_JOB_BOOT_AT = [DateTime]::UtcNow.AddMinutes(-5).ToString('o')
+$c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o'); hostPid = $PID; hostStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks; hostName = 'pwsh' } $dcStarted.AddMinutes(1)
+Remove-Item Env:AGENTQ_JOB_BOOT_AT
+Check 'ADR 0026: a boot after the job started -> host-reboot' ($c.cause -eq 'host-reboot' -and $c.evidence -match 'booted') "$($c.cause): $($c.evidence)"
+function Get-JobLiveHosts([string[]]$Names) { @([pscustomobject]@{ id = 4242; name = 'copilot'; start = [DateTime]::UtcNow.AddMinutes(-10) }) }
+$c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o') } $dcStarted.AddMinutes(2)
+Check 'ADR 0026: an older record (no host) whose every live host started after its last output -> host-exit-inferred' ($c.cause -eq 'host-exit-inferred' -and $c.evidence -match 'copilot 4242') "$($c.cause): $($c.evidence)"
+function Get-JobLiveHosts([string[]]$Names) { @([pscustomobject]@{ id = 4243; name = 'copilot'; start = [DateTime]::UtcNow.AddHours(-2) }) }
+$c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o') } $dcStarted.AddMinutes(2)
+Check 'ADR 0026: a live host older than the last output -> unknown (no inference)' ($c.cause -eq 'unknown') "$($c.cause): $($c.evidence)"
+function Get-JobLiveHosts([string[]]$Names) { @() }
+$c = Get-JobDeathCause @{ startedAt = $dcStarted.ToString('o') } $dcStarted.AddMinutes(2)
+Check 'ADR 0026: no live host at all -> unknown' ($c.cause -eq 'unknown') "$($c.cause)"
+# (f) job-start records the host: the nearest AGENT-HOST ancestor (here this suite's pwsh, named through the env list)
+$env:AGENTQ_JOB_HOST_NAMES = 'pwsh'
+$hs = (& pwsh -NoProfile -File $start -Label 'dc host capture' -Command '"x"' -Cwd $cwd -ExpectedMin 1 -Json) | ConvertFrom-Json
+Remove-Item Env:AGENTQ_JOB_HOST_NAMES
+$hr = Get-Content (Join-Path $env:AGENTQ_HOME "jobs\$($hs.id).json") -Raw | ConvertFrom-Json
+Check 'ADR 0026: job-start records hostPid (the nearest host ancestor, not itself), hostStart, jobScope, bootAt' ($hr.hostPid -eq $PID -and $hr.hostStart -and $hr.hostName -eq 'pwsh' -and $hr.jobScope -in 'kill-on-close', 'job', 'none', 'unknown' -and $hr.bootAt) ($hr | Select-Object hostPid, hostStart, hostName, jobScope, bootAt | ConvertTo-Json -Compress)
+# (g) one host-name list in two files: the jobs library's default is agentq.ps1's AgentHostNames
+$aqNames = [regex]::Match((Get-Content -LiteralPath $aq -Raw), '(?m)^\$script:AgentHostNames = (@\(.*\))').Groups[1].Value
+$jlNames = [regex]::Match((Get-Content -LiteralPath (Join-Path $Bin 'agentq-jobs-lib.ps1') -Raw), '(?m)^\$script:JobHostNamesDefault = (@\(.*\))').Groups[1].Value
+Check 'ADR 0026: the jobs host-name list equals agentq.ps1 AgentHostNames' ($aqNames -and $aqNames -eq $jlNames) "agentq=$aqNames jobs=$jlNames"
 & pwsh -NoProfile -File $jobs kill $live.id | Out-Null
 
 # --- agentq-sync payload carries jobs[] in the contract shape ---------------------------------------
