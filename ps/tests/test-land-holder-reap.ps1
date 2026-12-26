@@ -72,6 +72,19 @@ function Plant-Holder([string]$id, $owner, [double]$createdMinAgo, [double]$acqu
   [IO.File]::WriteAllText($f, ($t | ConvertTo-Json -Compress)); [IO.File]::WriteAllText("$f.hb", '')
   $f
 }
+# A land WAITER in the real shape (not held), queued `createdMinAgo` minutes ago with queue sequence $seq.
+function Plant-Waiter([string]$id, $owner, [double]$createdMinAgo, [int]$seq, [string]$branch) {
+  New-Item -ItemType Directory -Force $qdir | Out-Null
+  $t = [ordered]@{
+    id = $id; seq = $seq; resource = 'land:repo'; pid = $owner.Id; procStart = $owner.StartTime.ToUniversalTime().ToString('o')
+    session = "waiter-$id"; purpose = "waiter $id"; cmd = 'land'; repo = $repo; host = [Environment]::MachineName
+    created = [DateTime]::UtcNow.AddMinutes(-$createdMinAgo).ToString('o')
+    v = 3; lane = 'quick'; prio = 0; bump = 0; held = $false; ready = $true; landBranch = $branch; landOnto = 'dev'; landGate = ''; claims = @()
+  }
+  $f = Join-Path $qdir ("{0:D8}-{1}.json" -f $seq, $id)
+  [IO.File]::WriteAllText($f, ($t | ConvertTo-Json -Compress)); [IO.File]::WriteAllText("$f.hb", '')
+  $f
+}
 # One poll of a land waiter: -TimeoutMin 0 gives every reaper exactly one verdict on the planted holder, then the
 # waiter either takes the freed lock and lands (exit 0) or gives up at once (exit 3).
 function Run-Waiter([string]$session, [string]$branch) {
@@ -111,7 +124,7 @@ function Topic([string]$name) {
   git -C $repo fetch -q origin 2>$null
 }
 try {
-  foreach ($n in 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8', 'w9', 'w10', 'c2') { Topic $n }
+  foreach ($n in 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8', 'w9', 'w10', 'w11', 'w12', 'w13', 'mine13', 'c2') { Topic $n }
   $sl = New-Sleeper
 
   # ---- H1 (R1): a holder whose OWN gate declared itself in flight (until in the future) is never reaped ---------
@@ -212,6 +225,38 @@ try {
   $hrow = @($stj.tickets | Where-Object { "$($_.resource)" -eq 'land:repo' -and "$($_.role)" -eq 'HOLD' })
   Check 'HB status -Json: the HOLD row carries heldMin (from the grant) and waitedMin (the queue)' ($hrow.Count -eq 1 -and [math]::Abs([double]$hrow[0].heldMin - 10) -lt 2 -and [math]::Abs([double]$hrow[0].waitedMin - 90) -lt 2) ($hrow | ConvertTo-Json -Compress)
   Check 'HB status text: the HOLD row reads "held Xm, waited Ym"' ($stt -match 'held 10(\.\d)?m, waited (89|90|91)(\.\d)?m') $stt
+
+  # ---- HT (throughput 3, default OFF): past landHoldTimeoutMin a holder gives the lock up - never mid-push - and the
+  #      re-run of its topic re-queues at the HEAD (class critical + its original queue time) --------------------------
+  Clean-Queues; Reset-Journal; SetCfg 30 ',"landHoldAlert":{"minutes":0}'
+  $ft1 = Plant-Holder 'tmo11' $sl 120 50 'mine11'
+  JW @{ event = 'land-gate-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(20).ToString('o'); declareMin = 45; gate = 'gate'; holderPid = $sl.Id; session = 'holder-tmo11' } 1
+  $r = Run-Waiter 'waiter-11' 'w11'
+  Check 'HT1 OFF by default: a 50-min hold (its gate declared in flight) is never broken' (-not (Reaped 'tmo11').Count -and (Test-Path $ft1) -and @(JAll 'land-hold-timeout').Count -eq 0 -and $r.code -eq 3) "exit=$($r.code)"
+  Clean-Queues; Reset-Journal; SetCfg 30 ',"landHoldAlert":{"minutes":0},"landHoldTimeoutMin":45'
+  $ft2 = Plant-Holder 'tmo12' $sl 120 50 'mine12'
+  JW @{ event = 'land-push-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(10).ToString('o'); holderPid = $sl.Id; ticket = 'tmo12'; repo = 'repo' } 1
+  $r = Run-Waiter 'waiter-12' 'w12'
+  Check 'HT2 ON: a holder whose PUSH is in flight is never broken by the timeout' ((Test-Path $ft2) -and @(JAll 'land-hold-timeout').Count -eq 0 -and $r.code -eq 3) "exit=$($r.code) :: $($r.out)"
+  Clean-Queues; Reset-Journal; SetCfg 30 ',"landHoldAlert":{"minutes":0},"landHoldTimeoutMin":45'
+  $ft3 = Plant-Holder 'tmo13' $sl 120 50 'mine13'
+  JW @{ event = 'land-gate-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(20).ToString('o'); declareMin = 45; gate = 'gate'; holderPid = $sl.Id; session = 'holder-tmo13' } 1
+  $r = Run-Waiter 'waiter-13' 'w13'
+  $to = @(JAll 'land-hold-timeout')
+  Check 'HT3 ON: a 50-min hold past landHoldTimeoutMin 45 gives the lock up and the waiter lands' ($to.Count -eq 1 -and "$($to[0].ticket)" -eq 'tmo13' -and "$($to[0].branch)" -eq 'mine13' -and -not (Test-Path $ft3) -and $r.code -eq 0 -and (DevHas 'w13.txt')) "exit=$($r.code) :: $($r.out)"
+  Check 'HT3 ... the break tells the holder why and that its re-run re-queues at the head' (@(JAll 'break' | Where-Object { "$($_.ticket)" -eq 'tmo13' -and "$($_.reason)" -match 'land-hold-timeout' -and "$($_.reason)" -match 'head' }).Count -eq 1) "$(JAll 'break' | ConvertTo-Json -Compress)"
+  # the re-run of the timed-out topic: a current holder and a waiter queued 30 min ago are in front of a NEW ticket,
+  # yet the re-run ranks FIRST among the waiters
+  Clean-Queues
+  $sl3 = New-Sleeper; $sl4 = New-Sleeper
+  $null = Plant-Holder 'hold14' $sl3 5 2 'other14'
+  JW @{ event = 'land-gate-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(20).ToString('o'); declareMin = 45; gate = 'gate'; holderPid = $sl3.Id; session = 'holder-hold14' } 0
+  $null = Plant-Waiter 'wait15' $sl4 30 2 'other15'
+  $r = Run-Waiter 'requeue-13' 'mine13'
+  $rq = @(JAll 'land-requeue-head')
+  Check 'HT4 the re-run of a timed-out topic re-queues at the HEAD: rank 1, ahead of a waiter queued 30 min ago' ($r.out -match 'rank 1 by priority' -and $rq.Count -eq 1 -and "$($rq[0].from)" -eq 'tmo13' -and "$($rq[0].branch)" -eq 'mine13') "$($rq | ConvertTo-Json -Compress) :: $($r.out)"
+  $r = Run-Waiter 'requeue-13b' 'mine13'
+  Check 'HT5 a head requeue is used ONCE: a second re-run of the topic ranks by its own queue time again (rank 2)' ($r.out -match 'rank 2 by priority' -and @(JAll 'land-requeue-head').Count -eq 1) $r.out
 
   # ---- C1 (R4): a holder whose ticket is broken mid-gate stops BEFORE the push, and stops beating its land lease -
   Clean-Queues; Reset-Journal; SetCfg 30

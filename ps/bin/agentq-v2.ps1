@@ -480,8 +480,8 @@ function Show-LeaseNotices {
     $endedFor = @{}
     foreach ($n in $parsed) { if ("$($n.event)" -in 'lease-expire', 'lease-break', 'lease-reap') { $endedFor["$($n.repo)/$($n.slot)"] = $true } }
     foreach ($n in $parsed) {
-      # Throughput 2 (2026-12-26): a long-hold alert is a message, not about a lease of yours.
-      if ("$($n.event)" -eq 'land-hold-long') { [Console]::Error.WriteLine("agentq: NOTICE $($n.reason)"); continue }
+      # Throughput 2/3 (2026-12-26): a long-hold alert or a hold timeout is a message, not about a lease of yours.
+      if ("$($n.event)" -in 'land-hold-long', 'land-hold-timeout') { [Console]::Error.WriteLine("agentq: NOTICE $($n.reason)"); continue }
       # B1 (2026-12-24): an idle-cap notice is a nudge about a lease that is still YOURS - never "ended".
       if ("$($n.event)" -eq 'lease-idle-cap') { [Console]::Error.WriteLine("agentq: NOTICE your lease $($n.leaseId) on $($n.repo)/$($n.slot) ('$($n.purpose)') is kept because your session is alive - $($n.reason)"); continue }
       $liveQ = $null
@@ -4127,7 +4127,7 @@ function Test-ProgressEvent([string]$e) {
 # legitimately read ~0 while the gate makes progress.
 # The declaration is TIME-BOUNDED, so a crashed or wedged gate cannot hide behind it for ever, and the
 # stale/futile branches of the reaper are untouched: this suppresses only the "no step event" reading.
-function Test-GateDeclaredActive([string]$repoName, [string]$res, [object]$holder = $null) {
+function Test-GateDeclaredActive([string]$repoName, [string]$res, [object]$holder = $null, [string[]]$events = @('land-gate-progress', 'land-push-progress')) {
   if (-not $res) { return $false }
   # B4 (2026-12-24): scoped to THIS holder when one is given - its own gate (or push, `land-push-progress`)
   # declared by its own process (holderPid) or for its own ticket. A sibling's pre-gate declares on the same
@@ -4138,7 +4138,7 @@ function Test-GateDeclaredActive([string]$repoName, [string]$res, [object]$holde
   try {
     foreach ($ln in @(Read-Journal 0 (Now).AddHours(-6) $repoName)) {
       $ev = "$(JProp $ln 'event')"
-      if ($ev -ne 'land-gate-progress' -and $ev -ne 'land-push-progress') { continue }
+      if ($events -notcontains $ev) { continue }
       if ("$(JProp $ln 'resource')" -ne $res) { continue }
       if ($holder) {
         $lt = "$(JProp $ln 'ticket')"; $lp = 0; [void][int]::TryParse("$(JProp $ln 'holderPid')", [ref]$lp)
@@ -4235,6 +4235,97 @@ function Invoke-LandHoldAlert([string]$res, [string]$repoName, [object[]]$live, 
     $n++
   }
   $n
+}
+# ---- hold timeout (throughput 3, coordinator 56d6cfca 2026-12-26; ADR 0029) - DEFAULT OFF --------------------------
+# Past `landHoldTimeoutMin` of HOLD (from the grant, never the queue) a land holder gives land:<repo> up so the queue
+# moves. Its gate is no shield - a gate that has run that long is the case this is for - but its PUSH is: a push in
+# flight (its own `land-push-progress`) is never cut, and an unreadable journal reads as "push in flight" (fail
+# closed). The break is journaled `land-hold-timeout`, then `break`; the holder stops at its next checkpoint
+# (Assert-LandTicketHeld, exit 3: nothing more merged or pushed) and the RE-RUN of the same topic re-queues at the
+# HEAD (Invoke-LandRequeueHead) - one marker per timed-out topic carries its first queue time to that re-run.
+# 0 = off, the default: switch it on only after a day of `land-hold-long` data. AGENTQ_NO_LAND_HOLD_TIMEOUT=1 turns
+# it off for one call.
+function Get-LandHoldTimeoutMin {
+  if ($env:AGENTQ_NO_LAND_HOLD_TIMEOUT -eq '1') { return 0.0 }
+  $c = Get-Config
+  if ($c -and $c.ContainsKey('landHoldTimeoutMin') -and $null -ne $c['landHoldTimeoutMin']) { return [math]::Max(0.0, [double]$c['landHoldTimeoutMin']) }
+  0.0
+}
+function Get-LandRequeueMarker([string]$repoName, [string]$branch) {
+  Join-Path (Join-Path $Root 'land') ('hold-timeout-' + (Safe "$repoName-$branch") + '.json')
+}
+function Invoke-LandHoldTimeout([string]$res, [string]$repoName, [object[]]$live, [int]$cap) {
+  $tmo = Get-LandHoldTimeoutMin
+  if ($tmo -le 0) { return 0 }
+  $n = 0
+  foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
+    $since = Get-HolderSince $h
+    if (-not $since) { continue }
+    $heldMin = ((Now) - $since).TotalMinutes
+    if ($heldMin -lt $tmo) { continue }
+    if (-not (Test-Alive $h)) { continue }                                              # a dead holder is Get-Live's
+    if (Test-GateDeclaredActive $repoName $res $h @('land-push-progress')) { continue }  # never mid-push
+    $created = ParseUtcOrNull "$(P $h 'created' '')"
+    $waitedMin = if ($created) { [math]::Max(0, ($since - $created).TotalMinutes) } else { 0 }
+    $hid = "$($h.id)"; $sess = "$(P $h 'session' '')"; $purpose = "$(P $h 'purpose' '')"
+    $br = "$(P $h 'landBranch' '')"; $onto = "$(P $h 'landOnto' '')"
+    $hm = [math]::Round($heldMin, 1); $wm = [math]::Round($waitedMin, 1)
+    $why = "land-hold-timeout: held $hm min, past landHoldTimeoutMin $tmo (it waited $wm min before the grant), and no push in flight - the lock goes to the next waiter. Re-run the land: it re-queues at the HEAD (ranked from its first queue time), nothing is lost."
+    # One verdict per holder for the whole queue: every waiter polls this, so the break is decided under the mutex
+    # and only while the ticket is still there.
+    $broke = With-Mutex "landhold-$(Safe $res)" {
+      if (-not [IO.File]::Exists("$($h.file)")) { return $false }
+      $null = Write-Journal @{ event = 'land-hold-timeout'; resource = $res; repo = $repoName; ticket = $hid; holderSession = $sess; branch = $br; onto = $onto; created = "$(P $h 'created' '')"; bump = [int](P $h 'bump' 0); heldMin = $hm; waitedMin = $wm; timeoutMin = $tmo; purpose = $purpose }
+      if ($br) {
+        $mk = Get-LandRequeueMarker $repoName $br
+        $md = Split-Path -Parent $mk
+        if (-not (Test-Path -LiteralPath $md)) { New-Item -ItemType Directory -Force $md | Out-Null }
+        [IO.File]::WriteAllText($mk, (@{ at = (Iso (Now)); ticket = $hid; branch = $br; onto = $onto; created = "$(P $h 'created' '')"; bump = [int](P $h 'bump' 0); heldMin = $hm; session = $sess } | ConvertTo-Json -Compress))
+      }
+      $null = Remove-Ticket $h $why 'break'
+      return $true
+    }
+    if (-not $broke) { continue }
+    [Console]::Error.WriteLine("agentq: land-hold-timeout - broke holder $hid (session $sess, held $hm min > $tmo) on ${res}; its re-run of $br re-queues at the head")
+    $targets = @(@($sess) + @((Get-LandHoldAlertCfg).notify | ForEach-Object { "$_" -replace '^session:', '' }) | Where-Object { $_ } | Sort-Object -Unique)
+    foreach ($s in $targets) { Add-LeaseNotice ([pscustomobject]@{ repo = $repoName; slot = ''; leaseId = ''; purpose = $purpose; branch = $br; session = $s }) 'land-hold-timeout' "$res ticket $hid ($sess '$purpose') $why" '' }
+    $n++
+  }
+  $n
+}
+# The re-run of a topic whose land was timed out (above) re-queues at the HEAD: its new ticket RANKS from the first
+# ticket's queue time (`rankFrom`, read by Get-EffPrio's aging and Get-EffClass's promotion - `created` stays the true
+# enqueue time, so no wait metric is inflated), keeps the first ticket's bump and takes seq 0 (first among equals, as
+# `land-requeue` does). Used once (the marker is consumed), only for the same repo, branch and target, and only within
+# `landHoldRequeueMin` (default 120) of the timeout. No marker - every land unless one was timed out - costs one
+# File.Exists.
+function Invoke-LandRequeueHead($t, [string]$repoName, [string]$branch, [string]$onto, [string]$res) {
+  if (-not $t -or -not $branch) { return $null }
+  $mk = Get-LandRequeueMarker $repoName $branch
+  if (-not [IO.File]::Exists($mk)) { return $null }
+  $win = 120.0
+  try { $c = Get-Config; if ($c.ContainsKey('landHoldRequeueMin') -and $null -ne $c['landHoldRequeueMin']) { $win = [double]$c['landHoldRequeueMin'] } } catch {}
+  $m = With-Mutex "landhold-$(Safe $res)" {
+    if (-not [IO.File]::Exists($mk)) { return $null }
+    $o = $null
+    try { $o = [IO.File]::ReadAllText($mk) | ConvertFrom-Json -DateKind String } catch { $o = $null }
+    $at = if ($o) { ParseUtcOrNull "$(P $o 'at' '')" } else { $null }
+    if (-not $at -or ((Now) - $at).TotalMinutes -gt $win) { Remove-Item -LiteralPath $mk -Force -ErrorAction SilentlyContinue; return $null }
+    if ("$(P $o 'onto' '')" -ne $onto) { return $null }
+    Remove-Item -LiteralPath $mk -Force -ErrorAction SilentlyContinue
+    $o
+  }
+  if (-not $m) { return $null }
+  $rankFrom = "$(P $m 'created' '')"
+  if (-not (ParseUtcOrNull $rankFrom)) { return $null }
+  $bump = [math]::Max([int](P $t 'bump' 0), [int](P $m 'bump' 0))
+  Update-Ticket $t @{ rankFrom = $rankFrom; seq = [long]0; bump = $bump }
+  $t | Add-Member -NotePropertyName rankFrom -NotePropertyValue $rankFrom -Force
+  $t | Add-Member -NotePropertyName seq -NotePropertyValue ([long]0) -Force
+  $t | Add-Member -NotePropertyName bump -NotePropertyValue $bump -Force
+  $from = "$(P $m 'ticket' '')"
+  Write-Journal @{ event = 'land-requeue-head'; resource = $res; repo = $repoName; ticket = "$($t.id)"; from = $from; branch = $branch; onto = $onto; rankFrom = $rankFrom; bump = $bump; timedOutAt = "$(P $m 'at' '')"; reason = 'the re-run of a land that was timed out re-queues at the head' }
+  "land: re-queued at the HEAD - this topic's land $from was timed out at $(P $m 'at' '') after $(P $m 'heldMin' '?') min of hold; this ticket ranks from its first queue time ($rankFrom)"
 }
 # B4 (2026-12-24): the holder's OWN gate (or push) is alive - a live ticket anywhere whose `gateFor` names this
 # holder (Invoke-GateRun links the in-lock gate's tickets to the land ticket), queued or running. A holder whose
@@ -5949,6 +6040,10 @@ function Invoke-LandWedgeReap($repo) {
   $live = @(Get-Live $res); if (-not $live) { return $false }
   $cap = Get-Capacity $res
   try { $null = Invoke-LandHoldAlert $res $repo.Name $live $cap } catch {}
+  # Throughput 3 (ADR 0029, default OFF): a holder past landHoldTimeoutMin gives the lock up; this poll is then done.
+  $tmoBroke = 0
+  try { $tmoBroke = [int](Invoke-LandHoldTimeout $res $repo.Name $live $cap) } catch {}
+  if ($tmoBroke -gt 0) { return $true }
   $did = $false
   foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
     if (-not $h.stale) { continue }                                # only within the stale window
@@ -6534,6 +6629,10 @@ function Invoke-Land {
   $tkSet = @{ landBranch = $Branch; landOnto = $Onto; landGate = "$Gate"; claims = $tc; leaseCreated = $(if ($srcLease) { "$(P $srcLease 'created' '')" } else { '' }) }
   if ($Ref) { $tkSet.landRef = "$Ref" }
   try { Update-Ticket $t $tkSet } catch {}
+  # Throughput 3 (ADR 0029): the re-run of a topic whose land was timed out re-queues at the HEAD.
+  $rqh = $null
+  try { $rqh = Invoke-LandRequeueHead $t $repo.Name $Branch $Onto $res } catch {}
+  if ($rqh) { Write-Output $rqh }
   Write-Journal @{ event = 'queued'; resource = $res; ticket = $t.id; purpose = $why; repo = $repo.Name }
   # release-slot-at-land-queue (ADR 0017 addendum): from here on the land needs nothing of the source slot (the
   # pre-gate ran above, the in-lock gate and the merge run in the `land` slot), so with landReleaseSlot on, a clean
@@ -7289,19 +7388,26 @@ function Get-EffClass($t) {
   $promote = Get-StarvationPromoteMin
   if ($promote -gt 0) {
     $waited = 0.0
-    try { $waited = ((Now) - (ParseUtc $t.created)).TotalMinutes } catch { $waited = 0.0 }
+    try { $waited = ((Now) - (Get-RankSince $t)).TotalMinutes } catch { $waited = 0.0 }
     if ($waited -gt 0) { $idx = [math]::Min($script:PriorityClassOrder.Count - 1, $idx + [int][math]::Floor($waited / $promote)) }
   }
   $script:PriorityClassOrder[$idx]
 }
 
+# The time a waiter ranks (ages) from: `rankFrom` - a land re-queued at the head (Invoke-LandRequeueHead, ADR 0029) -
+# else its `created`. A ticket without `rankFrom` ranks exactly as before.
+function Get-RankSince($t) {
+  $rf = "$(P $t 'rankFrom' '')"
+  if ($rf) { $x = ParseUtcOrNull $rf; if ($x) { return $x } }
+  ParseUtc $t.created
+}
 # OVERRIDE of agentq.ps1's Get-EffPrio: class base + lane base + -Priority + bump + aging. With a missing
 # class (offset 0) this number equals the old one exactly, so no legacy ordering moves.
 function Get-EffPrio($t) {
   $lane = "$(P $t 'lane' 'gate')"
   $base = if ($LaneBase.Contains($lane)) { $LaneBase[$lane] } else { 50 }
   $aging = [int](Get-Config).agingMin
-  $waited = ((Now) - (ParseUtc $t.created)).TotalMinutes
+  $waited = ((Now) - (Get-RankSince $t)).TotalMinutes
   $age = if ($aging -gt 0) { 5 * [math]::Floor($waited / $aging) } else { 0 }
   (Get-PriorityClassBase)[(Get-EffClass $t)] + $base + [int](P $t 'prio' 0) + [int](P $t 'bump' 0) + $age
 }

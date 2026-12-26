@@ -34,7 +34,7 @@ $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name" } else { Write-Host "FAIL $name $detail" -ForegroundColor Red; $script:fail++ } }
 
 # ---------------------------------------------------------------- part A: the helpers in isolation
-$names = 'Get-PriorityClassBase', 'Get-StarvationPromoteMin', 'ConvertTo-PriorityClass', 'Resolve-PriorityClass', 'Get-EffClass', 'Get-EffPrio'
+$names = 'Get-PriorityClassBase', 'Get-StarvationPromoteMin', 'ConvertTo-PriorityClass', 'Resolve-PriorityClass', 'Get-RankSince', 'Get-EffClass', 'Get-EffPrio'
 $block = ''
 foreach ($n in $names) { $block += [regex]::Match($src, '(?s)' + [regex]::Escape("function $n") + '.*?\r?\n\}').Value + "`n" }
 Check '1 the class helpers are in agentq-v2.ps1' (($names | Where-Object { $block -notmatch [regex]::Escape("function $_") }).Count -eq 0)
@@ -43,6 +43,7 @@ function Get-Config { $s = $cfgJson | ConvertFrom-Json -AsHashtable; if (-not $s
 function P($o, $k, $d = $null) { if ($o -is [Collections.IDictionary] -and $o.ContainsKey($k)) { $o[$k] } elseif ($o -is [pscustomobject] -and $null -ne $o.PSObject.Properties[$k]) { $o.$k } else { $d } }
 function Now { [DateTime]::UtcNow }
 function ParseUtc($s) { if ($s -is [DateTime]) { return $s }; [DateTime]::Parse("$s", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) }
+function ParseUtcOrNull($s) { try { ParseUtc $s } catch { $null } }
 $LaneBase = [ordered]@{ interactive = 100; quick = 80; gate = 50; heavy = 30; batch = 10 }
 $script:PriorityClassOrder = @('low', 'normal', 'high', 'critical')
 $script:PriorityClassBase = [ordered]@{ critical = 1000; high = 200; normal = 0; low = -100 }
@@ -80,6 +81,9 @@ try {
   Check '7d a younger pair keeps the class gap (critical outranks normal)' ((Get-EffPrio (Ticket 'critical' 29)) -gt (Get-EffPrio (Ticket 'normal' 29)))
   Check '7c promotion is bounded (a low at 5 periods == a critical)' ((Get-EffClass (Ticket 'low' 200)) -eq 'critical')
   Check '8 promotion never exceeds critical' ((Get-EffClass (Ticket 'low' 100000)) -eq 'critical')
+  # ADR 0029: a land re-queued at the head after a hold timeout ranks (class AND aging) from its first queue time
+  $rq = Ticket 'normal' 0; $rq.rankFrom = (Now).AddMinutes(-61).ToString('o')
+  Check '8b a ticket with rankFrom ranks from it, not from created (ADR 0029)' ((Get-EffClass $rq) -eq 'critical' -and (Get-EffPrio $rq) -eq (Get-EffPrio (Ticket 'normal' 61)))
   $cfgJson = '{"starvationPromoteMin":0}'
   Check '8a promotion off: an old normal stays normal' ((Get-EffClass (Ticket 'normal' 100000)) -eq 'normal')
   $cfgJson = '{}'

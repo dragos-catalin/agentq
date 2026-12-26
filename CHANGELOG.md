@@ -6,6 +6,14 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A land hold can be bounded: past `landHoldTimeoutMin` the holder gives the lock up and its re-run re-queues at the
+  HEAD - default OFF (2026-12-26, coordinator 56d6cfca, throughput 3, ADR 0029).** A holder whose gate never comes
+  back held land:<repo> with no bound: no reaper touches a live holder with a gate in flight.
+  - With `landHoldTimeoutMin` > 0, a holder past that many minutes of hold (from the grant) is broken (`land-hold-timeout`,
+    then `break`) unless its own push is in flight; it stops at its next checkpoint (exit 3).
+  - The re-run of the same topic ranks from its first queue time (`rankFrom`, seq 0, its bump kept; `land-requeue-head`,
+    once, within `landHoldRequeueMin` 120). `created` is untouched, so no wait metric is inflated.
+  - Shipped OFF (`landHoldTimeoutMin: 0`); switch on only after a day of `land-hold-long` data (proposed 45).
 - **A HOLD reads "held Xm, waited Ym", and a hold past 30 min is announced (2026-12-26, coordinator 56d6cfca,
   throughput 1 + 2, ADR 0028).** The status row printed the ticket's AGE as the hold, so a 90-min wait and a 4-min hold read as
   "FLEET has held land:codai for 94 min".

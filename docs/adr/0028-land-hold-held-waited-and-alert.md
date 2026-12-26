@@ -5,7 +5,7 @@ Status: accepted (coordinator 56d6cfca, 2026-12-26, throughput decisions 1 and 2
 - an alert for a hold over 30 min (a journal line, plus a note to the holder and the coordinator every 15 min): GO,
   build + enable).
 
-Item 3 (a hard timeout at 45 min with requeue at the head, default OFF) is a separate, later decision.
+Item 3 (a hard timeout at 45 min with requeue at the head, default OFF) is a separate, later decision: ADR 0029.
 
 ## Context
 

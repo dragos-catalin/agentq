@@ -86,6 +86,7 @@ JSON OUTPUT (-Json / --json; `status --json` is the machine form of the == table
 v3 SCHEDULER (devcloud F1, 2026-10-11)
   -Lane interactive|quick|gate|heavy|batch  (build default gate, others quick); -Priority -50..50.
   Waiters are ranked by lane base + priority + bumps + aging (+5 per agingMin waited), not FIFO.
+  A land re-run after a hold timeout (landHoldTimeoutMin, default off) ages from its first queue time (ADR 0029).
   All tickets of one run are granted ATOMICALLY: nothing is held while any part still waits, so
   waiting for build:machine no longer blocks build:<repo>. Soft slots on build:machine:
   quick/interactive get `quickBurst` extra slots; non-batch jobs may run beside batch holders
