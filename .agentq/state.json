@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-26T11:58:04.078Z",
+  "exportedAt": "2026-12-26T12:02:25.637Z",
   "plans": [
     {
       "goal": "KI36TP r2: TPU indexer acceptance (KI-36 rule port, WS7 fix 4). Slot scratch-8 lease 8ee995d3, branch kdwn-idx-acceptance, base commit 05e28edff5 (pushed, reviewed by KI36J: CHANGES on merge.*). Working tree carries the full fix: merge.* report-only slack-0 (--gate-merge), judge all differing rows by default, f32 keys, model assumptions docstring, CHECK_V31_BLOB pin f57d636c7e + deploy/codai1-pool/test_ki36_rule_port_pin.py (coordinator condition). Tests 14/14, guard 3/3, mutation 7/7 red (files\\evidence\\idx-mutation-check-v2.txt). PENDING: an OLD queued agentq commit (purpose \"pin check v3.1 blob ...\", old message) will commit these 3 files; AFTER it lands locally: git reset --soft 05e28edff5 in the slot, then agentq commit -Paths deploy/kdwn-serve/idx-acceptance/idx_acceptance.py,deploy/kdwn-serve/idx-acceptance/test_idx_acceptance.py,deploy/codai1-pool/test_ki36_rule_port_pin.py -Message (files\\commit-msg-idx-fix.txt) -NoPush. Then cloud gate on the exact sha, push, KI36J delta review, coordinator GO request ($0, run location = WS7 I1 host CPU). M dumps delayed (no v5p capacity). EXPECTED re-pin parked (b).",
