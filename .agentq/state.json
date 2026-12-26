@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-26T08:02:02.519Z",
+  "exportedAt": "2026-12-26T08:17:02.750Z",
   "plans": [
     {
       "goal": "KI36TP r2: GO (a) received 07:39Z for ki36-eps-bound @ d7b14a6a4b (8c0b0826f7 + eps bound). LAND RUNNING in my shell land-eps since 07:39Z (log files\\evidence\\land-eps.log; queued rank 5 at 07:59Z). NEXT on completion: read landed sha from the log -> pwsh files\\evidence\\post-land-verify-eps.ps1 -Landed <sha> (must be 10/10 PASS) -> post-land checks files\\evidence\\post-checks-r2c.ps1 -Slot scratch-8 -Base <landed~2> at a detached checkout of the landed sha -> FLEET 376d0f50: pin tool (blob 4330a90986, sha256 3670f4a2...), Phase 1 check f57d636c7e (6c897ebc...), main startup blob now 812d568481 (CANARY fastokens default off; PYHOPPER 6b1114d3), the running KI-36 window stays on its own blob b39a06993e (do not touch mid-window) -> coordinator 56d6cfca: sha + gate job -> unlease scratch-8 (lease ecbb4e9d).",
