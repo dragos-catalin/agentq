@@ -1,5 +1,5 @@
 {
-  "exportedAt": "2026-12-26T13:47:03.357Z",
+  "exportedAt": "2026-12-26T14:02:36.871Z",
   "plans": [
     {
       "goal": "KI36TP r2: TPU indexer acceptance (KI-36 rule port, WS7 fix 4). Slot scratch-8 lease 8ee995d3, branch kdwn-idx-acceptance @ f19320bfed (tree 7e8dec5146f9; 05e28edff5+5ab5194907+f19320bfed on 840e967609; 3 new files +1007). KI36J PASS on f19320bfed (12:17Z). Cloud gate PASS job 20261226-121311-f145 run 20261226-121324-9ba1fb. Pure rebase verified vs origin/main d1b6a1dc77 (v3.1 still f57d636c7e, paths untouched). GO REQUEST SENT to coordinator 56d6cfca ~12:20Z. ON GO: $env:AGENTQ_LAND_NO_PREGATE=1; agentq land -Branch kdwn-idx-acceptance -Onto main -Ref refs/heads/kdwn-idx-acceptance (foreground, renew lease during the queue); verify landed tree == land-gate tree; send WS7 landed sha + idx_acceptance.py blob/sha256 (expect blob 9b1bcca7db, sha256 c9646a175cc1557c); report sha + gate job to coordinator; unlease scratch-8; delete local branch only after landed. Later: VERIFIED cost from WS7 first real-dump report.",
