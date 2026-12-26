@@ -480,6 +480,8 @@ function Show-LeaseNotices {
     $endedFor = @{}
     foreach ($n in $parsed) { if ("$($n.event)" -in 'lease-expire', 'lease-break', 'lease-reap') { $endedFor["$($n.repo)/$($n.slot)"] = $true } }
     foreach ($n in $parsed) {
+      # Throughput 2 (2026-12-26): a long-hold alert is a message, not about a lease of yours.
+      if ("$($n.event)" -eq 'land-hold-long') { [Console]::Error.WriteLine("agentq: NOTICE $($n.reason)"); continue }
       # B1 (2026-12-24): an idle-cap notice is a nudge about a lease that is still YOURS - never "ended".
       if ("$($n.event)" -eq 'lease-idle-cap') { [Console]::Error.WriteLine("agentq: NOTICE your lease $($n.leaseId) on $($n.repo)/$($n.slot) ('$($n.purpose)') is kept because your session is alive - $($n.reason)"); continue }
       $liveQ = $null
@@ -4171,6 +4173,69 @@ function Get-HolderSince([object]$h) {
   if ($a) { $t = ParseUtcOrNull $a; if ($t) { return $t } }
   ParseUtcOrNull "$(P $h 'created' '')"
 }
+# Throughput 1 (coordinator 56d6cfca, 2026-12-26): every reader shows a HOLD as "held Xm, waited Ym" - held from the
+# grant, waited = the queue before it. The status row printed the ticket's AGE there, and a 90-min wait plus a 4-min
+# hold read as "FLEET has held land:codai for 94 min".
+function Format-HoldText([object]$t) {
+  $since = Get-HolderSince $t
+  if (-not $since) { return 'held ?' }
+  $hm = [math]::Round(((Now) - $since).TotalMinutes, 1)
+  $cr = ParseUtcOrNull "$(P $t 'created' '')"
+  $wm = if ($cr) { [math]::Round([math]::Max(0, ($since - $cr).TotalMinutes), 1) } else { 0 }
+  "held ${hm}m, waited ${wm}m"
+}
+# ---- long-hold alert (throughput 2, coordinator 56d6cfca 2026-12-26) ----------------------------------------------
+# A land holder past `landHoldAlert.minutes` (default 30) of HOLD - from the grant, never the queue - is announced
+# every `everyMin` (default 15): one `land-hold-long` journal line plus a notice to the holder's session and to every
+# `notify` session (`session:<id>`). Any waiter's poll may raise it; a stamp per ticket, written under a mutex, makes
+# it one alert per interval for the whole queue. It never breaks anything: a long hold may be a long gate.
+function Get-LandHoldAlertCfg {
+  $c = Get-Config
+  $o = @{ minutes = 30.0; everyMin = 15.0; notify = @() }
+  if ($c -and $c.ContainsKey('landHoldAlert') -and $c['landHoldAlert'] -is [Collections.IDictionary]) {
+    $a = $c['landHoldAlert']
+    if ($a.Contains('minutes')) { $o.minutes = [double]$a['minutes'] }
+    if ($a.Contains('everyMin')) { $o.everyMin = [double]$a['everyMin'] }
+    if ($a.Contains('notify')) { $o.notify = @($a['notify'] | ForEach-Object { "$_" } | Where-Object { $_ }) }
+  }
+  $o
+}
+function Invoke-LandHoldAlert([string]$res, [string]$repoName, [object[]]$live, [int]$cap) {
+  if ($env:AGENTQ_NO_LAND_HOLD_ALERT -eq '1') { return 0 }
+  $a = Get-LandHoldAlertCfg
+  if ($a.minutes -le 0) { return 0 }
+  $n = 0
+  foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
+    $since = Get-HolderSince $h
+    if (-not $since) { continue }
+    $heldMin = ((Now) - $since).TotalMinutes
+    if ($heldMin -lt $a.minutes) { continue }
+    $created = ParseUtcOrNull "$(P $h 'created' '')"
+    $waitedMin = if ($created) { [math]::Max(0, ($since - $created).TotalMinutes) } else { 0 }
+    $stampDir = Join-Path $Root 'land'
+    $stamp = Join-Path $stampDir ('hold-alert-' + (Safe "$res-$($h.id)") + '.json')
+    $every = $a.everyMin
+    $due = With-Mutex "landhold-$(Safe $res)" {
+      if ([IO.File]::Exists($stamp)) {
+        $last = $null
+        try { $last = ParseUtcOrNull "$(([IO.File]::ReadAllText($stamp) | ConvertFrom-Json -DateKind String).at)" } catch {}
+        if ($last -and ((Now) - $last).TotalMinutes -lt $every) { return $false }
+      }
+      if (-not (Test-Path -LiteralPath $stampDir)) { New-Item -ItemType Directory -Force $stampDir | Out-Null }
+      [IO.File]::WriteAllText($stamp, (@{ at = (Iso (Now)); ticket = "$($h.id)" } | ConvertTo-Json -Compress))
+      return $true
+    }
+    if (-not $due) { continue }
+    $sess = "$(P $h 'session' '')"; $purpose = "$(P $h 'purpose' '')"
+    $hm = [math]::Round($heldMin, 1); $wm = [math]::Round($waitedMin, 1)
+    $why = "$res HELD $hm min by $sess '$purpose' (ticket $($h.id); it waited $wm min before the grant). A hold past $($a.minutes) min is long: if its gate is stuck, stop it and land again."
+    Write-Journal @{ event = 'land-hold-long'; resource = $res; repo = $repoName; ticket = "$($h.id)"; holderSession = $sess; heldMin = $hm; waitedMin = $wm; thresholdMin = $a.minutes; purpose = $purpose }
+    $targets = @(@($sess) + @($a.notify | ForEach-Object { "$_" -replace '^session:', '' }) | Where-Object { $_ } | Sort-Object -Unique)
+    foreach ($s in $targets) { Add-LeaseNotice ([pscustomobject]@{ repo = $repoName; slot = ''; leaseId = ''; purpose = $purpose; branch = "$(P $h 'landBranch' '')"; session = $s }) 'land-hold-long' $why '' }
+    $n++
+  }
+  $n
+}
 # B4 (2026-12-24): the holder's OWN gate (or push) is alive - a live ticket anywhere whose `gateFor` names this
 # holder (Invoke-GateRun links the in-lock gate's tickets to the land ticket), queued or running. A holder whose
 # gate waits in verify:<repo> is not parked, however quiet its own process tree is.
@@ -5883,6 +5948,7 @@ function Invoke-LandWedgeReap($repo) {
   $res = "land:$($repo.Name)"
   $live = @(Get-Live $res); if (-not $live) { return $false }
   $cap = Get-Capacity $res
+  try { $null = Invoke-LandHoldAlert $res $repo.Name $live $cap } catch {}
   $did = $false
   foreach ($h in @($live | Where-Object { Test-Held $_ $live $cap })) {
     if (-not $h.stale) { continue }                                # only within the stale window

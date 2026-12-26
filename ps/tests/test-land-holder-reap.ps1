@@ -111,7 +111,7 @@ function Topic([string]$name) {
   git -C $repo fetch -q origin 2>$null
 }
 try {
-  foreach ($n in 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'c2') { Topic $n }
+  foreach ($n in 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8', 'w9', 'w10', 'c2') { Topic $n }
   $sl = New-Sleeper
 
   # ---- H1 (R1): a holder whose OWN gate declared itself in flight (until in the future) is never reaped ---------
@@ -179,6 +179,39 @@ try {
   JW @{ event = 'land-push-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(25).ToString('o'); holderPid = $sl.Id; ticket = 'push07'; repo = 'repo' } 1
   $r = Run-Waiter 'waiter-7' 'w7'
   Check 'H7 a live holder is never reaped while its push runs (land-push-progress window)' (-not (Reaped 'push07').Count -and (Test-Path $f7)) "exit=$($r.code) :: $($r.out)"
+
+  # ---- HA (throughput 2, coordinator 56d6cfca 2026-12-26): a LONG hold is announced, never broken ---------------
+  # A holder past landHoldAlert.minutes of HOLD - from the GRANT, never the queue (a 90-min wait read as a "94-min
+  # hold" on the status row that morning) - raises ONE `land-hold-long` per everyMin for the whole queue, with a notice
+  # to the holder's session and to every notify session.
+  Clean-Queues; Reset-Journal; SetCfg 30 ',"landHoldAlert":{"minutes":30,"everyMin":15,"notify":["session:coord-A"]}'
+  Remove-Item -LiteralPath (Join-Path $env:AGENTQ_HOME 'notices') -Recurse -Force -ErrorAction SilentlyContinue
+  $fa = Plant-Holder 'long08' $sl 90 35 'mine08'
+  JW @{ event = 'land-gate-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(20).ToString('o'); declareMin = 45; gate = 'gate'; holderPid = $sl.Id; session = 'holder-long08' } 1
+  $r = Run-Waiter 'waiter-8' 'w8'
+  $al = @(JAll 'land-hold-long')
+  Check 'HA1 a holder held 35 min (granted after a 55 min queue) raises ONE land-hold-long, measured from the grant' ($al.Count -eq 1 -and "$($al[0].ticket)" -eq 'long08' -and [double]$al[0].heldMin -ge 34 -and [double]$al[0].heldMin -lt 40 -and [double]$al[0].waitedMin -ge 50 -and [double]$al[0].waitedMin -lt 60) "$($al | ConvertTo-Json -Compress) :: $($r.out)"
+  Check 'HA1 ... the alert breaks nothing (the holder keeps its lock)' (-not (Reaped 'long08').Count -and (Test-Path $fa) -and $r.code -eq 3) "exit=$($r.code)"
+  $nh = Join-Path $env:AGENTQ_HOME 'notices\holder-long08.jsonl'; $nc = Join-Path $env:AGENTQ_HOME 'notices\coord-A.jsonl'
+  Check 'HA1 ... the holder''s session and the notify session each get a notice' ((Test-Path $nh) -and (Test-Path $nc) -and (Get-Content $nc -Raw) -match 'land-hold-long' -and (Get-Content $nh -Raw) -match 'held 3\d') "holder=$(Test-Path $nh) notify=$(Test-Path $nc)"
+  $r = Run-Waiter 'waiter-9' 'w9'
+  Check 'HA1 a second waiter''s poll within everyMin does not repeat the alert' (@(JAll 'land-hold-long').Count -eq 1) "alerts=$(@(JAll 'land-hold-long').Count)"
+  Clean-Queues; Reset-Journal; SetCfg 30 ',"landHoldAlert":{"minutes":30,"everyMin":15,"notify":[]}'
+  $fb = Plant-Holder 'short09' $sl 100 10 'mine09'
+  JW @{ event = 'land-gate-progress'; resource = 'land:repo'; until = [DateTime]::UtcNow.AddMinutes(20).ToString('o'); declareMin = 45; gate = 'gate'; holderPid = $sl.Id; session = 'holder-short09' } 1
+  $r = Run-Waiter 'waiter-10' 'w10'
+  Check 'HA2 a holder granted 10 min ago after a 90 min queue raises no alert' (@(JAll 'land-hold-long').Count -eq 0) "$(@(JAll 'land-hold-long') | ConvertTo-Json -Compress)"
+  # ---- HB (throughput 1): every reader shows the HOLD as "held Xm, waited Ym", never the ticket's age as a hold ---
+  Check 'HB the waiter''s "held by" line says held 10m, waited 90m (not the ticket''s 100 min age)' ($r.out -match "holder-short09 'holder short09' \[quick\] held 10(\.\d)?m, waited (89|90|91)(\.\d)?m") $r.out
+  $env:AGENTQ_SESSION = 'status-reader'
+  Push-Location $repo
+  try {
+    $stj = @(& pwsh -NoProfile -File $Aq status -Json 2>$null) -join "`n" | ConvertFrom-Json
+    $stt = @(& pwsh -NoProfile -File $Aq status 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  } finally { Pop-Location }
+  $hrow = @($stj.tickets | Where-Object { "$($_.resource)" -eq 'land:repo' -and "$($_.role)" -eq 'HOLD' })
+  Check 'HB status -Json: the HOLD row carries heldMin (from the grant) and waitedMin (the queue)' ($hrow.Count -eq 1 -and [math]::Abs([double]$hrow[0].heldMin - 10) -lt 2 -and [math]::Abs([double]$hrow[0].waitedMin - 90) -lt 2) ($hrow | ConvertTo-Json -Compress)
+  Check 'HB status text: the HOLD row reads "held Xm, waited Ym"' ($stt -match 'held 10(\.\d)?m, waited (89|90|91)(\.\d)?m') $stt
 
   # ---- C1 (R4): a holder whose ticket is broken mid-gate stops BEFORE the push, and stops beating its land lease -
   Clean-Queues; Reset-Journal; SetCfg 30

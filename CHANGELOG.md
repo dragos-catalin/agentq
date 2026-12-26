@@ -6,6 +6,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **A HOLD reads "held Xm, waited Ym", and a hold past 30 min is announced (2026-12-26, coordinator 56d6cfca,
+  throughput 1 + 2, ADR 0028).** The status row printed the ticket's AGE as the hold, so a 90-min wait and a 4-min hold read as
+  "FLEET has held land:codai for 94 min".
+  - `status` (text and `-Json` `heldMin`/`waitedMin`/`hold`) and the waiter's "held by" line now measure the hold from
+    the grant (`acquired`) and the wait from the queue.
+  - A land holder past `landHoldAlert.minutes` (30) of hold raises ONE `land-hold-long` journal line per `everyMin`
+    (15) for the whole queue. A stamp per ticket, under a mutex, keeps it to one. The holder's session and every
+    `notify` session (the coordinator) get a notice.
+  - It never breaks anything: a long hold may be a long gate.
 - **A hollow pnpm slot gets a donor's node_modules, and slot prep never runs in the cloud (2026-12-26, coordinator
   56d6cfca GO request "(2) hollow slots", ADR 0027).** 12 of 28 codai slots had no `node_modules`:
   - slot prep's install ran in the cloud (`cloudDefaultWhere: cloud`): 91 installs that day, all rc 0, all no-ops for

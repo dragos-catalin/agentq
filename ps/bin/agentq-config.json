@@ -328,6 +328,8 @@
   "landMergeWaitMin": 90,
   "landRequeueMax": 3,
   "landFreezeMaxMin": 30,
+  "landHoldAlert": { "minutes": 30, "everyMin": 15, "notify": ["session:56d6cfca-df3a-4e3a-9e0f-a975dccc0ef0"] },
+  "_why_landHoldAlert": "Throughput 2 (coordinator 56d6cfca, 2026-12-26): a land holder past `minutes` of HOLD (from the grant, never the queue) raises ONE `land-hold-long` journal line per `everyMin` for the whole queue, with a notice to the holder's session and to every `notify` session (session:<id>). It never breaks anything: a long hold may be a long gate. minutes 0 = off.",
   "greenTtlHours": 168,
   "prune": {
     "agentsDays": 3,

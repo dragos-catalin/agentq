@@ -77,7 +77,8 @@ JSON OUTPUT (-Json / --json; `status --json` is the machine form of the == table
                  recorded) is the run's own exit code and does not belong to any phase
       marks    = the == MARKS rows: { resource, state, at, session, reason }
       tickets  = the == QUEUES rows: { resource, role, lane, prio, state, ageMin, session,
-                 purpose, id }
+                 purpose, id, heldMin, waitedMin, hold } - ageMin is the ticket's age (queue + hold);
+                 a HOLD row's heldMin runs from the grant and waitedMin is the queue before it
       load     = the == LOAD line: { enabled, saturated, probeMs, medianMs, samples, ageSec,
                  thresholdMs, src }
       bursts   = the == BURST lines: { resource, by, until, session, reason }
@@ -1968,7 +1969,7 @@ function Wait-All([object[]]$tickets, [hashtable]$gates, [int]$timeoutMin) {
     if (((Now) - $announced).TotalSeconds -ge 30) {
       $msgs = foreach ($t in $tickets) {
         $r = $res[$t.id]; if ($r.ok) { continue }
-        $who = ($r.held | ForEach-Object { "$($_.session) '$($_.purpose)' [$(P $_ 'lane' '?')] $([math]::Round(((Now) - (ParseUtc $_.created)).TotalMinutes,1))m$(if ($_.stale) { ' STALE' })" }) -join '; '
+        $who = ($r.held | ForEach-Object { "$($_.session) '$($_.purpose)' [$(P $_ 'lane' '?')] $(Format-HoldText $_)$(if ($_.stale) { ' STALE' })" }) -join '; '
         $why = if ($r.why -eq 'ram') { if ($script:AdmitGateWhy) { "$($script:AdmitGateWhy)" } else { 'waiting for free RAM/commit' } } elseif ($r.why -eq 'load') { "machine saturated (start probe median $($r.load.median) ms > $($r.load.thresholdMs) ms): no second build until it recovers or $([double](Get-AdmissionConfig).maxHoldMin) min pass" } elseif ($r.fairShare) { "session fair share: my session already holds its slots of cap $($r.cap) and another session is waiting (ADR 0014 D4)" } else { "rank $($r.rank + 1) by priority, cap $($r.cap)" }
         "$($t.resource) [$($t.lane)] $why; held by: $who"
       }
@@ -3222,10 +3223,23 @@ function Show-Status {
         $qb = "$(P $t 'landBranch' '')"
         if ($qb -and $qmap.ContainsKey($qb)) { $qtxt = "$(P $qmap[$qb] 'reason') (at $(P $qmap[$qb] 'at' ''), tree $(Short "$(P $qmap[$qb] 'tree' '')") )" }
       }
+      # Throughput 1 (2026-12-26): a HOLD row says how long it has HELD (from the grant) and how long it waited before;
+      # ageMin stays the ticket's age (queue + hold) for every row.
+      $heldMin = $null; $waitedMin = $null; $holdTxt = ''
+      if ($isHeld) {
+        $since = Get-HolderSince $t
+        if ($since) {
+          $heldMin = [math]::Round(((Now) - $since).TotalMinutes, 1)
+          $cr = ParseUtcOrNull "$(P $t 'created' '')"
+          $waitedMin = if ($cr) { [math]::Round([math]::Max(0, ($since - $cr).TotalMinutes), 1) } else { $null }
+          $holdTxt = Format-HoldText $t
+        }
+      }
       $rows += [pscustomobject]@{
         resource = $res; role = $role; lane = "$(P $t 'lane' '-')"; prio = $(if (P $t 'v') { Get-EffPrio $t } else { '-' })
         state = $(if ($t.stale -and $wedgeTxt) { "STALE($($t.beatAgeMin)m),$wedgeTxt" } elseif ($t.stale) { "STALE($($t.beatAgeMin)m)" } elseif ($wedgeTxt) { $wedgeTxt } elseif ($qtxt) { 'QUARANTINED' } else { 'ok' })
         ageMin = [math]::Round(((Now) - (ParseUtc $t.created)).TotalMinutes, 1)
+        heldMin = $heldMin; waitedMin = $waitedMin; hold = $holdTxt
         session = $t.session; purpose = $t.purpose; id = $t.id
         landBranch = "$(P $t 'landBranch' '')"; quarantine = $qtxt; eta = $etaTxt
         pid = [int](P $t 'pid' 0); file = "$(P $t 'file' '')"
@@ -3295,7 +3309,7 @@ function Show-Status {
   Format-V2Status $v2
   if ($rows) {
     Write-Output '== QUEUES'
-    $rows | Format-Table resource, role, lane, prio, state, ageMin, session, purpose, id, eta -AutoSize | Out-String -Width 240 | Write-Output
+    $rows | Format-Table resource, role, lane, prio, state, hold, ageMin, session, purpose, id, eta -AutoSize | Out-String -Width 260 | Write-Output
     # r7: the queue's own numbers behind the ETA, so the range can be judged instead of trusted.
     foreach ($rn in @($landEta.Keys)) {
       $h = $landEta[$rn]; $waiting = @($rows | Where-Object { $_.resource -eq $rn -and "$($_.role)" -like 'wait#*' }).Count
