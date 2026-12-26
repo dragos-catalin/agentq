@@ -210,6 +210,33 @@ try {
   Check '3 row names slot, entry and the exact package directory' (@($all | Where-Object { $_.subject -eq 'repo/task-4 void4@1.0.0' -and $_.detail -eq "package directory has no package.json: $want" }).Count -eq 1) $raw
   Check '3 entries that are not npm packages are skipped' (@($all | Where-Object { $_.subject -match 'noversion|host\+user' }).Count -eq 0 -and @($r.rows | Where-Object { $_.check -eq 'empty-package-store' -and $_.kind -eq 'summary' -and $_.detail -match '^35 package entries in 5 slot' }).Count -eq 1) $raw
 
+  # ---- 3b a package behind a link this process may not traverse (2026-12-25, ADR 0024 section 4) ------------------
+  # pnpm links packages; an agent's restricted token may not traverse such a link (os error 448, Windows
+  # RedirectionGuard), and File.Exists then answers "missing" for an INTACT package (measured on the live fleet: 1 of
+  # 33 findings, plus a whole store the process could not list and counted as "no store"). Here an intact package sits
+  # behind a real junction next to a really broken entry. In a restricted process (this host's agents) the junction is
+  # untraversable, so the entry must read NOT JUDGED (one warning); in an unrestricted one it is read and fine. In
+  # neither is it a broken entry.
+  Reset-State
+  $null = New-FakeSlot 'repo' 'task-1'; $sp = Join-Path $wt 'repo\task-1'
+  New-StoreEntry $sp 'hollow@4.5.0' 'hollow' 'empty'
+  $tgt = Join-Path $tmp 'linked-target'; Put (Join-Path $tgt 'package.json') '{"name":"linked"}'
+  $lnm = Join-Path $sp 'node_modules\.pnpm\linked@1.0.0\node_modules'; [IO.Directory]::CreateDirectory($lnm) | Out-Null
+  $lnk = Join-Path $lnm 'linked'
+  New-Item -ItemType Junction -Path $lnk -Target $tgt | Out-Null
+  $blockedHere = try { $null = [IO.Directory]::GetFiles($lnk); $false } catch { "$($_.Exception.InnerException.Message) $($_.Exception.Message)" -match 'untrusted mount point' }
+  $r = DJ -All
+  $f3b = Rows $r 'empty-package-store' 'fail'
+  Check '3b an intact package behind a link is never reported broken' (@($f3b | Where-Object { $_.subject -match 'linked@' }).Count -eq 0) $raw
+  Check '3b the really broken entry still fails, and only it' (@($f3b | Where-Object { $_.subject -eq 'repo/task-1 hollow@4.5.0' }).Count -eq 1 -and $r.problems -eq 1) $raw
+  if ($blockedHere) {
+    $w3b = Rows $r 'empty-package-store' 'warn'
+    Check '3b (restricted process) the entry is NOT JUDGED (os error 448): one warning naming the count' ($w3b.Count -eq 1 -and $w3b[0].detail -match 'os error 448' -and $w3b[0].detail -match '^1 package entr') $raw
+  } else {
+    Check '3b (unrestricted process) the link is read: no warning' (@(Rows $r 'empty-package-store' 'warn').Count -eq 0) $raw
+  }
+  Remove-Item -LiteralPath $lnk -Force   # the junction itself, never its target
+
   # ---- 4 install drift + config drift ----------------------------------------------------------
   Reset-State
   # 4a hand edit of an installed file (manifest hash no longer matches); source unknown

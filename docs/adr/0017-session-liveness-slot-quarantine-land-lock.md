@@ -273,12 +273,271 @@ Rejected:
 
 ### Tests
 
-Suite `restart liveness` (`ps/tests/test-lease-restart-liveness.ps1`, 16 checks; 10 FAILED on the engine before the
+Suite `restart liveness` (`ps/tests/test-lease-restart-liveness.ps1`, 17 checks; 10 FAILED on the engine before the
 change):
 - L1-L4 pin the events clock, its control, the restart grace and the no-grace case for an unknown session.
+- L1e reproduces the 00:04Z reclaim: an unpinned lease by another session must not take a live app session's slot.
 - H1 reproduces the 23:03:08Z hand-back: an app session's lease bound to chat C with a dead owner pid, and a
   `term-<pid>` caller whose chat is C. The caller now gets another slot.
 - H2 is the control: a `term-<pid>` lease bound to C is still handed back to C.
 - H3 pins that an app session never adopts the machine-wide hint.
 
 Config: `leaseRestartGraceMin` (30; 0 disables the grace) and `appHostProcessNames` (`["copilotapphost"]`).
+## Addendum 2026-12-25 (post-install #1): the in-lock gate goes first; a land's source slot is the caller's own
+
+### Context
+
+- **Priority inversion on `verify:<repo>`.** B4 made a land holder's in-lock gate (`gateFor` = its land ticket) rank at
+  least `high`. That did not keep it first:
+  - ~00:05Z land:codai had been held 54 min while its gate (prio 60) sat behind pre-gates of other topics (prio 65-75).
+  - ~00:56Z it sat at wait#7 behind six pre-gates.
+  - Only hand `agentq bump`s, and later a journaled watcher doing the same, moved it.
+  - Two mechanisms caused it:
+    - Starvation promotion lifts every waiter one class per `starvationPromoteMin`, so long-waiting pre-gates reach
+      `critical` too, and on a class tie the OLDER ticket wins.
+    - With capacity of 2 or more, fair share (ADR 0014 D4) refused or filtered the holder's session at its share, so
+      its gate was not ranked at all.
+- **A land adopted a foreign source slot.** `Invoke-Land` took as its source lease whichever task lease's path
+  contained the cwd, whoever held it. At 00:28:39Z d2fe24a2 ran a land from codai/task-10 after 9c2f8fb3 had taken
+  that slot. The land ticket then carried 9c2f8fb3's claims and lease time.
+
+### Decision
+
+10. **A land holder's in-lock gate is admitted before every other waiter of its resource.**
+    - `Sort-InLockFirst` moves tickets with `gateFor` to the front, keeping the relative order of the rest. It runs
+      after the priority sort and again after the fair-share round robin.
+    - The in-lock gate is exempt from the per-session share, both the refusal and the filter.
+    - `status` ranks with the same function.
+    - `New-Ticket` publishes the gate's ticket with `gateFor` already in it. The class wrapper writes its fields after
+      a git call, seconds on a loaded box, and the gate must not rank as a pre-gate for that window.
+    - This is safe because there is at most one in-lock gate per repo: `land:<repo>` has one holder, and a batch is
+      landed by one holder.
+11. **A land's source slot is the caller's own lease.**
+    - A cwd lease that is not the caller's (`Test-LeaseOurs`) is reported on stderr and journaled as
+      `land-src-foreign` (slot, holder). The caller's own oldest task or pinned lease is used instead.
+    - The branch checked out in the cwd stays protected from the post-land reap: it is a live checkout either way.
+
+Rejected:
+- A config-only purpose or lane priority map. None exists: both gate kinds use `-Lane gate`, and effective priority is
+  class + lane + prio + bump + aging.
+- Holding new pre-gates while a land holder waits for its gate (the coordinator's alternative). Pinning the gate first
+  gives the same guarantee without idling capacity that the pre-gates could use.
+
+### Consequences
+
+- While its gate runs, a land holder's session can hold one slot over its fair share. That is the slot that unblocks
+  every land of the repo.
+- No format changes. `gateFor` was already a ticket field (B4); it is now present from the ticket's first write.
+
+### Tests
+
+- Suite `verify in-lock first` (`ps/tests/test-verify-inlock-first.ps1`, 14 checks) judges the journal's `acquired`
+  order, never wall clock.
+  - S1: capacity 1 with starvation promotion.
+  - S2: capacity 2, where the holder's session already holds a slot.
+  - On the previous engine it fails 7 checks, with order `s1 holder -> land pregate b -> land pregate c -> land gate a`.
+- Suite `claims` case 6: a land run from another session's slot carries the caller's claims and journals
+  `land-src-foreign`. It fails both checks on the previous engine.
+
+## Addendum 2026-12-25 (B5'): a restricted land proceeds when the repo's hook accepts an exact-tree verdict
+
+### Context
+
+- B5 shipped with the release installed at 11:03:43Z (30eded03f36e). The install merge put
+  `landHookToolchainPaths.codai = ["apps/**","packages/**"]` into the live config, and B5's up-front refusal then
+  refused every codai land touching apps/ or packages/ from a restricted-token process (Windows RedirectionGuard,
+  os error 448): five lands in three minutes, 11:10-11:13Z (`land-push-env-refused`). Every agent process on this
+  host is restricted. The live key was set to `[]` at 11:15:42Z.
+- B5's premise was that such a push can never succeed. It was already failing before the release, at the push:
+  codai's pre-push ran `build-perf.mjs check --fast` unconditionally and refused its exit 3 ("environment, not a
+  budget verdict"), and on 12-23 a land went through only by pushing with HUSKY=0.
+- codai 67b9d97d changed the hook: build-perf's exit 3 is accepted only when a cloud gate:land PASS is recorded for
+  the EXACT pushed tree, whose own evidence still judges as a pass attesting that tree
+  (`node scripts/ci/cloud-gate-verdict.mjs verify --tree T`). Never on an env switch.
+
+### Decision
+
+- Config `landPushVerdictCheck` { repo: "<command with {tree}>" } names the repo's check. It runs in the land slot
+  (cmd /c on Windows, sh -c elsewhere, 120 s cap) and exits 0 only when the hook will accept a push of tree {tree}
+  from a process that cannot run the local toolchain. codai declares the command above.
+- A repo with a check:
+  - a restricted caller whose topic touches the toolchain paths is NOT refused up front; the land proceeds and says
+    so (`land-push-env-deferred`);
+  - a tree that is green in the ledger but has no verdict is gated again instead of skipped
+    (`land-gate-green-no-verdict`): a ledger hit (an unrestricted gate, a reused verdict) leaves no exact-tree
+    verdict, and skipping would only move the refusal to the push inside the land lock;
+  - before the push, the check runs on the land slot's `HEAD^{tree}`. A verdict: the push goes, journaled with the
+    tree (`land-push-env-verdict`). None: nothing is pushed, exit 12 (`land-push-env-refused`, `phase: push`),
+    nothing quarantined, absorbed topics back to the queue unblamed - the B5 exit-12 path.
+- A repo without a check keeps B5 exactly: the up-front refusal (exit 12) and the batch filter.
+- Unchanged: the batch filter (a restricted holder does not absorb toolchain topics, check or not), and the
+  host mitigation is never bypassed - the hook still makes the decision; agentq only refuses a push the hook would
+  refuse.
+
+### Consequences
+
+- Fails closed: a missing check script (a repo whose main predates it), a timeout, a malformed tree or any error is
+  "no verdict", i.e. exit 12 without a push. Only a pass is memoized per land process.
+- Install order: this needs codai 67b9d97d on codai's main first. The install merge unions arrays, so it restores
+  `landHookToolchainPaths.codai`; with the check declared and the script present, codai's restricted lands then
+  work end to end.
+
+### Tests
+
+- Suite `land batch faults` E5-E7 (the fixture hook accepts a verdict recorded for the exact pushed tree, the fake
+  gate records one on a pass when `FAKE_GATE_VERDICT_DIR` is set):
+  - E5: not refused up front; lands on the recorded verdict; `land-push-env-verdict` names the tree;
+  - E6: the gate records nothing: refused at the push, exit 12, no push attempted, not quarantined;
+  - E7: a green tree with no verdict is gated again and lands on the verdict that run recorded.
+- On the previous engine E5-E7 fail 7 checks (all refused up front). With the green-skip guard removed (mutant) E7
+  fails: the gate is skipped and the push is refused.
+- E4 (no check declared) is unchanged: refused up front, exit 12.
+
+## Addendum 2026-12-25 (BROKEN slots): a tree no lease can set up is quarantined on sight, before any lease fails on it
+
+### Context
+
+- B2 (suite `slot quarantine` Q12) quarantined such a slot only AFTER the first lease handed it had failed: Backup-Slot
+  threw "no valid HEAD", or Initialize-Slot threw "not a worktree of <main>". Every broken tree cost one failed lease.
+- A slot directory holding its own clone (a `.git` DIRECTORY) was never quarantined at all. It reads as a clean tree,
+  so the failure path did not quarantine it, and every lease handed it failed ("directory exists but is not a worktree").
+- The coordinator asked (cb77b29d's report): skip invalid slots and report them as BROKEN.
+
+### Decision
+
+- **A broken tree is recognized before any setup, from the file system alone.** `Get-SlotBrokenReason` (no git spawn,
+  so the allocator can ask it for every free candidate of every lease) names why a slot directory can never be set up
+  as a worktree of the shared clone:
+  - it holds entries but no `.git`. What Initialize-Slot discards (node_modules, .copilot-tmp) does not count, and an
+    EMPTY directory is still set up as before (Q7);
+  - its `.git` is a directory: a separate clone, not a worktree of the shared clone;
+  - its `.git` file names no gitdir, a gitdir that is gone, or a gitdir without HEAD.
+- **Such a slot (task, pinned, scratch) is quarantined for its last holder, as BROKEN, files kept.** The quarantine cause
+  starts with `BROKEN:`; `slot-broken` is journaled once per slot per process. An unnamed lease skips it and takes the
+  next slot. A lease that names it is refused at once, exit 3, with the reason. Its holder gets it back AS IT IS only by
+  naming it: an unnamed lease asks for a slot it can work in.
+- **A BROKEN quarantine is not lifted automatically while the tree is still broken**: not as "clean" (a standalone clone
+  reads clean), not by the abandonment valve. It ends when the directory is repaired or removed, or by hand
+  (`agentq quarantine -Lift`, backed up first, as before).
+- `status` caps the quarantine cause at 110 characters so its column always fits: `Format-Table -AutoSize` drops a
+  column that does not, and a long BROKEN reason (a deep path) took the label with it. `agentq quarantine` and `who`
+  print the cause whole.
+
+Rejected: a separate BROKEN state recomputed on every read, with no record. The B2 quarantine already gives a
+broken tree what it needs - out of allocation, shown by status, `who` and `agentq quarantine`, the holder told,
+never lifted blind - and a second mechanism would have to repeat all of it.
+
+### Consequences
+
+- No lease fails on a broken tree any more; the first one handed it used to.
+- Contract change: a lease that NAMES a broken tree is refused before setup (exit 3, BROKEN and why) instead of failing
+  inside it, and no `lease-failed` row is written for it (Q12a, Q12c).
+- Land, pre-gate and release slots are unchanged: they are machinery, reset by design, never quarantined.
+- No format change: the record is the B2 quarantine record; `slot-broken` is a new journal event.
+
+### Tests
+
+Suite `slot quarantine`:
+- Q12 (contract updated): a lease naming a tree whose `.git` names a gone gitdir is refused before setup (exit 3, BROKEN
+  and why) with no `lease-failed`; the slot is quarantined with its files; the next lease is refused as QUARANTINED;
+  it is never lifted blind.
+- Q14 (new): an unnamed lease skips a tree with files and no `.git` and a standalone clone (both untouched for an hour,
+  so the fresh-work rule is not what keeps them out) and gets scratch-3, with no failed lease; both are quarantined as
+  BROKEN with their files kept; the clean clone stays quarantined on the next lease; status shows BROKEN.
+- On the previous engine 6 checks fail (Q12a, Q12c, Q14a-d): the named lease fails inside setup, and the unnamed leases
+  are handed the broken trees and fail - the second one on the standalone clone the release never quarantined. With the
+  lift guard removed (mutant) Q14c fails: the clean clone is lifted.
+
+## Addendum 2026-12-25 (release-slot-at-land-queue): a queued land gives back a clean task slot whose topic is on origin
+
+### Context
+
+- A land queues for minutes to hours: behind the land lock, behind the verify queue, behind a wave the coordinator
+  orders. Its source slot stayed leased through the whole wait, though the land no longer needs it once the ticket is
+  queued: the pre-gate ran before the ticket (post-install #1), and the in-lock gate and the merge run in the `land`
+  slot.
+- So every queued land held one task slot idle. A lease asked for meanwhile waited for a slot nobody was using.
+- The coordinator approved the release (ba444d3f, 2026-12-25) under four conditions:
+  - HEAD == origin/<topic> after a one-ref fetch;
+  - a clean tree, untracked files included;
+  - task leases only, never pinned or scratch;
+  - off by default, ON for codai at install.
+- Two additions from the coordinator: the install fleet note and the release message must call out stacking
+  (`-KeepSlot`), and the releases and any B1 refusals that follow them must be countable.
+
+### Decision
+
+- **Config `landReleaseSlot`**: `true` for every repo, or a per-repo map. Only a JSON boolean `true` turns it on.
+  Absent, `false`, a string or a number is off (`Get-LandReleaseSlotOn` fails closed; `[bool]'false'` is `$true` in
+  PowerShell). The shipped config sets `{"codai": true}` with its `_why_`; every other repo stays off.
+- **When it is on, `agentq land` releases the caller's own source lease right after its ticket is queued** (the `queued`
+  journal line), and only when ALL of these hold:
+  - no `-KeepSlot`;
+  - a TASK lease (Test-LeaseMine) of this session. Pinned is refused by role. Scratch, pre-gate, land and release
+    leases are never a land's source lease, so they are never released;
+  - the slot is ON `refs/heads/<topic>`;
+  - a one-ref fetch (`+refs/heads/<topic>:refs/remotes/origin/<topic>`, 60 s cap) succeeds and HEAD == origin/<topic>,
+    so every commit is on origin;
+  - the tree is clean, untracked files included (Test-GitClean).
+- **The release is the unlease path.**
+  - Backup-Slot runs first. There is nothing to save on a clean tree; if it throws, the lease is kept.
+  - Then Remove-LeaseRecord: it detaches the slot, writes slot history and journals the unlease.
+  - A side file `<slot>.landreleased` {session, at, ticket, branch, sha, leaseId} goes beside the lease file.
+  - It is journalled `land-slot-released` {slot, branch, sha, ticket, leaseId}.
+  - With the config on, a failed condition is journalled `land-slot-kept` {slot, branch, ticket, why}. With it off,
+    nothing is written.
+- **The caller gets one line**: the release, the re-lease command (`agentq lease -Repo <repo> -Branch <topic>
+  -Purpose '<why>'`) and the hint "Stacking another branch on this one in the same slot? Pass -KeepSlot to agentq land."
+- **`-KeepSlot`** (new `land` switch) keeps the lease. It is for an agent that keeps building in the same slot after
+  `agentq land`, such as a stacked branch on top of the one it lands (EB2 and EB3 do this).
+- The post-land reap reads the working slots' branches AFTER the release. A released slot is detached, so it no longer
+  shields the topic, which is on origin and in the land.
+- If the land then fails (a conflict, a red gate), the conflict note names the release and the re-lease command instead
+  of the released slot's path.
+- **B1 counts the cost.** A slot-writing verb that the SAME session tries within 30 min in a slot its land released is
+  still refused (exit 3).
+  - The message names the release and the `-KeepSlot` hint.
+  - `slot-write-refused` carries `afterLandRelease=true` and `releasedMinAgo`.
+  - The coordinator counts `land-slot-released` per land window. If more than a handful of such refusals follow a
+    release within 30 min, the codai default is revisited.
+
+Rejected:
+- Releasing at land success instead of at queue time: the slot would idle through the whole wait, which is the cost
+  this removes.
+- Releasing without the origin check (trusting the pre-gate's tree): commits only in the slot would then live only in
+  a slot the next lease is handed. The coordinator's condition is that nothing can be lost.
+- On for every repo: the cost shows only where the land queue is long (codai). Elsewhere a stacking agent would pay for
+  it with nothing gained.
+
+### Consequences
+
+- A codai session that lands a published topic from a clean task slot gives the slot back at queue time. If it needs
+  the topic again, it re-leases any free slot with `-Branch <topic>`.
+- Contract change: with `landReleaseSlot` on, `agentq land` can end the caller's task lease. Agents that stack in the
+  same slot must pass `-KeepSlot`; the install fleet note says so.
+- No format change.
+  - Lease, ticket and quarantine records are unchanged.
+  - `.landreleased` is a new side file that older engines ignore.
+  - `land-slot-released` and `land-slot-kept` are new journal events.
+  - `slot-write-refused` gains two optional fields.
+- Hot swap: a land started by the previous engine never releases. The release happens at queue time, in the new engine
+  only.
+
+### Tests
+
+Suite `land release slot` (new, R1-R8; one shared clone `rs` with a bare origin, one session per case):
+- R1: every condition holds. The land lands, the lease is released, `land-slot-released` carries {slot, branch, sha,
+  ticket}, and the one-line message carries the re-lease command and the `-KeepSlot` hint.
+- R2: `-KeepSlot` lands and keeps the lease, journalled `land-slot-kept` (KeepSlot).
+- R3: HEAD one commit ahead of origin/<topic>. Kept, and the reason is journalled.
+- R4: an untracked file in the slot. Kept, and the reason is journalled.
+- R5: config off (the default). The land lands, the lease is kept, and no `land-slot-*` line is written.
+- R6: a commit that the same session then tries in the released slot is refused by B1 (exit 3). The refusal names the
+  release and `-KeepSlot`, and `slot-write-refused` carries `afterLandRelease`/`releasedMinAgo`.
+- R7: a pinned slot is kept even though every other condition holds, journalled "task leases only".
+- R8: a land started from a scratch slot never releases it.
+- Red first: the same suite against the previous engine (53b91b4413, which has no release and no `-KeepSlot`) fails
+  11 of its 22 checks: R1 3, R2 2 (`-KeepSlot` is an unknown argument there), R3 1, R4 1, R6 3 (the late commit
+  succeeds), R7 1. R5 and R8 pass on both engines by design, because they pin what must NOT change: config off, and a
+  scratch slot is never released.
+- Mutant (the role check removed, scratch admitted as a source lease): R7 and R8 fail (4 checks), R1-R6 pass.

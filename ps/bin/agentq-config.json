@@ -142,6 +142,10 @@
     "agentq": "pwsh -NoProfile -File ps/devcloud/gate.ps1 -LocalOnly",
     "watch-faces": "pwsh -NoProfile -File tools/land-gate.ps1"
   },
+  "landGateCloud": {
+    "_comment": "ADR 0021 (coordinator ba444d3f, 2026-12-25, option (a)): a repo whose land gate runs on devcloud members. A land gate/pre-gate whose cmd names `wrapper` is a CLOUD gate: exempt from the machine load hold, and verify:<repo> gives it its own pool, capacity = the wrapper's `-ListLive -Json` liveCount + extra (cached cacheSec, refreshed outside the scheduler; older than maxAgeMin or failed -> the sticky capacity). Every other ticket of the queue keeps the sticky capacity. Remove the repo's entry to go back to one pool.",
+    "codai": { "wrapper": "scripts/ops/cloud-land-gate.ps1", "listLive": "-ListLive -Json", "extra": 1, "cacheSec": 60, "maxAgeMin": 15, "timeoutSec": 90 }
+  },
   "landResolverPaths": {
     "_comment": "Surfaces a repo's land resolver/finalizer REGENERATES. A merge conflict on one of these is not a conflict: the land rewrites the file anyway, so the precheck must not refuse what the resolver can fix. Plain paths are exact; `*` inside one entry is a wildcard. The built-ins (CHANGELOG.md, package.json, changes/**) are always skipped and need no entry. Declared from each resolver's own surfaces list.",
     "frontiers-index": ["research/problems.jsonl", "research/atlas.html"]
@@ -184,6 +188,7 @@
       "lease session liveness",
       "restart liveness",
       "slot quarantine",
+      "land release slot",
       "post-land hook",
       "install",
       "args",
@@ -208,6 +213,7 @@
       "agentq slot share",
       "land pregate stale ref",
       "land gate attest",
+      "commit hook deferred",
       "autosync wip snapshot",
       "gate input selection",
       "agentq timings",
@@ -220,6 +226,7 @@
       "text encoding",
       "resident freshness",
       "resident deadline",
+      "hookc infra",
       "task actions hidden",
       "start process hidden",
       "slo second red",
@@ -305,10 +312,16 @@
   "landTicketExempt": true,
   "landSlotWaitMin": 2,
   "_why_landSlotWaitMin": "B4, ADR 0017 (2026-12-24): how long a land that already holds the cap-1 land lock may wait for the land SLOT before it gives the lock back (exit 3). It was 30: 2026-12-24 07:22-07:52Z a land sat in New-Lease for the land slot UNDER its own lock and every other land of the repo waited behind it. Before the lock a waiter is now held by the slot admission gate (landSlotAdmission, default on at landCapacity 1), so this bound covers only the race the gate cannot see.",
+  "landReleaseSlot": { "codai": true },
+  "_why_landReleaseSlot": "release-slot-at-land-queue (2026-12-25, coordinator ba444d3f; ADR 0017 addendum): a land queues for minutes to hours while its source slot idles - the pre-gate ran before the ticket, the in-lock gate and the merge run in the `land` slot. With <repo>: true, `agentq land` gives the caller's own TASK slot back the moment its ticket queues, only when nothing can be lost: HEAD == origin/<topic> after a one-ref fetch, the tree clean (untracked included), never a pinned/scratch/machinery lease, and no -KeepSlot. Only a JSON true turns it on (absent = off). An agent that keeps building a stacked branch in the same slot after `agentq land` passes -KeepSlot. Journalled land-slot-released / land-slot-kept; a B1 refusal in that slot by the same session within 30 min carries afterLandRelease=true - more than a handful and the default is revisited.",
   "landHookToolchainPaths": { "codai": ["apps/**", "packages/**"] },
-  "_why_landHookToolchainPaths": "B5, ADR 0017 (2026-12-24): the paths whose push makes the repo's pre-push hook run a LOCAL toolchain (codai: .husky/pre-push runs build-perf.mjs check --fast, a typecheck, for a push that touches apps/ or packages/). A land holder whose process cannot read node_modules (Windows RedirectionGuard, os error 448 - a host mitigation agentq never bypasses) does not absorb such topics into its batch, and refuses its own such topic up front with exit 12. A repo that declares nothing here is treated conservatively by the batch filter (a restricted holder absorbs nothing).",
+  "_why_landHookToolchainPaths": "B5, ADR 0017 (2026-12-24): the paths whose push makes the repo's pre-push hook run a LOCAL toolchain (codai: .husky/pre-push runs build-perf.mjs check --fast, a typecheck, for a push that touches apps/ or packages/). A land holder whose process cannot read node_modules (Windows RedirectionGuard, os error 448 - a host mitigation agentq never bypasses) does not absorb such topics into its batch, and refuses its own such topic up front with exit 12 - unless the repo declares landPushVerdictCheck (B5'). A repo that declares nothing here is treated conservatively by the batch filter (a restricted holder absorbs nothing).",
+  "landPushVerdictCheck": { "codai": "node scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}" },
+  "_why_landPushVerdictCheck": "B5', ADR 0017 addendum (2026-12-25, coordinator ba444d3f): the repo's own check, run in the land slot, that exits 0 only when its pre-push hook will accept a push of tree {tree} from a process that cannot run the local toolchain. codai's hook (67b9d97d) accepts it on a cloud gate:land PASS recorded for that exact tree. With a check declared, a restricted land of a toolchain topic is not refused up front (land-push-env-deferred), a green tree with no verdict is gated again (land-gate-green-no-verdict), and the push goes only on the verdict (land-push-env-verdict) - else exit 12, nothing pushed, nobody blamed. Fails closed: a missing script, a timeout or any error is no verdict.",
   "landExactTree": { "codai": ["docs/**", "plan/**", "*.md"] },
   "_why_landExactTree": "P1, ADR 0023 (2026-12-25, coordinator ba444d3f): for a listed repo, a gate PASS that no cloud run attested (a local run, or the repo's own-tree reuse) is credited only when EVERY path the land changes matches one of these globs; any other land needs a cloud attest of its exact tree, in the pre-gate and in the land slot. `**` crosses directories, `*` does not, so \"*.md\" is a ROOT-level markdown file only: a .md under apps/, packages/, .github/ or scripts/ can be bundled or read by a gate. The repo's own wrapper and pre-push hook apply the same rule (codai scripts/ops/cloud-land-gate.ps1, .husky/pre-push).",
+  "landInstallInGate": { "codai": true },
+  "_why_landInstallInGate": "F3, ADR 0024 section 2 (2026-12-25, coordinator ba444d3f): a listed repo's land GATE installs the exact lockfile itself (codai's cloud gate does), so when the land slot's own install cannot run in this process (os error 448, Windows RedirectionGuard on a restricted token) the land goes on: journalled land-install-envblocked, the install stamp left stale for the next unrestricted land, and the gate's PASS counted only from a cloud run that attested the exact tree (a gate run here on stale deps exits 10). Only a JSON true declares a repo. Undeclared repos fail such an install with exit 10, as before.",
   "landWaitShareMin": 10,
   "landGateRunsMax": 4,
   "landCapacity": 1,

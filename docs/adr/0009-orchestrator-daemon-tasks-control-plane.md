@@ -105,3 +105,35 @@ out), and merge queue products. Lessons that match our data:
 - Starting agents automatically spends money without a person pressing a key, so the budget and the pause-all
   command ship before the first automatic launch.
 - The dashboards live in the codai repo and are tracked here until that repo opens its own rows.
+
+## Addendum 2026-12-25: admission by load requires a real shortage
+
+Coordinator ba444d3f, measured 23:45Z:
+- The start probe said SATURATED: median ~985 ms over the 400 ms limit.
+- The box was idle: 32 cores, the busiest process at 3.9 % CPU, 96.6 of 191.8 GB RAM free.
+- ~1,100 live processes and ~270 consoles made every process start slow, and the hold blocked slots and gates for
+  nothing. The interim fix raised `admission.probeMs` to 1500.
+
+Decision:
+- **A sample records what the machine is short of.**
+  - CPU busy over the interval since the previous sample, from GetSystemTimes deltas, so there is no extra wait.
+  - Available RAM and available commit, from GlobalMemoryStatusEx.
+  - Both P/Invoke stubs are built with Reflection.Emit, so no compiler runs at agentq start.
+- **Saturated = slow starts AND a shortage in the same fresh window.** A shortage is any of:
+  - median CPU busy at or over `admission.cpuBusyPct` (85);
+  - lowest available RAM under `admission.minFreeRamGB` (8);
+  - lowest available commit under `admission.minFreeCommitGB` (8).
+- **The start latency is still required.** A busy CPU with fast starts is not saturated, per the 2026-11-11
+  measurement: at 100 % CPU a trivial process still started in ~100 ms.
+- **Fail closed.** A window whose samples carry no pressure keeps the latency-only verdict: an older sampler, or a
+  test that fakes only the latency. `admission.requirePressure=false` restores the latency-only rule.
+- **Visible.** `status` and `probe` print the pressure and the shortage that held admission.
+
+Consequences:
+- On the 23:45Z box admission stays open.
+- At ~03:20Z the same box read CPU 89-90 % busy (GetSystemTimes 89 %, the performance counter 89.6 %), and slow starts
+  would then hold, which is the intended meaning.
+- `admission.probeMs` can go back toward a calibrated value once this is installed. That is a separate, journaled
+  config change.
+
+Tests: suite `admission` case 9, which fakes the pressure (`AGENTQ_PRESSURE_FAKE`) like the latency.

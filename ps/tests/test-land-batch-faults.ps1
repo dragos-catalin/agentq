@@ -10,6 +10,12 @@
 #   B6  The anti-revert guard refused the WHOLE batch when one absorbed member had a stale base (08:49Z,
 #       ffad2294's batch with WS7's publish topic: exit 7 for every topic). Now only that member is refused (exit 7,
 #       its own result) and the rest of the batch lands.
+#   B5' (2026-12-25, coordinator ba444d3f) B5 shipped and refused every restricted codai land touching apps/ or
+#       packages/ up front (five lands, 11:10-11:13Z), although codai's hook now accepts such a push on a cloud gate
+#       verdict recorded for the EXACT pushed tree (67b9d97d). A repo that declares `landPushVerdictCheck` is no
+#       longer refused up front: the land proceeds (journaled), a green tree with no verdict is gated again rather
+#       than skipped, and the push goes only on a verdict for the exact tree (journaled) - else exit 12, nothing
+#       pushed, nobody blamed (E5-E7). A repo that declares no check keeps the up-front refusal (E4).
 # A process is marked restricted with AGENTQ_TEST_TOOLCHAIN_RESTRICTED (a token is per PROCESS; a fixture cannot
 # give one process a token the next one lacks). The repo's test pre-push hook fails exactly like codai's when the
 # pushing process is marked and the push touches packages/. Isolated in %TEMP%.
@@ -28,7 +34,7 @@ $env:AGENTQ_NO_FLAKES = '1'; $env:AGENTQ_NO_POSTLAND = '1'; $env:AGENTQ_LAND_NO_
 $env:AGENTQ_RUN_BUILD = $FakeGate
 $env:FAKE_GATE_LOG = Join-Path $tmp 'gates.log'
 $env:FAKE_GATE_HOLD = Join-Path $tmp 'hold.flag'
-foreach ($v in 'AGENTQ_LAND_BATCH', 'AGENTQ_TEST_TOOLCHAIN_RESTRICTED', 'AGENTQ_LAND_TOOLCHAIN_PROBE', 'AGENTQ_NO_FAIRSHARE', 'AGENTQ_PRIORITY_CLASS', 'AGENTQ_GATE_FOR', 'AGENTQ_GATE_CLASS', 'AGENTQ_HELD', 'COPILOT_AGENT_SESSION_ID', 'COPILOT_SESSION_ID', 'AGENTQ_CHAT_ID', 'AGENTQ_NO_LAND_REVERT_GUARD') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+foreach ($v in 'AGENTQ_LAND_BATCH', 'AGENTQ_TEST_TOOLCHAIN_RESTRICTED', 'AGENTQ_LAND_TOOLCHAIN_PROBE', 'AGENTQ_NO_FAIRSHARE', 'AGENTQ_PRIORITY_CLASS', 'AGENTQ_GATE_FOR', 'AGENTQ_GATE_CLASS', 'AGENTQ_HELD', 'COPILOT_AGENT_SESSION_ID', 'COPILOT_SESSION_ID', 'AGENTQ_CHAT_ID', 'AGENTQ_NO_LAND_REVERT_GUARD', 'FAKE_GATE_VERDICT_DIR', 'FAKE_VERDICT_DIR', 'AGENTQ_NO_GREEN') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'; $env:GIT_COMMITTER_NAME = 't'; $env:GIT_COMMITTER_EMAIL = 't@t'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $fail = 0
@@ -44,12 +50,18 @@ git init -q -b dev $repo; git -C $repo config core.autocrlf false
 git -C $repo add a.txt x.txt; git -C $repo commit -qm init
 git -C $repo remote add origin $bare; git -C $repo push -q -u origin dev 2>$null
 # codai's pre-push behaviour, reduced to its environment branch: a MARKED (restricted) process pushing anything
-# under packages/ gets build-perf's own environment verdict, exit 3. Everything else passes.
+# under packages/ gets build-perf's own environment verdict, exit 3 - unless a gate verdict is recorded for the EXACT
+# pushed tree ($FAKE_VERDICT_DIR/<tree>), which codai's hook accepts since 67b9d97d. Everything else passes.
 $hook = @'
 #!/bin/sh
 if [ -n "$AGENTQ_TEST_TOOLCHAIN_RESTRICTED" ]; then
   while read lref lsha rref rsha; do
     if git diff --name-only "$rsha" "$lsha" 2>/dev/null | grep -q '^packages/'; then
+      tree=$(git rev-parse "$lsha^{tree}" 2>/dev/null)
+      if [ -n "$FAKE_VERDICT_DIR" ] && [ -n "$tree" ] && [ -f "$FAKE_VERDICT_DIR/$tree" ]; then
+        echo "BUILD-PERF-FAST-SKIPPED tree=$tree" >&2
+        continue
+      fi
       echo "x build-perf could not measure typecheck (environment, not a budget verdict):" >&2
       echo "  typecheck.uncached: gate failed: environment error, not a typecheck result: pnpm/turbo could not traverse a symlink from this process (Windows os error 448, restricted token); re-run from an unrestricted shell" >&2
       echo "husky - pre-push script failed (code 3)" >&2
@@ -62,6 +74,19 @@ exit 0
 [IO.File]::WriteAllText((Join-Path $repo '.git\hooks\pre-push'), ($hook -replace "`r`n", "`n"))
 $cfg = Join-Path $tmp 'cfg.json'; $env:AGENTQ_CONFIG = $cfg
 '{"taskSlotsPerRepo":4,"taskSlotsMachine":6,"minFreeCommitGB":0,"landBatch":{"repo":true},"landBatchMax":3,"landHookToolchainPaths":{"repo":["packages/**"]}}' | Set-Content $cfg
+# B5' (E5-E7): the same config plus a verdict check - a .cmd that answers whether a verdict is recorded for {tree},
+# the stand-in for codai's `node scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`.
+$verdictDir = Join-Path $tmp 'verdicts'; New-Item -ItemType Directory -Force $verdictDir | Out-Null
+$env:FAKE_VERDICT_DIR = ($verdictDir -replace '\\', '/')
+$vcheck = Join-Path $tmp 'verdict-check.cmd'
+Set-Content -LiteralPath $vcheck -Encoding ascii -Value @(
+  '@echo off',
+  "if exist `"$verdictDir\%~1`" (echo verdict recorded for tree %~1& exit /b 0)",
+  'echo no verdict recorded for tree %~1',
+  'exit /b 1')
+$cfg2 = Join-Path $tmp 'cfg2.json'
+$c2 = Get-Content $cfg -Raw | ConvertFrom-Json -AsHashtable; $c2['landPushVerdictCheck'] = @{ repo = "`"$vcheck`" {tree}" }
+$c2 | ConvertTo-Json -Depth 5 | Set-Content $cfg2
 $src = Join-Path $tmp 'src'
 git clone -q $bare $src 2>$null; git -C $src config core.autocrlf false
 function Topic([string]$name, [string]$file) {
@@ -186,10 +211,54 @@ try {
   Check 'B6 ... and the rest of the batch lands (exit 0)' ($r.codes['r1'] -eq 0 -and $r.codes['r3'] -eq 0 -and (DevHas 'r1.txt') -and (DevHas 'r3.txt') -and -not (DevHas 'r2.txt')) "r1=$($r.codes['r1']) r3=$($r.codes['r3']) :: $($r.outs['r1'])"
   Check 'B6 ... main kept the line the stale member would have removed' ((git --git-dir=$bare show dev:x.txt) -contains 'shared')
   Check 'B6 ... journaled with the offender and the topics that were kept' ($rv.Count -eq 1 -and @($rv[0].branches) -contains 'r2' -and @($rv[0].branches).Count -eq 1 -and @($rv[0].kept).Count -ge 1) ($rv | ConvertTo-Json -Compress)
+
+  # ---- B5' (E5-E7): the repo declares landPushVerdictCheck; every land below runs in a RESTRICTED process --------
+  $env:AGENTQ_CONFIG = $cfg2
+  function Land-Restricted([string]$branch) {
+    $env:AGENTQ_SESSION = "s-$branch"; $env:AGENTQ_TEST_TOOLCHAIN_RESTRICTED = 'os error 448 (test)'
+    $out = @(& pwsh -NoProfile -File $Aq land -Branch $branch -Onto dev -Gate 'gate' -Purpose "restricted caller, toolchain topic $branch" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $rc = $LASTEXITCODE
+    Remove-Item Env:\AGENTQ_TEST_TOOLCHAIN_RESTRICTED
+    [pscustomobject]@{ code = $rc; out = $out }
+  }
+  function JFor([string]$event, [string]$branch) { @(JAll $event | Where-Object { "$($_.branch)" -eq $branch -or @($_.paths) -contains $branch }) }
+
+  # E5: deferred, not refused; the gate records the exact tree's verdict and the push proceeds on it
+  $env:FAKE_GATE_VERDICT_DIR = $verdictDir
+  Topic 'v5' 'packages/v5.ts'
+  $l5 = Land-Restricted 'v5'
+  $tree5 = "$(git --git-dir=$bare rev-parse 'dev^{tree}')".Trim()
+  Check 'E5 a restricted toolchain land is not refused up front when the repo declares a verdict check (deferred, journaled)' (@(JFor 'land-push-env-deferred' 'v5').Count -eq 1 -and @(JFor 'land-push-env-refused' 'v5').Count -eq 0) "exit=$($l5.code) :: $($l5.out)"
+  Check 'E5 ... it lands (exit 0) on the verdict recorded for the exact pushed tree' ($l5.code -eq 0 -and (DevHas 'packages/v5.ts') -and (Test-Path (Join-Path $verdictDir $tree5))) "exit=$($l5.code) tree=$tree5 :: $($l5.out)"
+  Check 'E5 ... and the push that relied on it is journaled with that tree (land-push-env-verdict)' (@(JAll 'land-push-env-verdict' | Where-Object { "$($_.tree)" -eq $tree5 }).Count -eq 1 -and @(JFor 'land-push-env' 'v5').Count -eq 0) (@(JAll 'land-push-env-verdict') | ConvertTo-Json -Compress)
+
+  # E6: the gate passes but records no verdict: nothing is pushed, exit 12 at the push, nobody blamed
+  Remove-Item Env:\FAKE_GATE_VERDICT_DIR
+  Topic 'v6' 'packages/v6.ts'
+  $l6 = Land-Restricted 'v6'
+  $r6 = @(JAll 'land-push-env-refused' | Where-Object { "$($_.phase)" -eq 'push' } | Select-Object -Last 1)
+  Check 'E6 no verdict for the exact tree: refused AT THE PUSH (exit 12), nothing pushed' ($l6.code -eq 12 -and -not (DevHas 'packages/v6.ts') -and $r6.Count -eq 1) "exit=$($l6.code) :: $($l6.out)"
+  Check 'E6 ... the hook never ran a doomed push, and the topic is neither quarantined nor blamed' (@(JFor 'land-push-env' 'v6').Count -eq 0 -and @(JFor 'land-gate-quarantined' 'v6').Count -eq 0 -and @(JFor 'land-push-failed' 'v6').Count -eq 0 -and $l6.out -match 'exact') $l6.out
+
+  # E7: a tree already GREEN in the ledger but with no verdict is gated again (the gate records one), not skipped
+  $env:FAKE_GATE_VERDICT_DIR = $verdictDir
+  Topic 'v7' 'packages/v7.ts'
+  $tree7 = "$(git -C $src rev-parse 'v7^{tree}')".Trim()
+  $gf = Join-Path (Join-Path $env:AGENTQ_HOME 'green') 'repo.json'; New-Item -ItemType Directory -Force (Split-Path -Parent $gf) | Out-Null
+  $gk = "$tree7|" + [BitConverter]::ToString([Security.Cryptography.SHA1]::HashData([Text.Encoding]::UTF8.GetBytes('gate'))).Replace('-', '').Substring(0, 12).ToLowerInvariant()
+  $gj = if (Test-Path $gf) { Get-Content $gf -Raw | ConvertFrom-Json -AsHashtable } else { @{} }
+  $gj[$gk] = @{ at = [DateTime]::UtcNow.ToString('o'); sec = 1; where = 'seed'; by = 'test'; gate = 'gate' }
+  $gj | ConvertTo-Json -Depth 4 | Set-Content $gf
+  $g0 = @(Get-Content $env:FAKE_GATE_LOG -ErrorAction SilentlyContinue | Where-Object { $_ -match 'v7' }).Count
+  $l7 = Land-Restricted 'v7'
+  $g1 = @(Get-Content $env:FAKE_GATE_LOG -ErrorAction SilentlyContinue | Where-Object { $_ -match 'v7' }).Count
+  Check 'E7 fixture: the land''s tree is the seeded green tree' ("$(git --git-dir=$bare rev-parse 'dev^{tree}')".Trim() -eq $tree7 -or -not (DevHas 'packages/v7.ts')) "tree7=$tree7"
+  Check 'E7 a green tree with no exact-tree verdict is gated again, not skipped (journaled)' ($g1 -gt $g0 -and @(JAll 'land-gate-green-no-verdict' | Where-Object { "$($_.tree)" -eq $tree7 }).Count -eq 1 -and @(JAll 'land-gate-skipped-green' | Where-Object { "$($_.tree)" -eq $tree7 }).Count -eq 0) "gate runs $g0 -> $g1 :: $($l7.out)"
+  Check 'E7 ... and it lands on the verdict that run recorded (exit 0)' ($l7.code -eq 0 -and (DevHas 'packages/v7.ts') -and @(JAll 'land-push-env-verdict' | Where-Object { "$($_.tree)" -eq $tree7 }).Count -eq 1) "exit=$($l7.code) :: $($l7.out)"
 } finally {
   Pop-Location
   foreach ($p in $procs) { try { if (-not $p.HasExited) { $p.Kill($true) } } catch {} }
-  foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_HOLD', 'AGENTQ_LAND_NO_PREGATE', 'AGENTQ_TEST_TOOLCHAIN_RESTRICTED') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+  foreach ($v in 'AGENTQ_HOME', 'CODAI_WT_ROOT', 'AGENTQ_CONFIG', 'AGENTQ_SESSION', 'AGENTQ_RUN_BUILD', 'FAKE_GATE_LOG', 'FAKE_GATE_HOLD', 'AGENTQ_LAND_NO_PREGATE', 'AGENTQ_TEST_TOOLCHAIN_RESTRICTED', 'FAKE_GATE_VERDICT_DIR', 'FAKE_VERDICT_DIR') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
   Start-Sleep -Milliseconds 500
   cmd /c rmdir /s /q "`"$tmp`"" 2>$null
 }

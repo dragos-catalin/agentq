@@ -54,6 +54,7 @@ if (Test-Path -LiteralPath $AgeKeyFile) { $age = ((Get-Content -LiteralPath $Age
 $dirs = @($Repo)
 $slotRoot = Join-Path $WtRoot $name
 if ($IncludeSlots -and (Test-Path -LiteralPath $slotRoot)) { $dirs += @(Get-ChildItem -LiteralPath $slotRoot -Directory | Where-Object { Test-Path (Join-Path $_.FullName '.git') } | ForEach-Object FullName) }
+$script:RgExe = $null
 $results = foreach ($d in $dirs) {
   $slot = if ($d -eq $Repo) { 'main' } else { Split-Path $d -Leaf }
   $dirty = @(git -C $d status --porcelain 2>$null).Count
@@ -65,8 +66,11 @@ $results = foreach ($d in $dirs) {
   try {
     git -C $d read-tree HEAD
     git -C $d add -A -- . ':(exclude).copilot-tmp' 2>$null
-    # secrets: encrypted into the snapshot tree only (never written into the worktree); skipped without a key
-    $sec = @(& rg --files --hidden --no-ignore --no-messages -g '.env*' -g '*.pem' -g '*.key' -g 'local.properties' -g '.dev.vars' -g '!*.example' -g '!**/node_modules/**' -g '!**/.git/**' -g '!**/.copilot-tmp/**' $d)
+    # secrets: encrypted into the snapshot tree only (never written into the worktree); skipped without a key.
+    # rg is resolved once to a binary that RUNS here (2026-12-25, ADR 0024 section 3): the bare `rg` was the WinGet
+    # link a restricted process cannot execute (os error 448). An rg that cannot run throws, as before.
+    if (-not $script:RgExe) { . (Join-Path $PSScriptRoot 'runnable-tool.ps1'); $script:RgExe = Resolve-RunnableTool rg 'BurntSushi.ripgrep' }
+    $sec = @(& $script:RgExe --files --hidden --no-ignore --no-messages -g '.env*' -g '*.pem' -g '*.key' -g 'local.properties' -g '.dev.vars' -g '!*.example' -g '!**/node_modules/**' -g '!**/.git/**' -g '!**/.copilot-tmp/**' $d)
     if ($sec -and -not $age) { $sec = @() }
     foreach ($f in $sec) {
       $rel = $f.Substring($d.Length + 1)

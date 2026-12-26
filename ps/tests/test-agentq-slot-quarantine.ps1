@@ -16,10 +16,12 @@
 #   Q9  `recover -Apply` of its backup into another slot lifts it (after a fresh backup);
 #   Q10 an abandoned quarantine (record and tree untouched past slotQuarantineMaxHours) is lifted, backed up first;
 #   Q11 `quarantine -Lift -Reason` lifts it by hand, backs up first, and tells the holder;
-#   Q12 a lease that cannot set a slot up (a broken tree with files in it) quarantines it: the next lease skips it
-#       instead of failing the same way;
+#   Q12 a lease that NAMES a slot no lease can set up (a broken tree with files in it) is refused before any setup and
+#       the slot is quarantined as BROKEN, files kept: no lease ever fails on it, and the next one is refused too;
 #   Q13 a holder agentq judged GONE (stale) whose tree nobody has written for slotFreshWorkMin is NOT quarantined:
-#       it is taken over as before - backed up first (the ref is proven to hold the work), journalled with the ref.
+#       it is taken over as before - backed up first (the ref is proven to hold the work), journalled with the ref;
+#   Q14 an UNNAMED lease skips broken trees it was never told about (files without .git; a standalone clone, which
+#       reads as a clean tree) and gets a working slot; both are quarantined as BROKEN and stay out (status shows it).
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
@@ -43,6 +45,7 @@ function LeaseJson([string]$out) { $j = @($out -split "`n" | Where-Object { $_.T
 function DocJson([string]$out) { $i = $out.IndexOf('{'); if ($i -lt 0) { return $null }; try { $out.Substring($i) | ConvertFrom-Json } catch { $null } }
 function LeaseFile([string]$slot) { Join-Path $env:AGENTQ_HOME "leases\repo\$slot.json" }
 function QFile([string]$slot) { Join-Path $env:AGENTQ_HOME "leases\repo\$slot.quarantine" }
+function Read-QRec([string]$slot) { $f = QFile $slot; if (Test-Path -LiteralPath $f) { try { return (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json) } catch { } }; $null }
 function SlotPath([string]$slot) { Join-Path $env:CODAI_WT_ROOT "repo\$slot" }
 function Backdate([string]$f, [double]$min) { if (-not (Test-Path -LiteralPath $f)) { [IO.File]::WriteAllText($f, '') }; [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow.AddMinutes(-$min)) }
 function Park([string]$slot, [double]$min) { $lf = LeaseFile $slot; foreach ($s in '.hb', '.work', '.chat') { if ($s -eq '.hb' -or (Test-Path -LiteralPath "$lf$s")) { Backdate "$lf$s" $min } } }
@@ -167,18 +170,18 @@ try {
   $o = AQ who
   Check 'Q11c the holder is told the quarantine was lifted, with the backup ref' ($o -match 'quarantine of repo/task-3' -and $o -match 'was lifted' -and $o -match 'refs/backup/wt/repo/task-3/') $o
 
-  # ---- Q12: a slot no lease can set up is quarantined after the FIRST failure, not handed out again
+  # ---- Q12: a slot no lease can set up is refused up front and quarantined as BROKEN, never handed out
   $gf = Join-Path (SlotPath 'task-3') '.git'
   [IO.File]::SetAttributes($gf, [IO.FileAttributes]::Normal)
   [IO.File]::WriteAllText($gf, "gitdir: $tmp\no-such-gitdir`n")
   [IO.File]::WriteAllText((Join-Path (SlotPath 'task-3') 'keep-me.txt'), 'unique-content-12345')
   As 'qf'
   $o = AQ lease -Slot task-3 -Purpose 'broken tree' -Json
-  Check 'Q12a the lease of the broken tree fails' ($code -ne 0 -and (SlotJournal 'lease-failed' 'task-3').Count -eq 1) "exit=$code :: $o"
+  Check 'Q12a a lease that NAMES a broken tree is refused before any setup (exit 3, BROKEN and why) - no lease fails on it' ($code -eq 3 -and $o -match 'BROKEN' -and $o -match 'gitdir that is gone' -and (SlotJournal 'lease-failed' 'task-3').Count -eq 0) "exit=$code :: $o"
   Check 'Q12b ... and the slot is quarantined, the files kept' ((Test-Path -LiteralPath (QFile 'task-3')) -and (Test-Path -LiteralPath (Join-Path (SlotPath 'task-3') 'keep-me.txt'))) ''
   As 'qg'
   $o = AQ lease -Slot task-3 -Purpose 'next one' -NoWait -Json
-  Check 'Q12c the next lease is refused as QUARANTINED instead of failing on it again' ($code -eq 3 -and $o -match 'QUARANTINED' -and (SlotJournal 'lease-failed' 'task-3').Count -eq 1) "exit=$code :: $o"
+  Check 'Q12c the next lease is refused as QUARANTINED, and still no lease failed on it' ($code -eq 3 -and $o -match 'QUARANTINED' -and (SlotJournal 'lease-failed' 'task-3').Count -eq 0) "exit=$code :: $o"
   $o = AQ quarantine -Repo repo -Slot task-3 -Lift -Reason 'try to lift a broken tree'
   Check 'Q12d a broken tree is never lifted blind: the backup must come first (exit 3, kept)' ($code -eq 3 -and $o -match 'NOT lifted' -and (Test-Path -LiteralPath (QFile 'task-3'))) "exit=$code :: $o"
 
@@ -197,6 +200,31 @@ try {
   # (-Preserve, unchanged by B2) does not reset such a tree. What the takeover owes the displaced work is the PROOF.
   $saved13 = if ($ref13) { (@(git -C $repo show "${ref13}:wip-qh.txt" 2>$null) -join "`n") } else { '' }
   Check 'Q13b the next lease takes it over after a proven backup that holds the displaced work, journalled with the ref (the take-over contract)' ($code -eq 0 -and $l13 -and $l13.slot -eq 'task-2' -and $ref13 -match '^refs/backup/wt/repo/task-2/' -and $saved13 -match 'holder wip') "exit=$code ref=$ref13 saved=$saved13 :: $o"
+
+  # ---- Q14: an UNNAMED lease skips broken trees nobody was told about, and gets a slot it can work in
+  # scratch-1: files but no .git. scratch-2: a standalone clone - it reads as a CLEAN tree, so the release engine never
+  # quarantined it and every lease handed it failed ("not a worktree of <main>"). Both untouched for an hour, so the
+  # fresh-work rule (someone still writing there) is not what keeps them out.
+  $s1 = SlotPath 'scratch-1'; $s2 = SlotPath 'scratch-2'
+  New-Item -ItemType Directory -Force $s1 | Out-Null
+  [IO.File]::WriteAllText((Join-Path $s1 'stray.txt'), 'stray-content-14')
+  git init -q -b main $s2
+  [IO.File]::WriteAllText((Join-Path $s2 'clone.txt'), 'clone-content-14'); git -C $s2 add -A; git -C $s2 commit -qm 'a standalone clone'
+  AgeWork 'scratch-1' 60; AgeWork 'scratch-2' 60
+  As 'qb'
+  $o = AQ lease -Role scratch -Purpose 'unnamed scratch' -NoWait -Json
+  $l14 = LeaseJson $o
+  $failed14 = (SlotJournal 'lease-failed' 'scratch-1').Count + (SlotJournal 'lease-failed' 'scratch-2').Count
+  Check 'Q14a an unnamed lease skips both broken trees and gets scratch-3 - no lease fails on them' ($code -eq 0 -and $l14 -and $l14.slot -eq 'scratch-3' -and $failed14 -eq 0) "exit=$code failed=$failed14 :: $o"
+  $qb1 = Read-QRec 'scratch-1'; $qb2 = Read-QRec 'scratch-2'
+  Check 'Q14b ... both are quarantined as BROKEN (journalled slot-broken), their files kept' ("$($qb1.cause)" -match '^BROKEN: .*no \.git' -and "$($qb2.cause)" -match '^BROKEN: .*\.git DIRECTORY' -and (SlotJournal 'slot-broken' 'scratch-1').Count -eq 1 -and (SlotJournal 'slot-broken' 'scratch-2').Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $s1 'stray.txt')) -and (Test-Path -LiteralPath (Join-Path $s2 'clone.txt'))) "q1=$($qb1.cause) q2=$($qb2.cause)"
+  $o = AQ unlease -Repo $l14.path -LeaseId $l14.leaseId
+  As 'qb2'
+  $o = AQ lease -Role scratch -Purpose 'unnamed scratch again' -NoWait -Json
+  $l14b = LeaseJson $o
+  Check 'Q14c the clean standalone clone is not lifted as "clean": the next unnamed lease gets scratch-3 again, both stay quarantined' ($code -eq 0 -and $l14b -and $l14b.slot -eq 'scratch-3' -and (Test-Path -LiteralPath (QFile 'scratch-1')) -and (Test-Path -LiteralPath (QFile 'scratch-2')) -and (SlotJournal 'slot-quarantine-lift' 'scratch-2').Count -eq 0) "exit=$code :: $o"
+  $o = AQ status
+  Check 'Q14d status shows the broken slots as BROKEN' ($o -match 'scratch-1[^\r\n]*BROKEN' -and $o -match 'scratch-2[^\r\n]*BROKEN') $o
 } finally {
   Pop-Location
   foreach ($h in $harness) { if ($savedHarness[$h]) { [Environment]::SetEnvironmentVariable($h, $savedHarness[$h]) } else { Remove-Item "Env:$h" -ErrorAction SilentlyContinue } }

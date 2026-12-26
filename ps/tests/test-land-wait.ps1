@@ -71,8 +71,14 @@ try {
   $cmd = "`$env:AGENTQ_SESSION='s-blk'; Set-Location '$repo'; & pwsh -NoProfile -File '$Aq' land -Branch blocker -Onto dev -Gate 'gate' -Purpose 'land blocker' *> '$bOut'; exit `$LASTEXITCODE"
   $b = Start-Process pwsh -ArgumentList @('-NoProfile', '-Command', $cmd) -PassThru -WindowStyle Hidden
   $procs += $b
-  for ($i = 0; $i -lt 120 -and -not (Select-String -LiteralPath $env:FAKE_GATE_LOG -Pattern 'blocker' -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
-  Check 'blocker holds the land gate' (Select-String -LiteralPath $env:FAKE_GATE_LOG -Pattern 'blocker' -Quiet -ErrorAction SilentlyContinue)
+  # Readiness, not the property under test: the blocker's `agentq land` must reach its (held) gate before the waiter
+  # starts. Measured 2026-12-26: on a box at 87 % CPU with ~180 pwsh processes the blocker needed more than the old
+  # 60 s to get there - this suite took 290 s and this was its only red, while every check on the waiter and on the
+  # blocker's own land passed. So the readiness budget is the suite's own bound for the blocker (240 s, 'blocker still
+  # lands' below), and a blocker that EXITS before its gate fails at once, with its output: a real fault, not load.
+  for ($i = 0; $i -lt 480 -and -not $b.HasExited -and -not (Select-String -LiteralPath $env:FAKE_GATE_LOG -Pattern 'blocker' -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+  $atGate = [bool](Select-String -LiteralPath $env:FAKE_GATE_LOG -Pattern 'blocker' -Quiet -ErrorAction SilentlyContinue)
+  Check 'blocker holds the land gate' $atGate $(if ($b.HasExited) { "the blocker exited ($($b.ExitCode)) before its gate: $(Get-Content $bOut -Raw -ErrorAction SilentlyContinue)" } else { "not at its gate after $([int]($i / 2)) s" })
   $env:AGENTQ_SESSION = 's-w1'
   Push-Location $repo
   $sw = [Diagnostics.Stopwatch]::StartNew()

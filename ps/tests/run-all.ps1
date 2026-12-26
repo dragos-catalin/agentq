@@ -187,6 +187,8 @@ $suites = [ordered]@{
   # own bare origins; paired with the install.ps1 map entry in this same slice ('install wiring' pins it).
   'land stale base' = @('-File', (Join-Path $PSScriptRoot 'test-land-stale-base.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land noop guard'    = @('-File', (Join-Path $PSScriptRoot 'test-land-noop-guard.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25: a land releases its source TASK slot at queue time when nothing can be lost (landReleaseSlot).
+  'land release slot'  = @('-File', (Join-Path $PSScriptRoot 'test-land-release-slot.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'land reclaim'   = @('-File', (Join-Path $PSScriptRoot 'test-land-reclaim.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-28: a NETWORK git verb has no timeout of its own - `git fetch` inside a land sat 10 minutes
   # (2.9 s from another shell) and an earlier one 55 minutes, both holding `land:<repo>` while every
@@ -245,6 +247,9 @@ $suites = [ordered]@{
   # half pins the contract that makes case 5 meaningful either way. Paired with the install.ps1 map entry
   # in this same slice - 'install wiring' pins the two lists together.
   'resident deadline' = @('-File', (Join-Path $PSScriptRoot 'test-resident-deadline.ps1'))
+  # 2026-12-25: hookc's infrastructure errors (and a crashed guard) fail OPEN with a hook-infra-error journal
+  # line, while a deliberate deny (exit 2) still denies. Compiles hookc4.c with gcc; SKIPPED without it.
+  'hookc infra' = @('-File', (Join-Path $PSScriptRoot 'test-hookc-infra.ps1'))
   # 2026-12-20: the two serial-only suites below sit HERE, ahead of `land pregate`, on purpose. They used
   # to follow it (`lease spawns` after `slot budget`, `install` after `hook reachability`), and a barrier
   # drains the pool first - so the gate sat on `land pregate` (338 s) with 3 of 4 slots empty (measured:
@@ -286,6 +291,9 @@ $suites = [ordered]@{
   # 2026-12-25 (P1, ADR 0023): a gate verdict is credited only to the tree its evidence attests (cloud attest +
   # slot integrity), the landExactTree path rule, the HUSKY=0 scrub, and GetNewClosure gates under `& agentq.ps1`.
   'land gate attest' = @('-File', (Join-Path $PSScriptRoot 'test-land-gate-attest.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25 (F2-agentq, ADR 0024): a pre-commit step deferred to the land gate (os error 448) is journalled with
+  # the sha it rode in (commit-hook-deferred); a refused attempt's deferral is never attributed to a later commit.
+  'commit hook deferred' = @('-File', (Join-Path $PSScriptRoot 'test-commit-hook-deferred.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-23: the waiter reaps a wedged land holder whose gate is green (land-autoreap) and puts its own
   # ticket back at the HEAD of the queue when its window expires instead of leaving (land-requeue).
   'land reap'      = @('-File', (Join-Path $PSScriptRoot 'test-land-reap.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
@@ -388,6 +396,12 @@ $suites = [ordered]@{
   'resume hook'     = @('-File', (Join-Path $PSScriptRoot 'test-user-prompt-resume.ps1'))
   'commit fast'     = @('-File', (Join-Path $PSScriptRoot 'test-agentq-commit-fast.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   'fair share'      = @('-File', (Join-Path $PSScriptRoot 'test-agentq-fairshare.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25: a land holder's in-lock gate is admitted before every pre-gate on verify:<repo> - starvation promotion
+  # and fair share both used to put it behind them (coordinator ba444d3f; land:codai held 54 min on its own gate).
+  'verify in-lock first' = @('-File', (Join-Path $PSScriptRoot 'test-verify-inlock-first.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
+  # 2026-12-25 (ADR 0021, option (a)): cloud land gates get their own verify:<repo> pool, sized by the live devcloud
+  # fleet (-ListLive + 1); local gates keep the sticky capacity. Before: every codai land gate shared capacity 1.
+  'verify cloud pool' = @('-File', (Join-Path $PSScriptRoot 'test-verify-cloud-pool.ps1'), '-Aq', (Join-Path $bin 'agentq.ps1'))
   # 2026-11-26 (D5, ADR 0014): the slot-side twin of the queue's fair share - REUSE BEFORE RENTING a clean
   # same-role slot of this session, plus a per-session cap while another live session holds a slot. The
   # symptom it fixes: ONE VS Code window is ONE session, so every terminal and subagent shared one id and

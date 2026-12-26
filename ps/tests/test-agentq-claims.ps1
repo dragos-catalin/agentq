@@ -1,6 +1,7 @@
 # ADR 0005 (W4-2): advisory path claims. lease -Claims stores them; an overlapping live lease is printed and
 # journaled (claim-overlap), a sibling prefix is not; `claim` replaces; among waiting land tickets an
-# overlapping YOUNGER lease ranks after the older one even with a higher priority. Isolated in %TEMP%.
+# overlapping YOUNGER lease ranks after the older one even with a higher priority. A land takes its source slot
+# from the caller's OWN lease, never from a foreign slot its cwd happens to be in (case 6). Isolated in %TEMP%.
 param([string]$Aq = (Join-Path $PSScriptRoot '..\bin\agentq.ps1'))
 $ErrorActionPreference = 'Stop'
 $Aq = (Resolve-Path $Aq).Path
@@ -91,6 +92,24 @@ try {
   Check '5 older overlapping lease ranks first despite lower priority' ($o1 -match 'rank 1 by priority' -and $o1 -notmatch 'rank 2 by priority' -and $o2 -match 'rank 2 by priority') "b1: $o1`nb2: $o2"
   $t1 = Get-ChildItem $q -Filter '*.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'land b1' }
   Check '5 land ticket carries the lease claims' ((@($t1.claims) -join ',') -eq 'apps/hub/**,packages/ui/**' -and $t1.leaseCreated) ($t1 | ConvertTo-Json -Compress)
+
+  # 6. (2026-12-25) the SOURCE slot is the caller's own lease, not the slot its cwd is in: d2fe24a2 started a land
+  #    from codai/task-10 after 9c2f8fb3 had taken that slot, and the land took 9c2f8fb3's claims and lease time.
+  #    S3 lands from S1's slot: its ticket must carry S3's claims, and `land-src-foreign` must name S1. A holder of
+  #    its own keeps the ticket waiting (case 5's lands drain first), so the ticket is read while it is queued.
+  git -C $repo checkout -q -B b3 origin/dev; Set-Content (Join-Path $repo 'b3.txt') 'b3'; git -C $repo add 'b3.txt'; git -C $repo commit -qm b3; git -C $repo push -q origin b3 2>$null
+  git -C $repo checkout -q dev
+  $h6 = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "`$env:AGENTQ_SESSION='H6'; Set-Location '$repo'; & pwsh -NoProfile -File '$Aq' run -Resource '$res' -Purpose holder6 -Priority 50 -TimeoutMin 6 '--' pwsh -NoProfile -Command 'Start-Sleep 240'" -PassThru -WindowStyle Hidden
+  $owners += $h6
+  $held6 = $false; for ($i = 0; $i -lt 240 -and -not $held6; $i++) { Start-Sleep -Milliseconds 500; $held6 = [bool]((AQ status) -match "(?m)$([regex]::Escape($res)).*HOLD.*holder6") }
+  Check '6 fixture: a holder of its own holds the land lock' $held6
+  $p3 = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "`$env:AGENTQ_SESSION='S3'; Set-Location '$($l1.path)'; & pwsh -NoProfile -File '$Aq' land -Branch b3 -Onto dev -Purpose 'land b3' -TimeoutMin 4 *> '$tmp\b3.out'" -PassThru -WindowStyle Hidden
+  $owners += $p3
+  $t3 = $null
+  for ($i = 0; $i -lt 180 -and -not $t3; $i++) { Start-Sleep -Milliseconds 500; $t3 = Get-ChildItem $q -Filter '*.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json } | Where-Object { $_.purpose -eq 'land b3' -and $_.PSObject.Properties['claims'] } | Select-Object -First 1 }
+  Check '6 a land run from another session''s slot carries the CALLER''s claims, not the slot holder''s' ($t3 -and (@($t3.claims) -join ',') -eq 'packages/ui/src/button.tsx') ($t3 | ConvertTo-Json -Compress)
+  $sf = @(Events 'land-src-foreign' | Where-Object { "$($_.holder)" -eq 'S1' })
+  Check '6 ...and journals land-src-foreign naming the slot holder' ($sf.Count -ge 1) (($sf | ConvertTo-Json -Compress))
 } finally {
   Pop-Location
   foreach ($p in $owners) { try { $p.Kill($true) } catch {} }

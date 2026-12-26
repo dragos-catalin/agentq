@@ -253,6 +253,24 @@ function Write-DaemonJournal([hashtable]$e) {
   try { [void]$m.WaitOne(5000); [IO.File]::AppendAllText($jf, $line + "`n", [Text.UTF8Encoding]::new($false)) }
   finally { try { $m.ReleaseMutex() } catch { }; $m.Dispose() }
 }
+# Every agentq call this script makes (the stale-work ask, the move note, the drift-report note) goes through here,
+# so it journals into the SAME coord root as autosync itself. GIT_AUTOSYNC_COORD isolates autosync's own record and
+# journal, but the spawned agentq reads only AGENTQ_HOME: the `git-autosync` suite's 13b ask reached the LIVE journal
+# on every run (10 asks to fixture repos repo:o<hex>-a in 20,000 journal lines, 2026-12-24/25). The child gets
+# AGENTQ_HOME only when GIT_AUTOSYNC_COORD chose the root; otherwise it inherits the environment unchanged, because
+# an explicit AGENTQ_HOME also renames agentq's journal mutex. Returns the exit code, or $null with no agentq.
+function Invoke-AutosyncAgentq([string[]]$Argv) {
+  $aq = Join-Path $HOME '.copilot\bin\agentq.ps1'
+  if (-not (Test-Path -LiteralPath $aq)) { return $null }
+  $prevHome = $env:AGENTQ_HOME
+  try {
+    if ($env:GIT_AUTOSYNC_COORD) { $env:AGENTQ_HOME = $CoordRoot }
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $aq @Argv *> $null
+    $LASTEXITCODE
+  } finally {
+    if ($prevHome) { $env:AGENTQ_HOME = $prevHome } else { Remove-Item Env:AGENTQ_HOME -ErrorAction SilentlyContinue }
+  }
+}
 # Journal the verdict ONCE per CHANGE (a -Doctor runs every minute; a line per run would drown the
 # journal). The last recorded verdict lives in the existing state file, under `lastDoctorVerdict`.
 function Record-DoctorVerdict([string]$verdict, [int]$ok, [int]$warn, [int]$fail) {
@@ -412,12 +430,8 @@ function Invoke-AutosyncDoctor {
         if (-not $stn.ContainsKey('staleNotified')) { $stn['staleNotified'] = @{} }
         $lastN = $stn['staleNotified'][$leafN]
         if (-not $lastN -or ([DateTime]::UtcNow - [DateTime]$lastN).TotalHours -ge 24) {
-          $aq = Join-Path $HOME '.copilot\bin\agentq.ps1'
-          if (Test-Path $aq) {
-            $msgN = "[autosync] $($sd.n) uncommitted path(s) idle > $($sd.hours)h in this repo (oldest $($sd.oldestH)h, e.g. $($sd.sample)). autosync will never commit another agent's edit, so resolve it yourself: agentq commit -Paths <paths>, or the every-4h task codai-archive-drafts archives it to refs/heads/drafts/<repo>/<ts> losslessly."
-            & pwsh -NoProfile -File $aq ask -To "repo:$leafN" -Message $msgN *> $null
-            if ($LASTEXITCODE -eq 0) { $stn['staleNotified'][$leafN] = Iso ([DateTime]::UtcNow); Set-State $stn }
-          }
+          $msgN = "[autosync] $($sd.n) uncommitted path(s) idle > $($sd.hours)h in this repo (oldest $($sd.oldestH)h, e.g. $($sd.sample)). autosync will never commit another agent's edit, so resolve it yourself: agentq commit -Paths <paths>, or the every-4h task codai-archive-drafts archives it to refs/heads/drafts/<repo>/<ts> losslessly."
+          if ((Invoke-AutosyncAgentq @('ask', '-To', "repo:$leafN", '-Message', $msgN)) -eq 0) { $stn['staleNotified'][$leafN] = Iso ([DateTime]::UtcNow); Set-State $stn }
         }
       } catch { }
     }
@@ -1091,12 +1105,9 @@ function Sync-Repo([string]$r) {
     Write-Log (Split-Path $r -Leaf) "WARNING: $($gone.Count) path(s) present in $($target.Substring(0,8)) are MISSING from the worktree after the fast-forward: $(($gone | Select-Object -First 10) -join ', ')"
   }
   foreach ($x in @($resolved | Where-Object { $_.kind -eq 'merged' })) { [IO.File]::WriteAllBytes((Join-Path $r $x.p), $x.bytes) }
-  if ($resolved.Count) {
-    $aq = Join-Path $HOME '.copilot\bin\agentq.ps1'
-    if ((Test-Path $aq) -and -not $env:GIT_AUTOSYNC_NO_NOTE) {
-      $note = "git-autosync: $name moved to $up; dirty state backed up as $($snap.where):$($snap.ref)" + $(if ($parkDir) { "; $(@($resolved | Where-Object kind -eq 'park').Count) colliding file(s) parked in $parkDir (MANIFEST.tsv) - re-apply by hand if still wanted" } else { '' })
-      Push-Location $r; try { & pwsh -NoProfile -ExecutionPolicy Bypass -File $aq note -Message $note *> $null } finally { Pop-Location }
-    }
+  if ($resolved.Count -and -not $env:GIT_AUTOSYNC_NO_NOTE) {
+    $note = "git-autosync: $name moved to $up; dirty state backed up as $($snap.where):$($snap.ref)" + $(if ($parkDir) { "; $(@($resolved | Where-Object kind -eq 'park').Count) colliding file(s) parked in $parkDir (MANIFEST.tsv) - re-apply by hand if still wanted" } else { '' })
+    Push-Location $r; try { $null = Invoke-AutosyncAgentq @('note', '-Message', $note) } finally { Pop-Location }
   }
   return @{ code = 0; msg = "moved $($head.Substring(0,8)) -> $($target.Substring(0,8)): $what" }
 }
@@ -1131,8 +1142,7 @@ if ($Report) {
   }
   $msg = if ($rows.Count) { "git-autosync drift report: $($rows.Count) repo(s) behind upstream or unverified - " + ($rows -join ' | ') } else { 'git-autosync drift report: every repo is at its upstream' }
   $msg
-  $aq = Join-Path $HOME '.copilot\bin\agentq.ps1'
-  if ($rows.Count -and (Test-Path $aq)) { & pwsh -NoProfile -ExecutionPolicy Bypass -File $aq note -Message $msg *> $null }
+  if ($rows.Count) { $null = Invoke-AutosyncAgentq @('note', '-Message', $msg) }
   exit $(if ($rows.Count) { 3 } else { 0 })
 }
 if ($VerifyBackups) {

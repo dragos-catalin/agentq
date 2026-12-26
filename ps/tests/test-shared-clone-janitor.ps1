@@ -155,6 +155,24 @@ Ok ((PublishRefs $a2.o).Count -eq 1) 'A2 the salvage topic was still published (
 Ok ((JEvents 'scj-a2') -contains 'backup' -and (JEvents 'scj-a2') -contains 'published') "A2 journaled the salvage (got $((JEvents 'scj-a2') -join ','))"
 Ok ((JEvents 'scj-a2') -contains 'salvaged-kept') 'A2 journaled salvaged-kept, not cleaned'
 
+# ---- A3 (2026-12-25, the re-salvage loop): A2's dirty set, unchanged, is NOT salvaged again. The owner rule keeps the
+#      bytes in the tree, so every later tick found them and salvaged them anew - 63 salvages for 13 distinct contents
+#      on 2026-12-24, each a backup, a publish topic, a salvage ref and a SALVAGE.json. MUTATION: drop the dedupe and
+#      A3b/A3c fail (a second topic, ref, backup and manifest per pass).
+$r3 = RunJ @('-Repo', $a2.a, '-Apply', '-LiveWriterSec', '0')
+Ok ($r3.code -eq 0) 'A3 exit 0 when these bytes were already salvaged'
+OkText $r3.text 'already salvaged' 'A3 the pass says so'
+Ok ((PublishRefs $a2.o).Count -eq 1 -and (SalvageRefs $a2.o).Count -eq 1) "A3b no second publish topic or salvage ref (got $((PublishRefs $a2.o).Count) / $((SalvageRefs $a2.o).Count))"
+Ok ((Backups 'scj-a2').Count -eq 1 -and (ParkManifests 'scj-a2').Count -eq 1) "A3c no second backup or SALVAGE.json (got $((Backups 'scj-a2').Count) / $((ParkManifests 'scj-a2').Count))"
+$r4 = RunJ @('-Repo', $a2.a, '-Apply', '-LiveWriterSec', '0')
+$dd = @(JEvents 'scj-a2' | Where-Object { $_ -eq 'salvage-dedup' })
+Ok ($r4.code -eq 0 -and $dd.Count -eq 1) "A3d two repeats journal salvage-dedup ONCE (got $($dd.Count))"
+Ok ((Get-Content -LiteralPath (Join-Path $a2.a 'base.txt') -Raw) -eq "must-survive`n") 'A3e the bytes are still untouched in the tree'
+W (Join-Path $a2.a 'base.txt') "must-survive v2`n"
+Age (Join-Path $a2.a 'base.txt')
+$r5 = RunJ @('-Repo', $a2.a, '-Apply', '-LiveWriterSec', '0')
+Ok ($r5.code -eq 0 -and (PublishRefs $a2.o).Count -eq 2 -and (SalvageRefs $a2.o).Count -eq 2) "A3f new bytes are new work: salvaged again (topics $((PublishRefs $a2.o).Count), refs $((SalvageRefs $a2.o).Count))"
+
 # ---- B: a path written seconds ago belongs to a live writer -> skip, touch nothing
 $b = New-Repo 'scj-b'
 Write-Cfg @{ 'scj-b' = 'refuse' } @($b.a)
@@ -351,5 +369,7 @@ Ok ((JEvents 'scj-l') -contains 'janitor-prune') 'L journaled janitor-prune'
 # the backup (the proof) is NOT deleted by the prune
 Ok (Test-Path (Join-Path (Join-Path $env:SHARED_CLONE_JANITOR_BACKUP 'scj-l') '20260101-000000\manifest.json')) 'L the backup that proved durability is kept'
 
-Remove-Item -Recurse -Force $root
+# The verdict is $fail. A handle still open on the fixture at cleanup is the box, not the code (2026-12-26: exit 1
+# with 103/103 PASS under load, the scj-* root left with 96 files), so the removal must not throw under 'Stop'.
+Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL OK'; exit 0 }

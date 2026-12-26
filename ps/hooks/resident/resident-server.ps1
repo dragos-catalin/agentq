@@ -235,10 +235,13 @@ while ($true) {
         $t.Stop(); $runMs = $t.Elapsed.TotalMilliseconds
         if ($psHost.Streams.Error.Count) { $result += @($psHost.Streams.Error | ForEach-Object { "$_" }); $psHost.Streams.Error.Clear() }
         if ($hcHost.ExitCode -ne $null) { $exit = [int]$hcHost.ExitCode; $note = 'SetShouldExit' }
-        elseif ($psHost.InvocationStateInfo.State -eq 'Failed') { $exit = 2; $note = 'failed state -> 2' }
+        # 2026-12-25: a crashed script is exit 1 - a crash, never a decision. It was 2, the DENY code: VS Code ran
+        # the tool anyway (there exit 2 is non-blocking), but the Copilot app runtime would deny every call after
+        # one broken install. hookc turns any exit but 0/2 into a journalled fail-open (hook-infra-error).
+        elseif ($psHost.InvocationStateInfo.State -eq 'Failed') { $exit = 1; $note = 'failed state -> 1' }
         elseif ($psHost.InvocationStateInfo.State -ne 'Completed') { $note = "state $($psHost.InvocationStateInfo.State)" }
     } catch {
-        $exit = 2; $note = "catch $($_.Exception.GetType().Name)"
+        $exit = 1; $note = "catch $($_.Exception.GetType().Name)"
         $result += "server: $($_.Exception.Message)"
         $psHost.Dispose(); $psHost = $null
     } finally {

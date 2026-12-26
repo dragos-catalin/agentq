@@ -6,6 +6,67 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
 
 ### Fixed
 
+- **An install never changes an existing live config key silently: it refuses unless the key is accepted (2026-12-25,
+  coordinator ba444d3f, ADR 0025).** `ps/install.ps1` merges the checkout's `agentq-config.json` into the live one, and
+  three merge rules CHANGE keys the live copy already has: an array grows, `landGate` is checkout-owned, and a shape
+  change propagates. The live copy is where deliberate mitigations live. At the P1 install `landHookToolchainPaths.codai`
+  was emptied to `[]` by hand, and the next install's union would have put `apps/**`, `packages/**` straight back,
+  printing only one `added ... +=` line.
+  - Before anything is copied or gated, the installer now diffs the merged config against the live one. Every existing
+    key the merge would drop or change is named by its dotted path. Unless each is named in
+    `-AcceptConfigChange <path>[,<path>]` (exact paths; a parent does not cover its children), the install is REFUSED:
+    exit 4, nothing written, nothing gated.
+  - Accepted changes print `config: ACCEPTED <path>: live -> merged`, and the manifest records them
+    (`configAccepted`). `-Check` prints a `CONFIG:` line per change, ahead of `DRIFT:`.
+  - Nothing is loosened: new keys are still added freely, local values are still kept, and the merge writes exactly
+    what it wrote before. `agentq-install-sync.ps1 -Apply` inherits the refusal, which shows in its log.
+  - Install suite 3g: red 9 -> 64/64. The existing merge cases 3c-3f now pass their accept explicitly; their
+    assertions are unchanged.
+  - The batch-3 install is the first through it: `-Check` lists exactly `gateSuites.agentq` (the batch's 3 new
+    suites) and `landHookToolchainPaths.codai` (`[]` -> `apps/**`, `packages/**`, decision (g) = RESTORE).
+
+- **`agentq doctor` says "not judged here" instead of "broken" for a package it cannot read (2026-12-25, ADR 0024
+  section 4).** `empty-package-store` used `File.Exists`, which swallows every error. So:
+  - a package behind a pnpm link that a restricted process may not traverse (os error 448) read "missing";
+  - a store the process could not even list was skipped silently as "no store".
+  - Each miss is now read once more. A 448 makes the entry NOT JUDGED, and so does an unlistable store: one `warn`
+    row with the count and the slots, plus a summary suffix, never counted as broken.
+  - Real misses (file not found) still FAIL.
+  - Live, same day: 32 findings real, 1 entry and 1 store (gta-nexus/task-2) not readable. This corrects the earlier
+    reading that the post-install FAILs were 448 false positives; only one was.
+  - Doctor case 3b uses a real junction.
+
+- **git-publish and git-wip-snapshot run their secret scan with an rg that RUNS here (2026-12-25, ADR 0024 section
+  3).** Both called bare `rg`, which on the fleet's host is the WinGet `Links\rg.exe` symlink. A restricted process
+  cannot execute it (os error 448), and PowerShell reports the failed start as "StandardOutputEncoding is only
+  supported when standard output is redirected". Both tools died in every restricted process; suite `devbox tools`
+  was 24/31 in the P1 full run.
+  - New `ps/bin/runnable-tool.ps1` `Resolve-RunnableTool` judges each candidate by RUNNING it: every match on PATH,
+    then the WinGet package exe, which is the file the link points to.
+  - When none runs it throws. A secret scan must never read "could not run" as "nothing found".
+  - `devbox tools`: 34/34 in a restricted process with the blocked link first on PATH (31 + 3 resolver checks).
+
+- **The land slot's deps follow main's lockfile, and an install that cannot run here defers to a gate that installs
+  (2026-12-25, F3, coordinator ba444d3f, ADR 0024 section 2).** `agentq land` installed the merged lockfile in the
+  land slot only when the TOPIC changed a lockfile. EB3's codai land exited 10 in 1 s because pnpm cannot start in a
+  restricted process (os error 448). The one-off AGENTQ_NO_LAND_INSTALL=1 that let it through then left the land
+  slot's node_modules behind main (apps/hub -> @codai/providers), with nothing to notice.
+  - Every successful install writes a stamp, `git rev-parse --git-path agentq-deps.json` in the land slot:
+    `{lockfiles: {path: blob}, at, session, cmd}`. A stamp that names other blobs than HEAD's lockfiles installs
+    even when the topic changed no lockfile.
+  - A repo with no stamp yet keeps the old trigger, unless it declares landInstallInGate. So the change adds no
+    install that a restricted process could fail on.
+  - AGENTQ_NO_LAND_INSTALL=1 is journalled now (`land-install-skipped`) and leaves the stamp stale.
+  - New config `landInstallInGate` (codai: true): the repo's gate installs the exact lockfile itself.
+    - An install there that fails with the 448 signature is skipped and journalled (`land-install-envblocked`). The
+      stamp is not advanced.
+    - The gate's PASS then counts only from a cloud run that attested the exact tree. A local gate run on stale deps
+      exits 10 (`land-deps-stale-local-gate`) before the red/infra read, so nothing is quarantined. A green-ledger
+      entry not verified by an attest no longer skips the gate.
+  - Undeclared repos, and failures without the 448 signature, exit 10 as before.
+  - No scheduled resync task (coordinator, F3.3): the first unrestricted land resyncs.
+  - Suite `land install` cases 4-10. 10 checks fail on the engine before this change.
+
 - **A gate verdict is credited only to the tree its evidence attests (2026-12-25, P1, coordinator ba444d3f,
   ADR 0023).** The codai pre-gate of `retention-budget-sweeps` credited tree 23f233c2 while its cloud run attested
   main's 31dec912. The lander had checked out a new branch at origin/main in its own slot 7 s after the pre-gate
@@ -37,6 +98,210 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
     recognized" the moment it was admitted (577ce447, 16:29Z) and the wedge-reap hook failed silently. Each
     closure now captures its function (`${function:...}`).
   - New suite `land gate attest` (G1-G11, H1, Q1, S1-S2). 29 of its 42 checks fail on the installed engine 30eded03 (the 13 that pass are fixtures and controls); green 42/42.
+
+- **A hook's infrastructure error no longer reads as a deny (2026-12-25, coordinator ba444d3f, ADR 0020
+  addendum).** The Copilot app runtime denies a tool call when a preToolUse hook ERRORS (copilot 1.0.57+), and
+  exit 2 is its deny code. hookc returned 3 on its own infrastructure errors, a crashed classic guard came back
+  as 1, and the resident answered a crashed script with 2. Registered for app sessions (owner item A18), one
+  broken install would have stopped every app session at once.
+  - hookc now passes only the guard's own answers, 0 and 2. Anything else becomes exit 0, a stderr warning and
+    one `hook-infra-error` journal line. A reply without a decision never reaches stdout.
+  - The resident reports a crashed script as exit 1, never the deny code.
+  - VS Code is unchanged: those exits were already non-blocking there.
+  - New suite `hookc infra` (gcc-built client, classic and resident paths). 12 of its 16 checks fail on the
+    previous client; the deny and allow cases pass before and after.
+
+- **In a slot, destructive git belongs to the slot's current lease holder, and every git rule accepts git's global
+  options (2026-12-25, coordinator ba444d3f, ADR 0020).** fda77477 reset WS4's freshly re-leased codai/task-2 with
+  `git -C <slot> reset --hard origin/main`. No guard rule matched that form: each was written `git\s+<sub>`.
+  - D1: one shared prefix, `$script:GitPreG`, for every git rule. It takes `-C`, `-c`, `--git-dir`, `--work-tree`
+    (quoted or not), `--no-pager` and the other global options, and a quoted `git.exe` path. `git -C <clone> reset
+    --hard` is now HARD-blocked like `git reset --hard`.
+  - D2 (HARD) covers reset, clean -f, checkout, switch, restore, stash (push/pop/apply/drop/clear/branch), branch
+    -f/-d/-D/-m/-M/-c/-C and update-ref. Aimed at a task, scratch or pinned slot, these are refused unless the payload's
+    session id holds the slot's CURRENT lease.
+    - The holder is: `lease.session`; or, for a window-keyed lease only, the renting `lease.chat`, or a VS Code chat
+      bound to that lease before this call.
+    - A stable-id lease's adopted chat never counts (P1).
+    - No lease, a quarantined slot, an unreadable lease, no session id, or a path the guard cannot resolve near a slot
+      is refused, with the remedy.
+    - Each refusal is journalled `slot-git-refused`.
+    - Option B: the holder may reset or clean its own slot when the slot is written out (`-C`/`cd`). Each such reset
+      or clean is journalled `slot-git-holder`. A VS Code bare cwd never vouches. The stash traps stay for everyone.
+    - The owner command-ticket overrides, as for any HARD block.
+  - D4: the machine-wide chat hint (`chats\.last.json`) is written for VS Code payloads only. An app or CLI session id
+    must never become a VS Code lease's renting chat.
+  - App sessions do not run this guard (their runtime reads `<COPILOT_HOME>\hooks`, not `~\.copilot\hooks`). Covering
+    them is the owner's item A18.
+  - Suites `guard forms` (8 hard forms, 5 soft holes) and `guard` (D2 fixture, the incident replay, journal, hint,
+    ticket, two mutants). On the previous guard: 7 hard forms and 5 soft forms get through, and 30 `guard` checks
+    fail.
+
+- **A slot tree no lease can set up is skipped and reported as BROKEN before any lease fails on it (2026-12-25,
+  coordinator ba444d3f, cb77b29d's report; ADR 0017 addendum).** B2 quarantined such a slot only after the first lease
+  handed it had failed, and a slot directory holding its own clone was never quarantined at all: it reads as a clean
+  tree, so every lease handed it failed ("not a worktree of <main>").
+  - `Get-SlotBrokenReason`, from the file system alone, names a tree with entries but no `.git`, a `.git` DIRECTORY,
+    or a `.git` file naming no gitdir, a gone one or one without HEAD. An empty directory is still set up (Q7).
+  - The allocator quarantines such a task/pinned/scratch slot for its last holder with the cause `BROKEN: <why>` (files
+    kept, journal `slot-broken`). An unnamed lease skips it; a lease that names it is refused at once (exit 3, with
+    the reason); its holder gets it back as it is only by naming it.
+  - A BROKEN quarantine is not lifted automatically while the tree is still broken (a clean standalone clone used to
+    be lifted as "clean"). `status` caps the quarantine cause at 110 characters so the column, and the label, always
+    fit.
+  - Suite `slot quarantine`: Q12 now pins the refusal before setup (exit 3, no `lease-failed`); Q14 (new) pins the
+    unnamed skip of both kinds, the clone staying quarantined and status showing BROKEN. On the previous engine 6
+    checks fail; a mutant without the lift guard fails Q14c.
+
+- **A `wait-job -JobIds` fan-out keeps its bound and sees a dead runner (2026-12-25).** Release full run #1
+  (9ab1f54b): the `jobs` case "fan-out -All waits for EVERY member" waited 600.6 s under `-MaxSec 40`.
+  - The fan-out took its bound from `-MaxMin` only. It now takes the same bound as a single wait: `-MaxSec` when
+    given, else `-MaxMin`, with the 30 min cap.
+  - It read nothing but each member's registry state, so a member whose runner had died stayed `running` until the
+    bound. A member whose runner pid is gone is now terminal, judged like the single-job path: its final registry
+    state after a 300 ms grace, else the `EXIT=` line in its log, else `dead` (not clean, the fan-out fails). A pid
+    not recorded yet (0) is no evidence either way. The wait also wakes the moment a member's runner exits.
+  - Suite `jobs`: three fan-out cases on planted registry rows, each wait under a hard cap. `-MaxSec 2` on a member
+    that never ends times out at 2 s; `-All` with a member whose runner is gone without an EXIT line fails (`dead`);
+    a runner gone after `EXIT=0` counts as done. The released tool fails all three (killed at the cap). The existing
+    `-All` case's `-MaxSec 40`, never applied before, becomes an explicit 120 s hang guard (two pwsh starts per
+    member, 10-40 s each on a loaded box). Its checks are unchanged.
+
+- **`agentq run` no longer dies after its command's work when its heartbeat is torn down (pwsh 7.6 #28299,
+  2026-12-25).** The run heartbeat - every gate and build holds one - slept in a loop with an inner `Get-Process`
+  sweep (the idle-yield watchdog), and its teardown was a raw `Stop-Job`. Stop-Job stops a ThreadJob on a new thread,
+  and when that stop meets a pipeline being disposed pwsh dies with an unhandled ObjectDisposedException
+  (0xE0434352) after the command has finished. That is the same crash the land heartbeat fixed in the release
+  (30eded03f36e); this applies the same fix to the most-used verb.
+  - The beat waits on a stop event instead of sleeping, skips the watchdog sweep once the event is set, and
+    `Stop-HeartbeatJob` lets it end by itself. It falls back to Stop-Job only if the beat has not ended within 10 s.
+    The beat interval (20 s) and the watchdog are unchanged.
+  - Suite `land holder reap` T2: the engine's own run beat, found by its parameters, must beat, end on its stop event
+    and be left COMPLETED, and no raw `Stop-Job $hb` may remain. On the previous engine 2 checks fail (raw Stop-Job;
+    the beat ends Stopped after the 10 s fallback). `agentq v1` (case 9) and `agentq v3` (idle-yield watchdog) are
+    green.
+
+- **An explicit `-Where cloud` never runs the work on this machine; a strict refusal says why (2026-12-25,
+  coordinator ba444d3f, ADR 0022).** With the workspace marked down, b0b362b5's explicit `-Where cloud` ran LOCALLY
+  (11:34-11:36Z) and the cloud script's own `git commit -qm pre` landed in its slot; during the GCP billing outage
+  the 15-min down marker also bounced callers between a failed cloud attempt and a local run.
+  - `-Where cloud` (or `AGENTQ_WHERE=cloud` without `-Where`) never falls back, whatever cloudStrict says: a down
+    workspace fails at once with exit 4 (no tool call, no local run); a run the pool did not execute exits with its
+    4/64/65. The default placement and `-Where auto` keep the breaker's local fallback unless cloudStrict is on.
+  - Config `cloudStrictReason` is printed with every refusal; journal `cloud-failclosed` (`explicit`, `strict`, `exit`).
+  - Suite `agentq cloud` 9c/9d/9e and 12 (red on the previous engine, 8 checks).
+
+- **A cloud run's exit 0 counts only when its log proves it (F1 + F2, 2026-12-25, coordinator ba444d3f).** Run
+  20261225-101415-437f97 (EB1, ws-codai-b2) published result.json exit 0 while the log the bucket kept stopped
+  INSIDE the build-perf step; 25 of 1711 exit-0 runs in 7 days were cut the same way, and one such pass let a
+  land through (codai 73bd9b5df020, 2026-12-25 02:18Z).
+  - F2, the cause (cloud/runner-agent.mjs): every flush fired its own log PUT without waiting for the previous
+    one, so an older, slower upload could land last, and a failed final PUT was swallowed while result.json was
+    published anyway. Uploads now run on one chain (at most one waiting behind the one in flight, each taking the
+    log as it is when it starts); the final one - the `[devcloud] exit <n>` trailer - goes after them and is
+    retried 4 times; if it never lands, result.json says `logComplete: false`. spec/job.md documents both.
+  - F1, the guard (ps/bin/agentq-cloud.ps1): a result.json exit 0 whose log does not END with the runner's
+    `[devcloud] exit 0` is re-read 3 x 2 s for a late upload, then the run exits 66 (evidence incomplete, re-run;
+    journal `cloud-evidence-incomplete`, the reason on the `cloud-fail` row) - never 0. `Get-GateFailureKind`
+    reads 66 as infra, so a lost upload never quarantines a green topic.
+  - Tests: suite `cloud evidence` (g): the exact 437f97 tail, the trailer rules, the bounded re-read (a late upload
+    that lands, one that never does, a failing read), and the wiring; suite `land failure kind`: 66 is infra.
+    test/runner-agent-fs.test.ts "runner-agent log evidence (F2)": a slower, older upload never lands last; a
+    failed final upload is retried; one that never lands is `logComplete: false`. On the previous code all of
+    them fail; the runner cases were proven red/green on node:test in this process, which cannot load vitest
+    (pnpm links, os error 448).
+
+- **A restricted land is no longer refused when the repo's hook accepts an exact-tree verdict (B5', 2026-12-25,
+  coordinator ba444d3f, ADR 0017 addendum).** B5, live since the 11:03Z install, refused five codai lands in three
+  minutes: every agent process here is restricted (os error 448), and codai's hook now accepts such a push on a
+  cloud gate:land PASS recorded for the EXACT pushed tree (codai 67b9d97d).
+  - Config `landPushVerdictCheck` { repo: command with `{tree}` } names the repo's check (codai: `node
+    scripts/ci/cloud-gate-verdict.mjs verify --tree {tree}`), run in the land slot, failing closed.
+  - With a check: no up-front refusal (`land-push-env-deferred`); a green tree with no verdict is gated again, not
+    skipped (`land-gate-green-no-verdict`); the push goes only on a verdict for the exact tree
+    (`land-push-env-verdict`), else exit 12 with nothing pushed and nobody blamed (`land-push-env-refused`,
+    `phase: push`). Without a check, B5 is unchanged.
+  - Suite `land batch faults` E5-E7; on the previous engine they fail 7 checks, and with the green-skip guard
+    removed E7 fails.
+
+- **The `git-autosync` suite no longer writes into the live journal (2026-12-25).**
+  - git-autosync's agentq calls (the -Doctor stale-work `ask`, the move `note`, the -Report `note`) spawned the
+    installed agentq, which reads only AGENTQ_HOME. The suite isolates autosync's own coord root through
+    GIT_AUTOSYNC_COORD, so case 13b's ask reached the real `~/.codai/coord` journal under the caller's session on
+    every run: 10 asks to fixture repos `repo:o<hex>-a` in 20,000 journal lines, 2026-12-24/25.
+  - All three calls now go through one helper. It gives the child AGENTQ_HOME = autosync's coord root only when
+    GIT_AUTOSYNC_COORD chose that root; otherwise the environment is inherited unchanged, because an explicit
+    AGENTQ_HOME also renames agentq's journal mutex. Production behaviour is unchanged.
+  - Suite `git-autosync` 13c: the ask lands in the suite's own coord journal and never in the live one.
+
+- **Admission by load requires a real shortage, not only slow process starts (2026-12-25, ADR 0009 addendum,
+  coordinator ba444d3f).**
+  - At 23:45Z the start probe said SATURATED (median ~985 ms) on a 32-core box with its busiest process at 3.9 % CPU
+    and 96.6 GB of RAM free. ~1,100 live processes make every start slow, and the hold blocked slots and gates for
+    nothing. The interim fix was `probeMs` 1500.
+  - Each sample now also records CPU busy since the previous sample (GetSystemTimes deltas), available RAM and
+    available commit (GlobalMemoryStatusEx), through Reflection.Emit stubs.
+  - Saturated means slow starts AND, in the same window, CPU >= `admission.cpuBusyPct` (85), RAM <
+    `admission.minFreeRamGB` (8) or commit < `admission.minFreeCommitGB` (8).
+  - Samples without pressure fields keep the latency-only verdict (fail closed). `admission.requirePressure=false`
+    restores the old rule.
+  - `status` and `probe` print the pressure and which shortage held admission.
+  - Suite `admission` case 9.
+
+- **The shared-clone janitor no longer re-salvages the same bytes every tick (2026-12-25, cb77b29d via coordinator
+  ba444d3f).**
+  - Under the owner rule (2026-12-16), salvaged paths stay in the tree. So every later pass found the same dirty set
+    and salvaged it again: 63 salvages on 2026-12-24 covered only 13 distinct contents, and each one meant a backup
+    dir, a publish topic, a `salvage/<repo>/<ts>` ref and a SALVAGE.json.
+  - A dirty set now gets a content fingerprint: each path plus the SHA-256 of its working bytes, or `deleted`.
+  - If the bytes equal the repo's last good salvage (its ref or topic pushed, its backup still on disk), they are not
+    salvaged again. The first repeat journals `salvage-dedup`, naming the salvage that holds the bytes.
+  - New bytes are new work and are salvaged as before. `-CleanDirty` is unchanged.
+  - The fingerprint is recorded in SALVAGE.json and in `<park>\<repo>\last-salvage.json`.
+  - Suite `shared janitor` A3.
+  - Operational change, made live and journaled with an XML backup: the `shared-clone-janitor` scheduled task's
+    `hidden-run.vbs` now runs with `--wait`. Task Scheduler records the janitor's own exit code; it always read 0
+    before.
+
+- **Cloud land gates get their own `verify:<repo>` pool, sized by the live devcloud fleet (2026-12-25, ADR 0021,
+  coordinator ba444d3f option (a)).** Every codai land gate, cloud or local, shared `verify:codai` capacity 1. Cloud
+  gates ran one at a time while devcloud members idled, pre-gates queued 11-14 deep, and the fleet lived on hand bursts
+  and a sticky capacity of 4 that also let local gates run four at once.
+  - With `landGateCloud.<repo>` configured (codai: `scripts/ops/cloud-land-gate.ps1`), a land gate whose cmd names the
+    wrapper competes in a **cloud pool** of capacity max(sticky, liveCount + 1).
+  - liveCount is the wrapper's own `-ListLive -Json`, run from the shared clone. It is cached 60 s and refreshed
+    outside the scheduler mutex. A count that is stale (over 15 min), failed or unparseable falls back to the sticky
+    capacity.
+  - Every other ticket keeps the sticky capacity, so local gates stay at 1.
+  - The machine-load-hold exemption for cloud gates (2026-12-17) never matched anything. It enumerated the `landGate`
+    hashtable's own properties; it now uses the same classifier.
+  - `status` prints `== CLOUD GATES ...` and `status -Json` carries `cloudGates`. The journal gets `cloud-live` on
+    every change or failure of the count.
+  - Suite `verify cloud pool`, judged by journal replay.
+  - Rollback: delete `landGateCloud.codai` from the live config.
+
+- **A land holder's in-lock gate is admitted first on `verify:<repo>` (2026-12-25, coordinator ba444d3f).** It is the
+  only waiter whose wait blocks every land of the repo, yet it ranked like any pre-gate: land:codai was held 54 min
+  while its gate sat behind pre-gates of other topics, and again at ~00:56Z at wait#7 behind six. Only hand
+  `agentq bump`s moved it. Two causes:
+  - starvation promotion lifts every long waiter to `critical`, and on a class tie the OLDER ticket wins, so a
+    pre-gate did;
+  - with capacity 2 or more, fair share left the holder's gate unranked because its session already held a slot.
+  - `Sort-InLockFirst` now pins a ticket with `gateFor` ahead of the rest after the priority sort and again after
+    the fair-share round robin. The in-lock gate is exempt from the per-session share, both the refusal and the
+    filter. `agentq status` ranks the queue the same way. With no in-lock gate waiting, the order is unchanged.
+  - `New-Ticket` publishes the gate's ticket WITH `gateFor`. The class wrapper writes its fields only after a git
+    call, which takes seconds on a loaded box, and the gate ranked as a pre-gate for that whole window.
+  - Suite `verify in-lock first` judges the journal's `acquired` order (S1 cap 1 promotion, S2 cap 2 fair share).
+    On the previous engine: `s1 holder -> land pregate b -> land pregate c -> land gate a`.
+
+- **A land takes its source slot from the caller's own lease, never from the slot its cwd is in (2026-12-25).** At
+  00:28:39Z d2fe24a2 started a land from codai/task-10 after 9c2f8fb3 had taken that slot, and the land ticket
+  carried 9c2f8fb3's claims and lease time as its own.
+  - A foreign cwd lease is reported on stderr and journaled (`land-src-foreign`: slot, holder), and the caller's own
+    task or pinned lease is used instead.
+  - The branch checked out in the cwd is still protected from the post-land reap.
+  - Suite `claims` case 6.
 
 - **A land that has landed no longer dies at exit (2026-12-25, PowerShell 7.6 issue #28299).**
   - B4's land heartbeat ends by itself once its ticket is gone, and the land's teardown stopped it with `Stop-Job`,
@@ -233,6 +498,15 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   that cannot read the toolchain does not batch `landHookToolchainPaths` topics. agentq never bypasses the
   mitigation. One stale-base member refuses only itself (exit 7), and the rest of the batch lands. Suite
   `land batch faults`.
+  - REGRESSION when installed (2026-12-25, release 30eded03f36e, installed 11:03:43Z): the install merge added
+    `landHookToolchainPaths.codai = ["apps/**","packages/**"]` to the live config, and the caller's pre-queue
+    refusal (exit 12) then refused every codai land touching apps/ or packages/ from a restricted-token process -
+    every agent on this host. Five lands were refused 11:10-11:13Z (`land-push-env-refused`). The live key was
+    set to `[]` at 11:15:42Z (backup `agentq-config.json.bak-20261225-111541-b5-neutralize`). The push had
+    failed in the hook before this release as well (codai's pre-push refused build-perf's exit 3); codai
+    67b9d97d accepts it on a cloud gate:land PASS recorded for the exact pushed tree, and B5 is to refuse only
+    when no such verdict exists (post-install). Do not reinstall before that: the install merge unions arrays
+    and would re-add both globs.
 
 - **Suite `worktree v2` was red on main from 2026-12-20; its last check now pins the current lease contract
   (2026-12-24).** The check asserted that a lease REFUSES an unavailable origin: the `throw` of a3436582
@@ -396,6 +670,42 @@ All notable changes to `@codai/agentq`. The format follows [Keep a Changelog](ht
   historical lines were repaired. Suite `journal ts` pins the reader guard, the writer guard and the rename.
 
 ### Added
+
+- **A pre-commit step deferred to the land gate is journalled with the sha it rode in (2026-12-25, F2-agentq,
+  coordinator ba444d3f, ADR 0024).** Agent processes on the fleet's Windows host cannot load prettier or start pnpm
+  (os error 448, Windows RedirectionGuard on a restricted token), so HUSKY=0 - which skips every step - became the
+  routine way to commit. Since codai 1a0ae0bccac4 the repo's pre-commit DEFERS such a step instead, but only one the
+  land gate re-runs on the exact tree (prettier, the platform gates, turbo lint/typecheck/test). It appends one JSON
+  line per deferral to `git rev-parse --git-path agentq-hook-deferrals.jsonl`.
+  - `agentq commit` notes that file's length just before `git commit`. After a successful commit it reads only the
+    lines written since and journals `commit-hook-deferred {sha, tree, steps, files, indexTrees, treeMatch}`, and
+    prints `agentq: commit <sha> - the pre-commit DEFERRED <steps> to the land gate`.
+  - A refused commit journals nothing, and its deferral line is never attributed to a later commit.
+  - The record is durable and attached to the sha. It replaces the hand-written `agentq note` of the one-off
+    HUSKY=0 commits.
+  - New suite `commit hook deferred` (D1-D5). D1 and D5 fail on the engine before this change: no event is written.
+
+- **A queued land gives back a clean task slot whose topic is on origin (2026-12-25, coordinator ba444d3f, ADR 0017
+  addendum release-slot-at-land-queue).** A land queues for minutes to hours, and its source slot stayed leased for
+  the whole wait. But the pre-gate runs before the ticket, and the in-lock gate and the merge run in the `land` slot.
+  - New config `landReleaseSlot` (`true` or a per-repo map). Only a JSON `true` turns it on. It ships `{"codai":
+    true}`; every other repo stays off.
+  - When it is on, `agentq land` releases the caller's own TASK lease the moment its ticket is queued, only when
+    nothing can be lost:
+    - no `-KeepSlot`;
+    - the slot is on `refs/heads/<topic>`;
+    - HEAD == origin/<topic> after a one-ref fetch;
+    - the tree is clean, untracked files included.
+    - Pinned and scratch leases are never released.
+  - The release is the normal unlease path (backup, then the record), and it prints one line: the re-lease command
+    and the stacking hint.
+  - New `land -KeepSlot` keeps the slot for an agent that keeps building a stacked branch in it after `agentq land`.
+  - Journal: `land-slot-released` {slot, branch, sha, ticket}, or `land-slot-kept` {why} when a condition fails.
+  - A write the same session then tries in the released slot is still refused by B1 (exit 3). The refusal names the
+    release and `-KeepSlot`, and `slot-write-refused` carries `afterLandRelease`/`releasedMinAgo`, so the cost can be
+    counted.
+  - New suite `land release slot` (R1-R8; in run-all, the install map and gateSuites.agentq). It fails 11 of its 22
+    checks on the previous engine (53b91b4413); a mutant without the role check fails R7 and R8.
 
 - **Cloud lane spec v2: every result is bound to the exact work, and a local FS transport runs the real
   runner without GCP (2026-12-19).** `cloud/runner-agent.mjs` now refuses a spec version it does not know

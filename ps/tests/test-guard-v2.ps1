@@ -104,6 +104,135 @@ $null = $p | pwsh -NoProfile -File $Guard 2>$null
 $age = ([DateTime]::UtcNow - (Get-Item "$fx\coord\leases\brivio\task-2.json.hb").LastWriteTimeUtc).TotalMinutes
 Check 'guard renews lease on a file-path tool (read_file)' ($age -lt 1) "age ${age} min"
 
+# ---- ADR 0020 D2: a slot's destructive git ops belong to its CURRENT lease holder (2026-12-25) ------------
+# 2026-12-25 01:34Z fda77477, whose codai/task-2 lease had been re-leased to WS4 (term-70088), ran
+# `git reset --hard origin/main` there and moved WS4's fresh branch; 2026-12-24 WS2 reset + committed in task-8
+# after WS9 leased it (7 files lost) and WS5 ran a checkout in WS3's task-5. The verdict comes from the lease
+# files and the CALLER's identity in the payload (session_id / sessionId), never from a process.
+$appA = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa'   # an app session (stable id) holding task-4
+$appB = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb'   # another app session: holds land; task-6 is quarantined for it
+$chatV = 'cccccccc-3333-4333-8333-cccccccccccc'  # a VS Code chat: rented task-5 for window term-4242, and was
+                                                 # adopted into task-4's record by the pre-P1 hint (live shape)
+$chatW = 'dddddddd-4444-4444-8444-dddddddddddd'  # a sibling VS Code chat, bound to task-5 by an earlier call
+$chatZ = 'eeeeeeee-5555-4555-8555-eeeeeeeeeeee'  # a VS Code chat with no tie to task-5
+$fda = 'f0a77477-0000-4000-8000-000000000000'    # the incident's ex-holder (an app session)
+$ws4chat = 'f4f4f4f4-6666-4666-8666-f4f4f4f4f4f4' # WS4's chat, which re-leased the slot for window term-70088
+$lr = "$fx\coord\leases\brivio"
+$s3 = "$fx\.wt\brivio\task-3"; $s4 = "$fx\.wt\brivio\task-4"; $s5 = "$fx\.wt\brivio\task-5"; $s6 = "$fx\.wt\brivio\task-6"
+$s7 = "$fx\.wt\brivio\task-7"; $sLand = "$fx\.wt\brivio\land"
+New-Item -ItemType Directory -Force $s4, $s5, $s6, $s7, $sLand | Out-Null
+@{ leaseId = 'L4'; repo = 'brivio'; slot = 'task-4'; path = $s4; session = $appA; chat = $chatV; purpose = 'app work' } | ConvertTo-Json | Set-Content "$lr\task-4.json"
+@{ leaseId = 'L5'; repo = 'brivio'; slot = 'task-5'; path = $s5; session = 'term-4242'; chat = $chatV; purpose = 'vscode work' } | ConvertTo-Json | Set-Content "$lr\task-5.json"
+@{ leaseId = 'L5'; chats = @($chatW) } | ConvertTo-Json -Compress | Set-Content "$lr\task-5.json.chat"
+@{ repo = 'brivio'; slot = 'task-6'; path = $s6; holderSession = $appB; cause = 'uncommitted work of a broken lease' } | ConvertTo-Json | Set-Content "$lr\task-6.quarantine"
+@{ leaseId = 'L7'; repo = 'brivio'; slot = 'task-7'; path = $s7; session = 'term-70088'; chat = $ws4chat; purpose = 'ws4/kdwn-tpu-worker-startup' } | ConvertTo-Json | Set-Content "$lr\task-7.json"
+@{ leaseId = 'LL'; repo = 'brivio'; slot = 'land'; path = $sLand; session = $appB; purpose = 'land' } | ConvertTo-Json | Set-Content "$lr\land.json"
+# VS Code dialect (hook_event_name; JSON deny) unless -Cli: the Copilot CLI/app dialect (sessionId; exit 2 denies).
+function HookAs([string]$g, [string]$command, [string]$sid, [string]$cwd, [switch]$Cli) {
+  $o = @{ tool_name = 'run_in_terminal'; tool_input = @{ command = $command } }
+  if (-not $Cli) { $o.hook_event_name = 'PreToolUse' }
+  if ($sid) { if ($Cli) { $o.sessionId = $sid } else { $o.session_id = $sid } }
+  if ($cwd) { $o.cwd = $cwd }
+  $out = ((($o | ConvertTo-Json -Compress -Depth 5) | pwsh -NoProfile -File $g 2>&1) -join "`n")
+  $code = $LASTEXITCODE
+  [pscustomobject]@{ code = $code; out = $out; deny = (($out -match '"permissionDecision":"deny"') -or $code -eq 2); warn = ($out -match 'WARNING \(allowed\)') }
+}
+# rule 'slot-holder': ONLY the D2 block refuses it (the mutation below proves each one is D2's).
+$d2 = @(
+  @{ n = 'foreign app session: git -C <slot> reset --hard'; c = "git -C `"$s4`" reset --hard origin/main"; sid = $appB; expect = 'deny'; match = 'belongs to its lease holder' }
+  @{ n = 'the refusal names the holder and its lease'; c = "git -C `"$s4`" reset --hard origin/main"; sid = $appB; expect = 'deny'; match = "(?s)$appA.*L4" }
+  @{ n = 'holder: git -C <own slot> reset --hard (option B)'; c = "git -C `"$s4`" reset --hard origin/main"; sid = $appA; expect = 'allow' }
+  @{ n = 'holder: cd <own slot>; git reset --hard (option B)'; c = "cd `"$s4`"; git reset --hard origin/main"; sid = $appA; expect = 'allow' }
+  @{ n = 'holder: clean -fdx in its own slot'; c = "git -C `"$s4`" clean -fdx"; sid = $appA; expect = 'allow' }
+  @{ n = 'foreign: cd <slot>; git reset --hard'; c = "cd `"$s4`"; git reset --hard HEAD~1"; sid = $appB; expect = 'deny' }
+  @{ n = 'foreign: checkout <branch> (WS5, 2026-12-24)'; c = "git -C `"$s4`" checkout main"; sid = $appB; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'foreign: switch -c'; c = "git -C `"$s4`" switch -c x"; sid = $appB; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'foreign: restore .'; c = "git -C `"$s4`" restore ."; sid = $appB; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'foreign: -c k=v -C "<slot>" clean -fdx'; c = "git -c core.quotepath=off -C `"$s4`" clean -fdx"; sid = $appB; expect = 'deny' }
+  @{ n = 'foreign: --git-dir= --work-tree= reset --hard'; c = "git --git-dir=`"$s4\.git`" --work-tree=`"$s4`" reset --hard"; sid = $appB; expect = 'deny' }
+  @{ n = 'foreign: stash (push) in the slot'; c = "git -C `"$s4`" stash"; sid = $appB; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'foreign: branch -f'; c = "git -C `"$s4`" branch -f topic origin/main"; sid = $appB; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'foreign: branch -D'; c = "git -C `"$s4`" branch -D topic"; sid = $appB; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'foreign: a slot path assigned earlier in the same command'; c = "`$w = '$s4'; git -C `$w checkout main"; sid = $appB; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'a slot path the guard cannot resolve is refused'; c = "foreach (`$s in @('$s4')) { git -C `$s checkout main }"; sid = $appA; expect = 'deny'; rule = 'slot-holder'; match = 'cannot tell' }
+  @{ n = 'P1: a VS Code chat adopted into an app lease is not its holder'; c = "git -C `"$s4`" checkout main"; sid = $chatV; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'window lease: the chat that rented it is the holder'; c = "git -C `"$s5`" reset --hard origin/main"; sid = $chatV; expect = 'allow' }
+  @{ n = 'window lease: a chat bound to it before this call is the holder'; c = "git -C `"$s5`" checkout main"; sid = $chatW; expect = 'allow' }
+  @{ n = 'window lease: a CLI caller never counts as a bound chat'; c = "git -C `"$s5`" checkout main"; sid = $chatW; cli = $true; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'window lease: another chat is refused'; c = "git -C `"$s5`" checkout main"; sid = $chatZ; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'VS Code cwd cannot vouch for the holder (persistent terminal): the generic rule stays'; c = 'git reset --hard'; sid = $chatV; cwd = $s5; expect = 'deny' }
+  @{ n = 'CLI cwd: the holder resets its own slot'; c = 'git reset --hard origin/main'; sid = $appA; cwd = $s4; cli = $true; expect = 'allow' }
+  @{ n = 'CLI cwd: a foreign session switches branch in it'; c = 'git checkout main'; sid = $appB; cwd = $s4; cli = $true; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'unleased slot: refused even to a live session'; c = "git -C `"$s3`" checkout main"; sid = $appA; expect = 'deny'; rule = 'slot-holder'; match = 'not leased by anyone' }
+  @{ n = 'quarantined slot: refused, with the hand-back'; c = "git -C `"$s6`" checkout main"; sid = $appB; expect = 'deny'; rule = 'slot-holder'; match = 'QUARANTINED' }
+  @{ n = 'no session id: the holder cannot be verified'; c = "git -C `"$s4`" checkout main"; sid = ''; expect = 'deny'; rule = 'slot-holder' }
+  @{ n = 'machinery slot (land): the generic rule stands for everyone'; c = "git -C `"$sLand`" reset --hard"; sid = $appB; expect = 'deny' }
+  @{ n = 'own slot + a path outside slots: the outside reset is still refused'; c = "git -C `"$s4`" reset --hard; git -C `"$fx\repo`" reset --hard"; sid = $appA; expect = 'deny' }
+  @{ n = 'holder: bare stash pop keeps the shared stash@{0} warning'; c = "git -C `"$s4`" stash pop"; sid = $appA; expect = 'warn' }
+  @{ n = 'incident replay: fda77477 resets the slot re-leased to WS4'; c = "git -C `"$s7`" reset --hard origin/main"; sid = $fda; expect = 'deny'; match = 'term-70088' }
+  @{ n = 'incident replay: WS4 (its renting chat) may reset its own slot'; c = "git -C `"$s7`" reset --hard origin/main"; sid = $ws4chat; expect = 'allow' }
+)
+foreach ($c in $d2) {
+  $r = HookAs $Guard $c.c $c.sid $c.cwd -Cli:([bool]$c.cli)
+  $ok = switch ($c.expect) { 'deny' { $r.deny } 'allow' { -not $r.deny -and -not $r.warn } 'warn' { -not $r.deny -and $r.warn } }
+  if ($ok -and $c.match) { $ok = $r.out -match $c.match }
+  Check "D2: $($c.n)" $ok "$($c.c) | sid=$($c.sid) cli=$([bool]$c.cli) -> code=$($r.code) $(($r.out -replace '\s+', ' ').Substring(0, [Math]::Min(300, ($r.out -replace '\s+', ' ').Length)))"
+}
+foreach ($ro in @('status', 'log --oneline -3', 'diff --stat', 'stash list', 'fetch origin', 'branch --show-current', 'checkout --help', 'clean -n', 'show HEAD')) {
+  $r = HookAs $Guard "git -C `"$s4`" $ro" $appB
+  Check "D2: read-only 'git $ro' in a foreign slot is allowed" (-not $r.deny) $r.out
+}
+# The refusal is journalled (who, which slot, whose lease); the holder's own reset is journalled too, as the
+# audit of what option B newly allows.
+$jl = @(if (Test-Path "$fx\coord\journal.jsonl") { Get-Content "$fx\coord\journal.jsonl" | ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } })
+$jr = @($jl | Where-Object { "$($_.event)" -eq 'slot-git-refused' -and "$($_.resource)" -eq 'slot:brivio:task-4' -and "$($_.session)" -eq $appB -and "$($_.holderSession)" -eq $appA -and "$($_.holderLease)" -eq 'L4' })
+Check 'D2: a refusal is journalled as slot-git-refused (who, slot, holder, lease)' ($jr.Count -ge 1) "refused lines: $(@($jl | Where-Object { "$($_.event)" -eq 'slot-git-refused' }).Count)"
+$jh = @($jl | Where-Object { "$($_.event)" -eq 'slot-git-holder' -and "$($_.resource)" -eq 'slot:brivio:task-4' -and "$($_.session)" -eq $appA -and "$($_.op)" -eq 'reset' })
+Check 'D2: the holder''s own reset is journalled as slot-git-holder' ($jh.Count -ge 1) "holder lines: $(@($jl | Where-Object { "$($_.event)" -eq 'slot-git-holder' }).Count)"
+# A refused call does not bind its chat to the lease it was refused on.
+$sc5 = try { ((Get-Content "$lr\task-5.json.chat" -Raw) | ConvertFrom-Json).chats } catch { @() }
+Check 'D2: a refused chat is not bound to the lease it was refused on' (@($sc5) -notcontains $chatZ) "task-5 chats: $(@($sc5) -join ',')"
+# The machine-wide chat hint is VS Code's (its lease's `chat` comes from it): a CLI/app payload never writes it,
+# or an app session id would end up as a VS Code lease's renting chat.
+$hint = "$fx\coord\chats\.last.json"
+Remove-Item -LiteralPath $hint -Force -ErrorAction SilentlyContinue
+$null = HookAs $Guard 'git status' $appA '' -Cli
+Check 'D2: a CLI/app payload does not write the machine-wide chat hint' (-not (Test-Path -LiteralPath $hint)) $(if (Test-Path -LiteralPath $hint) { Get-Content -LiteralPath $hint -Raw } else { '' })
+$null = HookAs $Guard 'git status' $chatZ ''
+Check 'D2: a VS Code payload still writes the chat hint' ((Test-Path -LiteralPath $hint) -and ((Get-Content -LiteralPath $hint -Raw) -match [regex]::Escape($chatZ))) ''
+# The owner's command-ticket (the one sanctioned override of a HARD block) covers a D2 refusal too.
+$ctLibT = Join-Path (Split-Path $Guard) 'lib\CommandTicket.ps1'
+if (Test-Path -LiteralPath $ctLibT) {
+  $rulesD2 = Join-Path $fx 'rules'; New-Item -ItemType Directory -Force $rulesD2 | Out-Null
+  $prevRules = $env:CODAI_RULES_DIR; $env:CODAI_RULES_DIR = $rulesD2
+  try {
+    . $ctLibT
+    Initialize-CommandTicketKey -Dir $rulesD2 | Out-Null
+    $tc = "git -C `"$s4`" checkout main"
+    New-CommandTicket -Match ([regex]::Escape($tc)) -Hours 1 -Reason 'suite' -Dir $rulesD2 | Out-Null
+    $r = HookAs $Guard $tc $appB
+    Check 'D2: an owner command-ticket authorises one refused slot op' (-not $r.deny) $r.out
+  } finally { $env:CODAI_RULES_DIR = $prevRules }
+} else { Check 'D2: command-ticket lib present beside the guard' $false $ctLibT }
+# Mutations: D2's refusal disabled -> every 'slot-holder' case gets through; option B's approval disabled ->
+# the holder's own reset is refused again by the generic rule.
+$srcD2 = [IO.File]::ReadAllText($Guard)
+foreach ($mu in @(
+    @{ n = 'slot-holder'; from = 'if ($d2Refuse.Count) {'; to = 'if ($false) {' },
+    @{ n = 'holder-allowed'; from = '$script:CmdRulesG = -join $d2Chars'; to = '$script:CmdRulesG = $cmd' })) {
+  if (([regex]::Matches($srcD2, [regex]::Escape($mu.from))).Count -lt 1) { Check "mutation $($mu.n) anchor present" $false 'anchor not found'; continue }
+  $mut = "$fx\guard-mut-$($mu.n).ps1"
+  [IO.File]::WriteAllText($mut, $srcD2.Replace($mu.from, $mu.to))
+  if (Test-Path (Join-Path (Split-Path $Guard) 'lib')) { Copy-Item (Join-Path (Split-Path $Guard) 'lib') "$fx\lib" -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($mu.n -eq 'slot-holder') {
+    $still = @($d2 | Where-Object { $_.rule -eq 'slot-holder' } | Where-Object { (HookAs $mut $_.c $_.sid $_.cwd -Cli:([bool]$_.cli)).deny } | ForEach-Object { $_.n })
+    Check "mutation 'slot-holder' is caught (D2 disabled -> its cases get through)" ($still.Count -eq 0) "still refused: $($still -join '; ')"
+  } else {
+    $r = HookAs $mut "cd `"$s4`"; git reset --hard origin/main" $appA
+    Check "mutation 'holder-allowed' is caught (no approval -> the holder's reset is refused again)" $r.deny $r.out
+  }
+}
+
 # mutation tests: disable one rule -> its block cases must flip to allowed
 $src = [IO.File]::ReadAllText($Guard)
 $mutations = [ordered]@{

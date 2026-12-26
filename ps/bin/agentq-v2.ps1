@@ -18,6 +18,8 @@ $script:LandAcc = $null
 # $script:RebaseOnConflict: agentq.ps1's parser sets that before this file is dot-sourced, so a
 # default here would wipe the flag - the clobber class ps/tests/test-script-scope.ps1 guards.
 $script:LandSrcSlot = $null
+# The land-queue release of that slot (Invoke-LandReleaseSlot's result), so the conflict message names the re-lease.
+$script:LandSrcReleased = $null
 $script:SlotWorkCache = $null
 # `$script:ReadOnly` is NOT reset here: agentq.ps1 computes it (from the verb) at its line ~295 and only
 # dot-sources this file at ~1922, so `$script:ReadOnly = $null` here wiped it and turned every READ-ONLY
@@ -1001,14 +1003,23 @@ function Assert-SlotWriter([string]$path, [string]$verb) {
   if ($role -in 'land', 'pregate', 'release') { return }
   if (-not $l) {
     $wq = if ($role -in $script:QuarantineRoles) { Read-SlotQuarantine $repoName $slot } else { $null }
+    # release-slot-at-land-queue: a write right after this session's own land released the slot is the case the
+    # default is judged by (coordinator: more than a handful within 30 min and it is revisited), so it is named and counted.
+    $lr = Get-LandReleaseMark $repoName $slot
     if ($wq -and (Test-SlotQuarantineMine $wq)) {
       [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is QUARANTINED for this session's uncommitted work, but it holds no lease. Take it back first - it is handed back AS IT IS: agentq lease -Repo $repoName -Slot $slot -Purpose '<why>'. Nothing was written.")
     } elseif ($wq) {
       [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is QUARANTINED for $(if ("$(P $wq 'holderSession' '')") { "$(P $wq 'holderSession' '')" } else { 'its last writer' })'s uncommitted work ($(P $wq 'cause' '')). Do not write into it: lease a slot of your own (agentq lease -Purpose '<why>'). Nothing was written.")
+    } elseif ($lr) {
+      [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is not leased: agentq land released it $($lr.minAgo) min ago, when your land of $(P $lr 'branch' '') queued (landReleaseSlot - the topic is on origin and the tree was clean). Take a slot back first: agentq lease -Repo $repoName -Slot $slot -Branch $(P $lr 'branch' '') -Purpose '<why>'. Building a stacked branch in the same slot after a land? Pass -KeepSlot to agentq land. Nothing was written.")
     } else {
       [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is not leased by anyone, so writing into it here would race the next agent that leases it. Lease it first (agentq lease -Repo <clone> -Slot $slot -Purpose '<why>'), or work in a slot you hold. Nothing was written.")
     }
-    Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $(if ($wq) { 'the slot is quarantined and not leased' } else { 'the slot is not leased' }); repo = $repoName }
+    # Literal rows only (the journal-order guard in test-agentq-v2 reads literal rows; a built `$je` escapes it): the
+    # after-land-release pair rides only when it applies, as before.
+    $swWhy = if ($wq) { 'the slot is quarantined and not leased' } else { 'the slot is not leased' }
+    if ($lr) { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $swWhy; repo = $repoName; afterLandRelease = $true; releasedMinAgo = $lr.minAgo } }
+    else { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; reason = $swWhy; repo = $repoName } }
     exit 3
   }
   if (Test-LeaseOurs $l) { return }
@@ -1020,8 +1031,11 @@ function Assert-SlotWriter([string]$path, [string]$verb) {
     if ($env:AGENTQ_SUBAGENT_PARENT -and "$env:AGENTQ_SUBAGENT_PARENT" -eq $holder) { return }
     if ($holder -like 'nostable-*' -or "$Session" -like 'nostable-*') { Write-Journal @{ event = 'slot-write-unverified'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; reason = 'a process-scoped session key cannot be verified'; repo = $repoName }; return }
   }
-  Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName }
-  [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is leased by $holder ($(P $l 'leaseId' ''), '$(P $l 'purpose' '')') and this session ($Session) is not its holder$(if ($exHolder) { ' - you held this slot before, and your lease has ENDED (agentq status shows the loss and its backup ref)' }). Writing here would overwrite another agent's work. Nothing was written: lease a slot of your own (agentq lease -Purpose '<why>'), and if your work is still in this tree, recover it into that slot (agentq recover -Repo $repoName -Slot $slot).")
+  $lr = Get-LandReleaseMark $repoName $slot
+  if ($lr) { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName; afterLandRelease = $true; releasedMinAgo = $lr.minAgo } }
+  else { Write-Journal @{ event = 'slot-write-refused'; resource = "slot:${repoName}:$slot"; verb = $verb; holderSession = $holder; exHolder = $exHolder; reason = "the caller is not the holder of this slot's lease"; repo = $repoName } }
+  $lrTxt = if ($lr) { " agentq land released it from you $($lr.minAgo) min ago, when your land of $(P $lr 'branch' '') queued (landReleaseSlot; the topic is on origin): take a slot of your own with agentq lease -Repo $repoName -Branch $(P $lr 'branch' '') -Purpose '<why>', and pass -KeepSlot to agentq land when you build a stacked branch in the same slot." } else { '' }
+  [Console]::Error.WriteLine("agentq ${verb}: REFUSED - $repoName/$slot is leased by $holder ($(P $l 'leaseId' ''), '$(P $l 'purpose' '')') and this session ($Session) is not its holder$(if ($exHolder) { ' - you held this slot before, and your lease has ENDED (agentq status shows the loss and its backup ref)' }). Writing here would overwrite another agent's work.$lrTxt Nothing was written: lease a slot of your own (agentq lease -Purpose '<why>'), and if your work is still in this tree, recover it into that slot (agentq recover -Repo $repoName -Slot $slot).")
   exit 3
 }
 function Renew-ForCwd {
@@ -1519,6 +1533,40 @@ function Test-SlotTreeDirty([string]$path) {
   }
   -not (Test-GitClean $path)
 }
+# Why the slot directory at $path can never be set up as a worktree of the shared clone, or '' when it can be (absent,
+# empty, or a linked worktree whose gitdir is there). File system only - no git spawn - because the allocator asks it
+# for every free candidate of every lease. A broken tree used to fail the FIRST lease handed it (Backup-Slot: "no valid
+# HEAD"; Initialize-Slot: "not a worktree of <main>") and was quarantined only then; a standalone clone in a slot dir
+# read as a clean tree, so it was never quarantined and failed every lease. What Initialize-Slot itself discards
+# (node_modules, .copilot-tmp) does not count, exactly as there.
+function Get-SlotBrokenReason([string]$path) {
+  if (-not $path) { return '' }
+  try {
+    if (-not [IO.Directory]::Exists($path)) { return '' }
+    $gitPath = Join-Path $path '.git'
+    if ([IO.Directory]::Exists($gitPath)) { return 'it holds its own .git DIRECTORY - a separate clone, not a worktree of the shared clone' }
+    if ([IO.File]::Exists($gitPath)) {
+      $gd = ([IO.File]::ReadAllText($gitPath) -replace '^gitdir:\s*', '').Trim()
+      if (-not $gd) { return 'its .git file names no gitdir' }
+      if (-not [IO.Path]::IsPathRooted($gd)) { $gd = Join-Path $path $gd }
+      if (-not [IO.Directory]::Exists($gd)) { return "its .git names a gitdir that is gone ($gd)" }
+      if (-not [IO.File]::Exists((Join-Path $gd 'HEAD'))) { return "its gitdir has no HEAD ($gd)" }
+      return ''
+    }
+    $left = @([IO.Directory]::EnumerateFileSystemEntries($path) | Where-Object { [IO.Path]::GetFileName($_) -notin 'node_modules', '.copilot-tmp' })
+    if ($left.Count) { return "it holds $($left.Count) entries but no .git - not a worktree" }
+    ''
+  } catch { "it cannot be read ($($_.Exception.Message))" }
+}
+# One journal line + one stderr line per slot per process, like Write-QuarantineSkip.
+$script:BrokenSaid = @{}
+function Write-SlotBroken([string]$repoName, [string]$slot, [string]$reason, [string]$purpose) {
+  $k = "${repoName}/$slot"
+  if ($script:BrokenSaid.ContainsKey($k)) { return }
+  $script:BrokenSaid[$k] = $true
+  Write-Journal @{ event = 'slot-broken'; resource = "slot:${repoName}:$slot"; by = "$Session"; purpose = $purpose; reason = $reason; repo = $repoName }
+  [Console]::Error.WriteLine("agentq: $k is BROKEN - $reason. It is skipped and quarantined with its files kept: repair or remove it by hand (agentq quarantine shows it).")
+}
 # Write (or refresh) the quarantine of $repoName/$slot for $holder (the lease that ended, or $null when only the slot
 # history knows who worked there). Never throws: the caller has already backed the tree up and goes on.
 function Set-SlotQuarantine([string]$repoName, [string]$slot, [string]$path, $holder, [string]$cause, [string]$ref, [string[]]$chats = @()) {
@@ -1576,6 +1624,9 @@ function Test-SlotQuarantined([string]$repoName, [string]$slot) {
   if (P $q 'unreadable' $false) { return $true }
   $qpath = Get-SlotPath $repoName $slot
   if (-not (Test-Path -LiteralPath $qpath)) { return -not (Clear-SlotQuarantine $repoName $slot 'the slot directory is gone') }
+  # A BROKEN tree stays out until it is repaired or its directory is gone: a standalone clone in a slot reads as a
+  # clean tree, and lifting it here would only re-quarantine it at the next lease.
+  if (Get-SlotBrokenReason $qpath) { return $true }
   $qhead = Get-SlotHead $qpath
   if ($qhead -and (Test-GitClean $qpath)) { return -not (Clear-SlotQuarantine $repoName $slot 'the tree is clean now - its holder committed, moved or discarded the work') }
   $maxH = [double](P (Get-Config) 'slotQuarantineMaxHours' 6)
@@ -1864,8 +1915,18 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
         if (-not $ownRelease -and $role -in $script:QuarantineRoles) {
           $sp = Get-SlotPath $repoName $s
           $q = Read-SlotQuarantine $repoName $s
-          if ($q -and (Test-SlotQuarantineMine $q)) { $handBack = $q }
+          # A BROKEN tree is never handed to a new lease. Its holder gets it back AS IT IS only by naming the slot: an
+          # unnamed lease asks for a slot it can work in.
+          $broken = Get-SlotBrokenReason $sp
+          if ($q -and (Test-SlotQuarantineMine $q) -and -not ($broken -and -not $slot)) { $handBack = $q }
           elseif ($q -and (Test-SlotQuarantined $repoName $s)) { Write-QuarantineSkip $repoName $s $q $purpose; if ($slot) { $script:NamedQuarantine = $q }; continue }
+          elseif ($broken) {
+            Write-SlotBroken $repoName $s $broken $purpose
+            $null = Set-SlotQuarantine $repoName $s $sp $null "BROKEN: $broken - its files are kept; repair or remove it by hand" ''
+            $qB = Read-SlotQuarantine $repoName $s
+            if ($slot) { $script:NamedQuarantine = $(if ($qB) { $qB } else { [pscustomobject]@{ holderSession = ''; since = (Iso (Now)); cause = "BROKEN: $broken" } }) }
+            continue
+          }
           elseif (Test-SlotFreshWork $sp) {
             # Only work whose lease ended WITHOUT its holder giving the slot back: a holder that ran `unlease` itself
             # gave the tree up (it was backed up), so that slot is free as before - a self-release that leaves a log
@@ -1947,7 +2008,11 @@ function New-Lease($repo, [string]$slot, [string]$role, [string]$purpose, [strin
     if (-not $got -and $script:NamedQuarantine) {
       $nq = $script:NamedQuarantine
       $nqHolder = if ("$(P $nq 'holderSession' '')") { "$(P $nq 'holderSession' '')" } else { 'its last writer' }
-      $nqMsg = "agentq: refused - $repoName/$slot is QUARANTINED since $(P $nq 'since' '?') for $nqHolder's uncommitted work ($(P $nq 'cause' '')). It is never handed to another lease: its holder takes it back with agentq lease -Repo $repoName -Slot $slot, or the work is restored elsewhere (agentq recover); agentq quarantine shows it. Lease another slot (omit -Slot)."
+      $nqMsg = if ("$(P $nq 'cause' '')" -like 'BROKEN:*') {
+        "agentq: refused - $repoName/$slot is QUARANTINED as $(P $nq 'cause' '') (since $(P $nq 'since' '?')). No lease can set it up, so none is handed it; agentq quarantine shows it. Lease another slot (omit -Slot)."
+      } else {
+        "agentq: refused - $repoName/$slot is QUARANTINED since $(P $nq 'since' '?') for $nqHolder's uncommitted work ($(P $nq 'cause' '')). It is never handed to another lease: its holder takes it back with agentq lease -Repo $repoName -Slot $slot, or the work is restored elsewhere (agentq recover); agentq quarantine shows it. Lease another slot (omit -Slot)."
+      }
       if ($wait) { Write-Output $nqMsg } else { [Console]::Error.WriteLine($nqMsg) }
       Write-Journal @{ event = 'lease-refused-quarantine'; resource = "slot:${repoName}:$slot"; purpose = $purpose; holderSession = "$(P $nq 'holderSession' '')"; reason = "$(P $nq 'cause' '')"; repo = $repoName }
       exit 3
@@ -3537,17 +3602,69 @@ function Write-LandEmptyRefusal([object]$er, [string]$b, [string]$ref, [string]$
 # 23.0.0 in the slot vs 23.1.0 in the branch -> TS2322 on the ApiVersion literal; the land gate does not
 # typecheck, so it ran 103/103 green). Install the merged lockfile in the land slot before the gate.
 # AGENTQ_NO_LAND_INSTALL=1 opts out (journaled), like the other land escapes.
+#
+# F3 (2026-12-25, coordinator ba444d3f; ADR 0024 section 2): the install is decided by a STAMP, not only by the
+# topic's diff. Every successful install writes `git rev-parse --git-path agentq-deps.json` in the land slot:
+# {lockfiles: {path: blob}, at, session, cmd}. A stamp that names other blobs than HEAD's lockfiles means the
+# slot's deps lag (an opted-out or env-blocked install, a hand edit) and the install runs even when the topic
+# changed no lockfile. A repo with no stamp yet keeps the old trigger (a lockfile in the topic's diff), so the
+# change never adds an install a restricted process could fail on - except a repo that declares
+# landInstallInGate, which installs on no stamp because a 448 is skipped for it anyway.
+# Under os error 448 (Windows RedirectionGuard: a restricted process cannot start pnpm) an install is SKIPPED only
+# for a repo whose config landInstallInGate.<repo> is a JSON true - its gate installs the exact lockfile itself
+# (codai's cloud gate does). The skip is journalled (land-install-envblocked), the stamp is left stale so the next
+# unrestricted land resyncs, and $script:LandDepsStale makes the gate's PASS count only from a cloud run that
+# attested the exact tree (a gate run here would judge stale deps): otherwise exit 10.
+$script:LandLockRx = '(^|/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$'
+function Get-LandLockBlobs([string]$wt) {
+  $m = [ordered]@{}
+  foreach ($l in @(& git -C $wt ls-files -s -- ':(glob)**/pnpm-lock.yaml' ':(glob)**/package-lock.json' ':(glob)**/yarn.lock' 2>$null)) {
+    if ("$l" -match '^\d+ ([0-9a-f]{40,64}) 0\t(.+)$') { $m[$Matches[2]] = $Matches[1] }
+  }
+  $m
+}
+function Get-LandDepsStampFile([string]$wt) {
+  $rel = "$(& git -C $wt rev-parse --git-path agentq-deps.json 2>$null)".Trim()
+  if (-not $rel) { return '' }
+  if ([IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path $wt $rel }
+}
+# Only a JSON true declares it: "true", 1 or a global flag do not.
+function Test-LandInstallInGate([string]$repoName) {
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landInstallInGate')) { $c['landInstallInGate'] } else { $null }
+  if (-not ($m -is [Collections.IDictionary]) -or -not $m.Contains($repoName)) { return $false }
+  ($m[$repoName] -is [bool]) -and $m[$repoName]
+}
 function Restore-LandDeps([object]$repo, [string]$wt, [string]$baseRev) {
-  if ($env:AGENTQ_NO_LAND_INSTALL -eq '1' -or -not $baseRev) { return $true }
+  $script:LandDepsStale = $null
   $res = "land:$($repo.Name)"
-  $locks = @(& git -C $wt diff --name-only "$baseRev" HEAD 2>$null | Where-Object { $_ -match '(^|/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$' })
-  if (-not $locks.Count) { return $true }
+  $want = Get-LandLockBlobs $wt
+  if (-not $want.Count) { return $true }
+  $changed = @(if ($baseRev) { & git -C $wt diff --name-only "$baseRev" HEAD 2>$null | Where-Object { $_ -match $script:LandLockRx } })
+  $declared = Test-LandInstallInGate $repo.Name
+  $stampFile = Get-LandDepsStampFile $wt
+  $stamp = $null
+  if ($stampFile -and [IO.File]::Exists($stampFile)) { try { $stamp = [IO.File]::ReadAllText($stampFile) | ConvertFrom-Json -AsHashtable -DateKind String } catch { $stamp = $null } }
+  $had = if ($stamp -and ($stamp['lockfiles'] -is [Collections.IDictionary])) { $stamp['lockfiles'] } else { $null }
+  $stale = @()
+  if ($had) { $stale = @(@($want.Keys | Where-Object { "$($had[$_])" -ne "$($want[$_])" }) + @($had.Keys | Where-Object { -not $want.Contains($_) })) }
+  $why = if ($changed.Count) { "lockfile changed ($($changed -join ', '))" }
+    elseif ($stale.Count) { "the land slot's deps were installed for another lockfile ($($stale -join ', '); install stamp of $($stamp['at']))" }
+    elseif (-not $had -and $declared) { 'the land slot has no install stamp yet' }
+    else { '' }
+  if (-not $why) { return $true }
+  $locks = @($(if ($changed.Count) { $changed } elseif ($stale.Count) { @($stale | Where-Object { $want.Contains($_) }) } else { @($want.Keys) }))
+  if (-not $locks.Count) { $locks = @($want.Keys) }
+  if ($env:AGENTQ_NO_LAND_INSTALL -eq '1') {
+    Write-Journal @{ event = 'land-install-skipped'; resource = $res; reason = "AGENTQ_NO_LAND_INSTALL=1 - $why; the install stamp stays stale"; paths = @($locks); repo = $repo.Name }
+    return $true
+  }
   $argv = if (@($locks | Where-Object { $_ -match '(^|/)pnpm-lock\.yaml$' }).Count) { @('pnpm', 'install', '--frozen-lockfile', '--prefer-offline') }
     elseif (@($locks | Where-Object { $_ -match '(^|/)package-lock\.json$' }).Count) { @('npm', 'ci') }
     else { @('yarn', 'install', '--immutable') }
   $cmd = $argv -join ' '
-  [Console]::Out.WriteLine("land: lockfile changed ($($locks -join ', ')) - running '$cmd' in the land slot before the gate")
-  Write-Journal @{ event = 'land-install'; resource = $res; reason = "$cmd ($($locks -join ', '))"; repo = $repo.Name }
+  [Console]::Out.WriteLine("land: $why - running '$cmd' in the land slot before the gate")
+  Write-Journal @{ event = 'land-install'; resource = $res; reason = "$cmd ($($locks -join ', ')): $why"; repo = $repo.Name }
   $exe = $argv[0]; $rest = @($argv | Select-Object -Skip 1)
   $sw = [Diagnostics.Stopwatch]::StartNew(); $code = 0; $out = @()
   Push-Location -LiteralPath $wt
@@ -3555,11 +3672,18 @@ function Restore-LandDeps([object]$repo, [string]$wt, [string]$baseRev) {
   $sec = [int][math]::Round($sw.Elapsed.TotalSeconds)
   if ($code) {
     $tail = (@($out | Select-Object -Last 8) -join ' | ')
+    if ($declared -and (($out -join "`n") -match 'untrusted mount point|os error 448')) {
+      $script:LandDepsStale = [pscustomobject]@{ lockfiles = $want; why = $why }
+      Write-Journal @{ event = 'land-install-envblocked'; resource = $res; exit = $code; durSec = $sec; lockfiles = $want; reason = "$cmd could not run in this process (os error 448): $($tail.Substring(0, [math]::Min(400, $tail.Length)))"; repo = $repo.Name }
+      [Console]::Error.WriteLine("land: '$cmd' cannot run in this process (os error 448, a host mitigation) - the land slot's deps stay STALE and the install stamp is not advanced. landInstallInGate.$($repo.Name): its gate installs the exact lockfile itself, so the land goes on, and the gate's PASS counts only from a cloud run that attested this tree.")
+      return $true
+    }
     Write-Journal @{ event = 'land-install-failed'; resource = $res; exit = $code; durSec = $sec; reason = $tail.Substring(0, [math]::Min(500, $tail.Length)); repo = $repo.Name }
     [Console]::Error.WriteLine("land: '$cmd' failed ($code) in the land slot - nothing gated, nothing pushed. Fix the lockfile on the topic and land again (AGENTQ_NO_LAND_INSTALL=1 skips this).")
     $out | Select-Object -Last 8 | ForEach-Object { [Console]::Error.WriteLine("  install: $_") }
     return $false
   }
+  if ($stampFile) { try { Write-JsonAtomic $stampFile ([ordered]@{ lockfiles = $want; at = (Iso (Now)); session = $Session; cmd = $cmd }) } catch {} }
   Write-Journal @{ event = 'land-install-ok'; resource = $res; durSec = $sec; reason = $cmd; repo = $repo.Name }
   return $true
 }
@@ -4303,6 +4427,10 @@ function Get-GateFailureKind([int]$ExitCode, [int]$DurSec, [string[]]$FailedMemb
   # 65 (lane spec v2, 2026-12-19): the runner refused a checkout that was not the submitted sha/delta/tree,
   # or the client rejected a result.json that was not this submission's - the gate never judged this tree.
   $infraCodes[65] = 'the lane could not attest the submitted work (refused checkout or a stale result)'
+  # 66 (F1/F3, 2026-12-25): the cloud run's EVIDENCE is incomplete - result.json reported an exit but the log never got
+  # the runner's own `[devcloud] exit` trailer (an unserialized final upload was overtaken: run 20261225-101415-437f97,
+  # cut inside build-perf). Nothing proved a verdict, so it is the machinery: re-run, never quarantine.
+  $infraCodes[66] = 'the cloud run''s evidence is incomplete (the runner''s final log upload did not land) - re-run'
   $infraCodes[124] = 'the gate exceeded its deadline'
   $infraCodes[137] = 'the gate was killed'
   # `git diff --check` answers 2 FOR the whitespace errors it lists, so that list is a content verdict
@@ -4905,11 +5033,17 @@ function Start-PostLand([string]$repoName, [string]$main, [string]$branch, [stri
 # Advice that cannot be followed while a long queue wait is still ahead is not actionable.
 function Write-LandConflictNote([hashtable]$bad, [string]$branch, [string]$onto, [string]$note) {
   $paths = @(@($bad.paths) | Where-Object { $_ } | Select-Object -Unique)
-  $slot = if ($script:LandSrcSlot) { "$($script:LandSrcSlot)" } else { '<your task slot>' }
+  $rl = $script:LandSrcReleased
+  # A slot this land released at queue time is no longer the caller's: the recipe starts with taking one back.
+  $slot = if ($rl) { '<the path agentq lease printed>' } elseif ($script:LandSrcSlot) { "$($script:LandSrcSlot)" } else { '<your task slot>' }
   $resName = if ($repo) { "$($repo.Name)" } else { '<repo>' }
   $q = [char]34
   [Console]::Error.WriteLine("land: CONFLICT picking $(Short $bad.sha) onto origin/${onto}: $($paths -join ', '). Nothing pushed.")
   [Console]::Error.WriteLine("  The merge is computed at ACQUIRE time (when this land reaches the head of land:${resName}), not when it was queued, so a branch that waited behind a long queue can conflict with an origin/$onto that moved underneath it - rebasing before you queued is not enough.$note")
+  if ($rl) {
+    [Console]::Error.WriteLine("  This land released your slot $($rl.repo)/$($rl.slot) when it queued (landReleaseSlot; $branch is on origin). Lease a slot on the topic first:")
+    [Console]::Error.WriteLine("    agentq lease -Repo $($rl.repo) -Branch $branch -Purpose $q<why>$q")
+  }
   [Console]::Error.WriteLine("  Rebase onto the CURRENT origin/$onto and land again:")
   [Console]::Error.WriteLine("    git -C $q$slot$q fetch origin $onto")
   [Console]::Error.WriteLine("    git -C $q$slot$q rebase origin/$onto")
@@ -5049,6 +5183,55 @@ function Get-LandToolchainPaths([string]$repoName, [string]$dir, [string]$onto, 
   }
   @($hits | Select-Object -Unique)
 }
+# B5' (2026-12-25, coordinator ba444d3f): B5's up-front refusal (below, in Invoke-Land) assumed a restricted process
+# can never push a toolchain topic. codai's pre-push hook accepts that push since 67b9d97d when the gate verdict is
+# recorded for the EXACT pushed tree (scripts/ci/cloud-gate-verdict.mjs: a cloud gate:land PASS whose own evidence
+# attests that tree), and B5 as shipped refused five such lands in 3 minutes (11:10-11:13Z). Config
+# `landPushVerdictCheck` { repo: "<command with {tree}>" } names the repo's check: run in the land slot, exit 0 only
+# when the hook will accept a push of tree {tree} from a process that cannot run the local toolchain. A repo that
+# declares no check keeps the up-front refusal.
+function Get-LandPushVerdictCheck([string]$repoName) {
+  $c = Get-Config
+  $m = if ($c -and $c.ContainsKey('landPushVerdictCheck')) { $c['landPushVerdictCheck'] } else { $null }
+  if ($m -is [Collections.IDictionary] -and $m.Contains($repoName) -and "$($m[$repoName])".Trim()) { return "$($m[$repoName])".Trim() }
+  ''
+}
+# Runs the repo's verdict check for $tree in $dir: @{ ok; why }. Fails closed - no check, a malformed tree, a timeout or
+# an error are "not proven". Only a pass is remembered (a tree with no verdict yet may get one when the gate runs).
+function Test-LandPushVerdict([string]$repoName, [string]$dir, [string]$tree) {
+  $cmd = Get-LandPushVerdictCheck $repoName
+  if (-not $cmd) { return @{ ok = $false; why = "no landPushVerdictCheck declared for $repoName" } }
+  if ($tree -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { return @{ ok = $false; why = "not a tree id: '$tree'" } }
+  if (-not (Get-Variable -Name LandPushVerdictOk -Scope Script -ErrorAction SilentlyContinue)) { $script:LandPushVerdictOk = @{} }
+  if ($script:LandPushVerdictOk.ContainsKey($tree)) { return $script:LandPushVerdictOk[$tree] }
+  $line = $cmd.Replace('{tree}', $tree)
+  $psi = [Diagnostics.ProcessStartInfo]::new()
+  if ($IsWindows) { $psi.FileName = $env:ComSpec; $psi.Arguments = "/d /s /c `"$line`"" }
+  else { $psi.FileName = '/bin/sh'; $psi.ArgumentList.Add('-c'); $psi.ArgumentList.Add($line) }
+  $psi.WorkingDirectory = $dir; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+  try {
+    $p = [Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit(120000)) { try { $p.Kill($true) } catch {}; return @{ ok = $false; why = "the verdict check did not answer within 120 s: $line" } }
+    $p.WaitForExit()
+    $said = @("$($so.Result)`n$($se.Result)" -split "`r?`n" | Where-Object { "$_".Trim() } | Select-Object -First 3) -join ' | '
+    $r = @{ ok = ($p.ExitCode -eq 0); why = $(if ($said) { $said } else { "exit $($p.ExitCode)" }) }
+  } catch { return @{ ok = $false; why = "the verdict check could not run ($($_.Exception.Message))" } }
+  if ($r.ok) { $script:LandPushVerdictOk[$tree] = $r }
+  $r
+}
+# Does the push from the land slot $wt need the repo's exact-tree verdict? Only when the repo declares a check, THIS
+# process cannot run the hook's toolchain, and the pushed range touches the toolchain paths. $null = not applicable
+# (the push goes as before, and an environment failure is still classified exit 12 after it).
+function Get-LandPushVerdictNeed([string]$repoName, [string]$wt, [string]$main, [string]$onto) {
+  if (-not (Get-LandPushVerdictCheck $repoName)) { return $null }
+  $restricted = Test-LandToolchainRestricted @($wt, $main)
+  if (-not $restricted) { return $null }
+  $hits = @(Get-LandToolchainPaths $repoName $wt $onto 'HEAD')
+  if (-not $hits.Count) { return $null }
+  @{ restricted = $restricted; paths = $hits }
+}
 function Invoke-LandSet([object[]]$set) {
   $o = @{ results = @{}; failExit = 0; failSet = @(); dropped = @(); sha = '' }
   $script:LandSetOut = $o
@@ -5180,6 +5363,27 @@ function Invoke-LandSet([object[]]$set) {
       # an earlier land attempt): do not hold the land ticket for a second run of the same check.
       $gateTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
       $green = Test-GreenTree $repo.Name $gateTree $Gate
+      # B5': a restricted push of a toolchain tree goes only on the verdict recorded for that exact tree. A ledger
+      # hit alone (e.g. a gate an unrestricted process passed, or a reused verdict) leaves none, so gate it again:
+      # a passing gate records one. Skipping here would only move the failure to the push, inside the land lock.
+      if ($green) {
+        $needG = Get-LandPushVerdictNeed $repo.Name $wt $main $Onto
+        if ($needG) {
+          $pvG = Test-LandPushVerdict $repo.Name $wt $gateTree
+          if (-not $pvG.ok) {
+            Write-Journal @{ event = 'land-gate-green-no-verdict'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']), but this process cannot run the repo's hook toolchain ($($needG.restricted)) and its push needs the verdict recorded for this exact tree ($($pvG.why)) - running the gate"; repo = $repo.Name }
+            Write-Output "land: tree $(Short $gateTree 12) already passed '$Gate', but its push from this process needs the gate's verdict recorded for this exact tree ($($pvG.why)) - running the gate instead of skipping it"
+            $green = $null
+          }
+        }
+      }
+      # F3 (ADR 0024 section 2): with the land slot's deps stale (an env-blocked install), only a verdict a cloud run
+      # attested for this exact tree may skip the gate; any other green entry could come from a run on stale deps.
+      if ($green -and $script:LandDepsStale -and "$($green['verified'])" -ne 'attest') {
+        Write-Journal @{ event = 'land-gate-green-stale-deps'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']) ($($green['where']), verified '$($green['verified'])'), but the land slot's deps are stale (os error 448) and only a cloud run that attested this tree counts - running the gate"; repo = $repo.Name }
+        Write-Output "land: tree $(Short $gateTree 12) already passed '$Gate', but not in a cloud run that attested it, and this land slot's deps are stale - running the gate"
+        $green = $null
+      }
       if ($green) {
         Write-Journal @{ event = 'land-gate-skipped-green'; resource = $res; branch = $Onto; tree = $gateTree; paths = @($picked | ForEach-Object { $_.branch }); reason = "tree $(Short $gateTree 12) passed '$Gate' at $($green['at']) ($($green['where']))"; repo = $repo.Name }
         Write-Output "land: gate skipped for $names - tree $(Short $gateTree 12) already passed '$Gate' ($($green['where']), $($green['at']))"
@@ -5216,6 +5420,13 @@ function Invoke-LandSet([object[]]$set) {
           Write-Journal @{ event = 'land-gate-untrusted'; resource = $res; branch = $names; tree = $gateTree; exit = $gx; attested = @($inEv.attested); jobs = @($inEv.jobs); why = "$($inEv.why)"; paths = @($picked | ForEach-Object { $_.branch }); reason = $Gate; repo = $repo.Name }
           [Console]::Error.WriteLine("land: NOT pushed - the gate's verdict (exit $gx) is not about the tree this land pushes ($(Short $gateTree 12)): $($inEv.why). Nothing is quarantined; land again.")
           $o.failExit = 6; return
+        }
+        # F3 (ADR 0024 section 2): a gate that ran in THIS process judged the land slot's stale deps - its verdict, pass
+        # or fail, proves nothing about the tree. Fail closed before the red/infra read, so nothing is quarantined.
+        if ($script:LandDepsStale -and "$($inEv.how)" -ne 'attest') {
+          Write-Journal @{ event = 'land-deps-stale-local-gate'; resource = $res; branch = $names; tree = $gateTree; exit = $gx; how = "$($inEv.how)"; paths = @($picked | ForEach-Object { $_.branch }); reason = "the land slot's deps are stale ($($script:LandDepsStale.why); the install could not run here: os error 448) and the gate ran without a cloud run attesting tree $(Short $gateTree 12)"; repo = $repo.Name }
+          [Console]::Error.WriteLine("land: NOT pushed - the land slot's deps are stale (the install could not run in this process: os error 448), and the gate ran here instead of in a cloud run that attested tree $(Short $gateTree 12). A gate on stale deps proves nothing either way, so nothing is quarantined: land again once the gate can run in the cloud, or from an unrestricted process.")
+          $o.failExit = 10; return
         }
         if ($gx) {
           # Classify the in-queue failure exactly as the pre-gate does (Get-GateFailureKind): this is the
@@ -5263,6 +5474,13 @@ function Invoke-LandSet([object[]]$set) {
       }
       $greenForPush = $gateTree
     }
+    # F3 (ADR 0024 section 2): landInstallInGate says the GATE installs the exact lockfile; with no gate configured,
+    # nothing would judge this tree on fresh deps.
+    if (-not $Gate -and $script:LandDepsStale) {
+      Write-Journal @{ event = 'land-deps-stale-local-gate'; resource = $res; branch = $names; how = 'no-gate'; paths = @($picked | ForEach-Object { $_.branch }); reason = "the land slot's deps are stale (os error 448) and no land gate is configured to install the exact lockfile"; repo = $repo.Name }
+      [Console]::Error.WriteLine("land: NOT pushed - the land slot's deps are stale (os error 448) and this repo has no land gate to install the exact lockfile; landInstallInGate needs one.")
+      $o.failExit = 10; return
+    }
     # Repo-owned land finalize (ADR 0003 W3, changelog fragments): assembles changes/*.md into ONE
     # chore(release) commit on the CURRENT origin/<onto>, so two topics never claim the same version.
     $finalizer = Join-Path $wt 'scripts\land-finalize.ps1'
@@ -5302,6 +5520,22 @@ function Invoke-LandSet([object[]]$set) {
     $pushed = $false; $noVerify = $false; $isRace = $false
     # B4 ext (c): the push is the irreversible step - a land whose ticket was broken while it gated stops here.
     Assert-LandTicketHeld $script:LandTicket 'the push'
+    # B5': a push whose hook needs a toolchain THIS process cannot run goes only on the gate verdict recorded for the
+    # exact tree it pushes (the repo's landPushVerdictCheck); without one it is not attempted - the hook would refuse
+    # it after its whole run - and the land ends exit 12: nothing pushed, nothing quarantined, absorbed topics back to
+    # the queue unblamed (Invoke-LandBisect). The verdict it relied on is journaled with the tree.
+    $needP = Get-LandPushVerdictNeed $repo.Name $wt $main $Onto
+    if ($needP) {
+      $pushTree = "$(& git -C $wt rev-parse 'HEAD^{tree}' 2>$null)".Trim()
+      $pv = Test-LandPushVerdict $repo.Name $wt $pushTree
+      if (-not $pv.ok) {
+        Write-Journal @{ event = 'land-push-env-refused'; resource = $res; branch = $Onto; exit = 12; phase = 'push'; tree = $pushTree; paths = @($picked | ForEach-Object { $_.branch }); ticket = "$($script:LandTicketId)"; reason = "this process cannot run the repo's pre-push toolchain ($($needP.restricted)) and no gate verdict is recorded for the exact tree $(Short $pushTree 12): $($pv.why)"; repo = $repo.Name }
+        [Console]::Error.WriteLine("land: NOT pushed (exit 12) - this process cannot run $($repo.Name)'s pre-push toolchain ($($needP.restricted)), and its hook accepts such a push only on the gate verdict recorded for the exact pushed tree; there is none for $(Short $pushTree 12) ($($pv.why)). Nothing is quarantined or blamed; land again once the gate has recorded a verdict for this exact tree, or from a session whose process can run the toolchain. Never disable the host mitigation to get past it.")
+        $o.failExit = 12; return
+      }
+      Write-Journal @{ event = 'land-push-env-verdict'; resource = $res; branch = $Onto; tree = $pushTree; paths = @($picked | ForEach-Object { $_.branch }); hookPaths = @($needP.paths | Select-Object -First 5); ticket = "$($script:LandTicketId)"; reason = "this process cannot run the repo's pre-push toolchain ($($needP.restricted)); the push goes on the gate verdict recorded for this exact tree: $($pv.why)"; repo = $repo.Name }
+      Write-Output "land: tree $(Short $pushTree 12) touches the hook's toolchain, which this process cannot run - pushing on the gate verdict recorded for this exact tree ($($pv.why))"
+    }
     # B4c (2026-12-24): a push runs the repo's pre-push hook for minutes and journals nothing meanwhile, so it
     # DECLARES itself in flight (bounded by the push timeout), like a gate does: a live holder is never reaped
     # while its push runs (Test-HolderBusy).
@@ -5586,6 +5820,78 @@ function Stop-HeartbeatJob($Job, $Stop) {
   if ("$($Job.State)" -notin 'Completed', 'Failed', 'Stopped') { Stop-Job $Job -ErrorAction SilentlyContinue }
   Remove-Job $Job -Force -ErrorAction SilentlyContinue
 }
+# ---- release-slot-at-land-queue (2026-12-25, coordinator ba444d3f; ADR 0017 addendum) -----------------------
+# A land queues for minutes to hours, and its source slot stayed leased the whole time although the land no longer
+# needs it: the pre-gate runs before the ticket, the in-lock gate and the merge run in the `land` slot. With config
+# landReleaseSlot.<repo> on (off by default; ON for codai), the caller's own TASK lease is released the moment its
+# land ticket is queued - only when nothing can be lost:
+#   - no -KeepSlot: an agent that keeps building a stacked branch in the same slot after `agentq land` passes it;
+#   - a TASK lease of this session (never pinned, scratch or machinery);
+#   - the slot is ON refs/heads/<topic>, and HEAD == origin/<topic> after a one-ref fetch: the work is on origin;
+#   - the tree is clean, untracked files included.
+# The release is the unlease path (Backup-Slot - nothing to save on a clean tree - then the record), journalled
+# `land-slot-released` {slot, branch, sha, ticket}; when the config is on and a condition fails, `land-slot-kept`
+# {slot, why}. A marker beside the lease file (<slot>.landreleased) lets B1 count a write the SAME session then
+# tries in that slot within 30 min (slot-write-refused afterLandRelease): more than a handful and the default is
+# revisited (coordinator).
+function Get-LandReleaseSlotOn([string]$repoName) {
+  # Fail closed: only a JSON boolean true turns it on - [bool]'false' is $true in PowerShell.
+  $c = Get-Config
+  if (-not $c.ContainsKey('landReleaseSlot')) { return $false }
+  $m = $c['landReleaseSlot']
+  if ($m -is [System.Collections.IDictionary]) { $m = if ($m.Contains($repoName)) { $m[$repoName] } else { $null } }
+  ($m -is [bool]) -and $m
+}
+function Get-LandReleaseMarkFile([string]$repoName, [string]$slot) { Join-Path (Join-Path $LDir $repoName) "$slot.landreleased" }
+# The marker of a land release of this slot by THIS session within the last 30 min, or $null.
+function Get-LandReleaseMark([string]$repoName, [string]$slot) {
+  $mf = Get-LandReleaseMarkFile $repoName $slot
+  if (-not [IO.File]::Exists($mf)) { return $null }
+  $m = Read-JsonFile $mf
+  if (-not $m -or $m -is [string] -or "$(P $m 'session' '')" -ne "$Session") { return $null }
+  $ago = ((Now) - (ParseUtc (P $m 'at' ''))).TotalMinutes
+  if ($ago -lt 0 -or $ago -gt 30) { return $null }
+  $m | Add-Member -NotePropertyName minAgo -NotePropertyValue ([math]::Round($ago, 1)) -Force -PassThru
+}
+function Invoke-LandReleaseSlot($lease, $repoInfo, [string]$branch, $ticket) {
+  if (-not $lease -or -not (Get-LandReleaseSlotOn $repoInfo.Name)) { return $null }
+  $p = "$(P $lease 'path' '')"; $sl = "$(P $lease 'slot' '')"
+  $why = $null
+  if ($KeepSlot) { $why = '-KeepSlot: the caller keeps building in this slot' }
+  elseif ("$(P $lease 'role' '')" -ne 'task') { $why = "a $(P $lease 'role' '') lease is never released by a land (task leases only)" }
+  elseif (-not (Test-LeaseMine $lease)) { $why = 'the source lease is not this session''s own' }
+  elseif (-not $p -or -not (Test-Path -LiteralPath $p)) { $why = 'the slot directory is missing' }
+  else {
+    $head = "$(& git -C $p symbolic-ref -q HEAD 2>$null)".Trim()
+    if ($head -ne "refs/heads/$branch") { $why = "the slot is on $(if ($head) { $head } else { 'a detached HEAD' }), not refs/heads/$branch" }
+    else {
+      $null = @(Invoke-GitNet @('-C', $p, 'fetch', '-q', 'origin', "+refs/heads/${branch}:refs/remotes/origin/$branch") -TimeoutSec 60)
+      if ($LASTEXITCODE) { $why = "the one-ref fetch of origin/$branch failed (exit $LASTEXITCODE) - the work is not proven to be on origin" }
+      else {
+        $hs = "$(& git -C $p rev-parse -q --verify HEAD 2>$null)".Trim()
+        $os = "$(& git -C $p rev-parse -q --verify "refs/remotes/origin/$branch" 2>$null)".Trim()
+        if (-not $hs -or $hs -ne $os) { $why = "HEAD $(Short $hs 12) is not origin/$branch $(Short $os 12) - the work is not all on origin" }
+        elseif (-not (Test-GitClean $p)) { $why = 'the tree is not clean (modified, staged or untracked files)' }
+      }
+    }
+  }
+  if ($why) {
+    Write-Journal @{ event = 'land-slot-kept'; resource = "slot:$($repoInfo.Name):$sl"; slot = $sl; branch = $branch; ticket = "$(P $ticket 'id' '')"; why = $why; repo = $repoInfo.Name }
+    return $null
+  }
+  $r = "released at land queue (landReleaseSlot): $branch is on origin at $(Short $hs 12), ticket $(P $ticket 'id' '')"
+  try { $ref = Backup-Slot $p $repoInfo.Name $sl $r }
+  catch {
+    Write-Journal @{ event = 'land-slot-kept'; resource = "slot:$($repoInfo.Name):$sl"; slot = $sl; branch = $branch; ticket = "$(P $ticket 'id' '')"; why = "backup failed: $($_.Exception.Message)"; repo = $repoInfo.Name }
+    return $null
+  }
+  $null = Remove-LeaseRecord $lease 'unlease' $r $ref
+  try { Write-JsonAtomic (Get-LandReleaseMarkFile $repoInfo.Name $sl) @{ session = "$Session"; at = (Iso (Now)); ticket = "$(P $ticket 'id' '')"; branch = $branch; sha = $hs; leaseId = "$(P $lease 'leaseId' '')" } } catch { }
+  Write-Journal @{ event = 'land-slot-released'; resource = "slot:$($repoInfo.Name):$sl"; slot = $sl; branch = $branch; sha = $hs; ticket = "$(P $ticket 'id' '')"; leaseId = "$(P $lease 'leaseId' '')"; repo = $repoInfo.Name }
+  # Returned, not written: Invoke-Land captures this result, and a Write-Output here would be captured with it.
+  [pscustomobject]@{ path = $p; slot = $sl; repo = $repoInfo.Name; branch = $branch; sha = $hs
+    message = "land: released your slot $($repoInfo.Name)/$sl at queue time - $branch is on origin at $(Short $hs 12) and the tree was clean. To keep working on it: agentq lease -Repo $($repoInfo.Name) -Branch $branch -Purpose '<why>'. Stacking another branch on this one in the same slot? Pass -KeepSlot to agentq land." }
+}
 # A land never pushes past the repo's hooks (2026-12-25, coordinator ba444d3f). EB3's wave-2 land helper leaked HUSKY=0
 # into `agentq land`; husky 9 then exits 0 before running any hook (.husky/_/h: `[ "${HUSKY-}" = "0" ] && exit 0`), so
 # the push to main skipped the very pre-push gates that check the exact tree. The switches are removed from THIS
@@ -5622,7 +5928,7 @@ function Invoke-Land {
   $why = if ($Purpose) { $Purpose } else { "land $Branch -> $Onto" }
   $main = Get-MainTop $repo
   $res = "land:$($repo.Name)"
-  $script:LandSrcSlot = $null
+  $script:LandSrcSlot = $null; $script:LandSrcReleased = $null
   # C) 2026-11-23: the `land` slot is <wtroot>/<repoName>/land - ONE per repo NAME - and it is a worktree
   # of whichever clone created it. A land started from a DIFFERENT clone of the same repo (e.g. a scratch
   # clone at E:\gh\.r5clone\push\codai) resolves $main to that clone, and Initialize-Slot then dies inside
@@ -5716,7 +6022,12 @@ function Invoke-Land {
     $callerEnv = Test-LandToolchainRestricted @($main, (Get-SlotPath $repo.Name 'land'), (Get-Location).Path)
     if ($callerEnv) {
       $ownTc = @(Get-LandToolchainPaths $repo.Name $main $Onto $preRef)
-      if ($ownTc.Count) {
+      if ($ownTc.Count -and (Get-LandPushVerdictCheck $repo.Name)) {
+        # B5': the repo's hook accepts this push on the gate verdict recorded for the exact pushed tree, so the land
+        # proceeds; the push itself is checked for that verdict (Invoke-LandSet) and goes only on it.
+        Write-Journal @{ event = 'land-push-env-deferred'; resource = $res; branch = $Branch; paths = @($ownTc | Select-Object -First 5); reason = "this process cannot run the repo's pre-push toolchain ($callerEnv) and $Branch touches it; the repo's hook accepts a push on the gate verdict recorded for the exact pushed tree (landPushVerdictCheck), so the land proceeds and its push is checked for one"; repo = $repo.Name }
+        Write-Output "land: this process cannot run $($repo.Name)'s pre-push toolchain ($callerEnv) and $Branch touches it - landing anyway: the push goes only on the gate verdict recorded for the exact pushed tree (landPushVerdictCheck)"
+      } elseif ($ownTc.Count) {
         Write-Journal @{ event = 'land-push-env-refused'; resource = $res; branch = $Branch; exit = 12; paths = @($ownTc | Select-Object -First 5); reason = "this process cannot run the repo's pre-push toolchain ($callerEnv) and $Branch touches it"; repo = $repo.Name }
         [Console]::Error.WriteLine("land: REFUSED (exit 12) - this process cannot run $($repo.Name)'s pre-push toolchain ($callerEnv), and $Branch touches $(@($ownTc | Select-Object -First 3) -join ', '), so its push would fail in the hook with an environment error after the whole queue wait. Nothing queued, nothing pushed, nothing quarantined. Land it from a session whose process can run the toolchain (another agent, or the coordinator); never disable the host mitigation to get past it.")
         $script:LandExit = 12; return
@@ -5931,21 +6242,37 @@ function Invoke-Land {
   # B4: this land's ticket, for the gate link (Invoke-GateRun) and the ticket-lost checkpoints.
   $script:LandTicketId = $t.id; $script:LandTicket = $t
   $cwdN = Norm-Dir (Get-Location).Path
-    $srcLease = Read-Leases $repo.Name | Where-Object { $_.role -in 'task', 'pinned' -and $cwdN.StartsWith((Norm-Dir "$(P $_ 'path')")) } | Select-Object -First 1
+  # The SOURCE slot is the caller's own lease, never just the slot the cwd happens to be in (2026-12-25): at 00:28:39Z
+  # d2fe24a2 started a land from codai/task-10 after 9c2f8fb3 had taken that slot, and this land then carried
+  # 9c2f8fb3's claims and lease time as its own. A foreign cwd lease is said and journaled, and the caller's own lease
+  # is looked up instead. Its checked-out branch is still protected from the post-land reap below: a live checkout.
+  $cwdLease = Read-Leases $repo.Name | Where-Object { $_.role -in 'task', 'pinned' -and $cwdN.StartsWith((Norm-Dir "$(P $_ 'path')")) } | Select-Object -First 1
+  $srcLease = $null
+  if ($cwdLease -and (Test-LeaseOurs $cwdLease)) { $srcLease = $cwdLease }
+  elseif ($cwdLease) {
+    Write-Journal @{ event = 'land-src-foreign'; resource = $res; ticket = $t.id; slot = "$(P $cwdLease 'slot' '')"; holder = "$(P $cwdLease 'session' '')"; reason = "this land runs from a slot another session holds; its claims and lease time are not this land's"; repo = $repo.Name }
+    [Console]::Error.WriteLine("land: note - the current directory is $($repo.Name)/$(P $cwdLease 'slot' ''), held by $(P $cwdLease 'session' ''); this land does not take that lease as its source slot")
+  }
   if (-not $srcLease) { $srcLease = Read-Leases $repo.Name | Where-Object { (Test-LeaseOurs $_) -and $_.role -in 'task', 'pinned' } | Sort-Object { "$(P $_ 'created' '')" } | Select-Object -First 1 }
   $script:LandSrcSlot = if ($srcLease) { "$(P $srcLease 'path')" } else { $null }
   $tc = if ($srcLease) { @(P $srcLease 'claims' @()) } else { @() }
+  $tkSet = @{ landBranch = $Branch; landOnto = $Onto; landGate = "$Gate"; claims = $tc; leaseCreated = $(if ($srcLease) { "$(P $srcLease 'created' '')" } else { '' }) }
+  if ($Ref) { $tkSet.landRef = "$Ref" }
+  try { Update-Ticket $t $tkSet } catch {}
+  Write-Journal @{ event = 'queued'; resource = $res; ticket = $t.id; purpose = $why; repo = $repo.Name }
+  # release-slot-at-land-queue (ADR 0017 addendum): from here on the land needs nothing of the source slot (the
+  # pre-gate ran above, the in-lock gate and the merge run in the `land` slot), so with landReleaseSlot on, a clean
+  # TASK slot whose topic is on origin goes back to the pool now instead of idling through the queue wait.
+  $rel = Invoke-LandReleaseSlot $srcLease $repo $Branch $t
+  if ($rel) { $script:LandSrcReleased = $rel; Write-Output $rel.message }
   # Branches a working slot is on - the caller's cwd and its registered source slot - so the reap after a
-  # successful land never deletes the topic out from under a live checkout (2026-11-24).
+  # successful land never deletes the topic out from under a live checkout (2026-11-24). Read AFTER the release:
+  # a released slot is detached (Remove-LeaseRecord), so it no longer holds the topic.
   $reapOcc = @()
   foreach ($wp in @($cwdN, $script:LandSrcSlot) | Where-Object { $_ } | Select-Object -Unique) {
     $wb = "$(& git -C $wp rev-parse --abbrev-ref HEAD 2>$null)".Trim()
     if ($wb -and $wb -ne 'HEAD') { $reapOcc += $wb }
   }
-  $tkSet = @{ landBranch = $Branch; landOnto = $Onto; landGate = "$Gate"; claims = $tc; leaseCreated = $(if ($srcLease) { "$(P $srcLease 'created' '')" } else { '' }) }
-  if ($Ref) { $tkSet.landRef = "$Ref" }
-  try { Update-Ticket $t $tkSet } catch {}
-  Write-Journal @{ event = 'queued'; resource = $res; ticket = $t.id; purpose = $why; repo = $repo.Name }
   $landQueuedAt = Now
   $lease = $null; $hb = $null; $hbTicket = $null; $hbStop = $null; $hbTicketStop = $null; $set = @(); $peersDone = $false; $mergeLock = $null
   $bdir = Join-Path (Join-Path $Root 'batches') $repo.Name
@@ -6573,7 +6900,9 @@ function Format-V2Status($v) {
   # B2 (2026-12-24, ADR 0017): slots kept OUT of allocation because they hold a lost lease's uncommitted work.
   if (@(P $v 'quarantine' @()).Count) {
     Write-Output '== SLOT QUARANTINE (uncommitted work of a lease that ended under its holder - never handed to a new lease; the holder takes it back with agentq lease -Slot <slot>)'
-    @(P $v 'quarantine' @()) | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, @{n = 'since'; e = { "$(P $_ 'since' '')".Substring(0, [math]::Min(16, "$(P $_ 'since' '')".Length)) } }, @{n = 'holder'; e = { "$(P $_ 'holderSession' '')" } }, @{n = 'dirty'; e = { @(P $_ 'dirty' @()).Count } }, @{n = 'ref'; e = { "$(P $_ 'ref' '')" } }, @{n = 'cause'; e = { "$(P $_ 'cause' '')" } } -AutoSize | Out-String -Width 260 | Write-Output
+    # The cause is capped so the column always fits: -AutoSize DROPS a column that does not, and a long cause (a deep
+    # path in a BROKEN reason) took the BROKEN label with it. `agentq quarantine` and `who` print it whole.
+    @(P $v 'quarantine' @()) | Sort-Object repo, slot | Format-Table @{n = 'slot'; e = { "$($_.repo)/$($_.slot)" } }, @{n = 'since'; e = { "$(P $_ 'since' '')".Substring(0, [math]::Min(16, "$(P $_ 'since' '')".Length)) } }, @{n = 'holder'; e = { "$(P $_ 'holderSession' '')" } }, @{n = 'dirty'; e = { @(P $_ 'dirty' @()).Count } }, @{n = 'ref'; e = { "$(P $_ 'ref' '')" } }, @{n = 'cause'; e = { $qc = "$(P $_ 'cause' '')"; if ($qc.Length -gt 110) { $qc.Substring(0, 107) + '...' } else { $qc } } } -AutoSize | Out-String -Width 260 | Write-Output
   }
 }
 function ConvertTo-V2Json($v) {
