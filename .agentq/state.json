@@ -1,11 +1,11 @@
 {
-  "exportedAt": "2026-12-26T12:17:03.264Z",
+  "exportedAt": "2026-12-26T12:32:09.114Z",
   "plans": [
     {
-      "goal": "KI36TP r2: TPU indexer acceptance (KI-36 rule port, WS7 fix 4). Slot scratch-8 lease 8ee995d3, branch kdwn-idx-acceptance. CANDIDATE f19320bfed (tree 7e8dec5146f9) = 05e28edff5 + 5ab5194907 (KI36J PASS) + f19320bfed (cost line EXPECTED 1-3 s/row ~1.3 GiB/process at 1M; report seconds + process_peak_rss_mib). Pushed (origin == f19320bfed). Cloud gate PASS job 20261226-121311-f145 run 20261226-121324-9ba1fb (pool suite 1269 OK). Tests 14/14, guard 3/3, mutation 7/7. idx_acceptance.py blob 9b1bcca7db sha256 c9646a175cc1557c. SENT ~12:17Z: KI36J delta review request (5ab5194907 -> f19320bfed); WS7 correction (old cost unmeasured) + new candidate. NEXT: KI36J PASS -> ONE GO request to coordinator 56d6cfca (sha f19320bfed, gate job, evidence, WS7 I1 plan $0) -> land NO_PREGATE foreground -> landed tree == gated tree -> WS7 landed sha + blob/sha256 -> coordinator report -> unlease. Later: read VERIFIED cost from WS7 first real-dump report.",
+      "goal": "KI36TP r2: TPU indexer acceptance (KI-36 rule port, WS7 fix 4). Slot scratch-8 lease 8ee995d3, branch kdwn-idx-acceptance @ f19320bfed (tree 7e8dec5146f9; 05e28edff5+5ab5194907+f19320bfed on 840e967609; 3 new files +1007). KI36J PASS on f19320bfed (12:17Z). Cloud gate PASS job 20261226-121311-f145 run 20261226-121324-9ba1fb. Pure rebase verified vs origin/main d1b6a1dc77 (v3.1 still f57d636c7e, paths untouched). GO REQUEST SENT to coordinator 56d6cfca ~12:20Z. ON GO: $env:AGENTQ_LAND_NO_PREGATE=1; agentq land -Branch kdwn-idx-acceptance -Onto main -Ref refs/heads/kdwn-idx-acceptance (foreground, renew lease during the queue); verify landed tree == land-gate tree; send WS7 landed sha + idx_acceptance.py blob/sha256 (expect blob 9b1bcca7db, sha256 c9646a175cc1557c); report sha + gate job to coordinator; unlease scratch-8; delete local branch only after landed. Later: VERIFIED cost from WS7 first real-dump report.",
       "next": [],
       "sessionId": "cc7c4704-04fb-4701-b087-5d3f7040e673",
-      "updatedAt": "2026-12-26T12:16:49.783Z",
+      "updatedAt": "2026-12-26T12:18:37.719Z",
       "version": 1
     }
   ],
