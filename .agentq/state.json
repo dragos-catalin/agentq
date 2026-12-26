@@ -1,11 +1,11 @@
 {
-  "exportedAt": "2026-12-26T07:32:02.587Z",
+  "exportedAt": "2026-12-26T07:47:07.080Z",
   "plans": [
     {
-      "goal": "KI36TP r2: land 8c0b0826f7 (KI-36.2 GPU check imports check v3.1 agreement()/fp64_rule()). DONE: checks PASS (evidence files\\evidence\\checks-20261226-090806), cloud gate PASS job 20261226-070816-5675af tree 5521b037, pushed origin/ki36-shared-exactness-r2, slot scratch-8 lease ecbb4e9d, review asked of KI36J 00a59257. NEXT: KI36J verdict -> GO request to coordinator 56d6cfca -> AGENTQ_LAND_NO_PREGATE=1 agentq land -Branch ki36-shared-exactness-r2 -Onto main -Ref refs/heads/ki36-shared-exactness-r2 (foreground, default gate) -> landed tree == gated tree -> FLEET 376d0f50 tool sha (blob 71602e0dbd, Phase 1 blob f57d636c7e, startup eb1fa1c385) -> unlease scratch-8.",
+      "goal": "KI36TP r2: land KI-36.2 GPU-check follow-up. 8c0b0826f7 (shared rule; KI36J PASS 07:20Z; gate PASS 5521b037) + d7b14a6a4b (eps bound, option (a); gate PASS ecc46943 job 20261226-072835-074cb8; pushed origin/ki36-eps-bound). Slot scratch-8 lease ecbb4e9d. Coordinator asked (a)/(b) ~07:22Z, on silence (a). NEXT: KI36J delta verdict on d7b14a6a4b -> GO request (exact sha) -> AGENTQ_LAND_NO_PREGATE=1 agentq land -Branch ki36-eps-bound -Onto main -Ref refs/heads/ki36-eps-bound (foreground, default gate) -> landed tree == gated tree; post-land checks with files\\evidence\\post-checks-r2c.ps1 -Slot <slot> -Base <landed^> -> FLEET 376d0f50: tool blob (4330a90986 at d7b14a6a4b), Phase 1 blob f57d636c7e, main startup now 812d568481 (CANARY fastokens; PYHOPPER 6b1114d3 unchanged) -> unlease scratch-8. If (b): land ki36-shared-exactness-r2 (8c0b0826f7) first.",
       "next": [],
       "sessionId": "cc7c4704-04fb-4701-b087-5d3f7040e673",
-      "updatedAt": "2026-12-26T07:17:10.028Z",
+      "updatedAt": "2026-12-26T07:35:54.636Z",
       "version": 1
     }
   ],
